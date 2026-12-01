@@ -43,6 +43,8 @@ CHANGE_EVIDENCE_CONTRACT = (
 ARTIFACT_OUTBOX_START = "<!-- claude-config:artifact-outbox:START -->"
 ARTIFACT_OUTBOX_END = "<!-- claude-config:artifact-outbox:END -->"
 ARTIFACT_OUTBOX_COMMAND = "/usr/bin/python3 $HOME/.claude/scripts/artifact-outbox.py"
+PR_REVIEW_START = "<!-- claude-config:pr-review:START -->"
+PR_REVIEW_END = "<!-- claude-config:pr-review:END -->"
 CLAUDE_MATCHER = "Edit|Write|NotebookEdit"
 CLAUDE_COMMAND = "$HOME/.claude/hooks/task-nudge.sh"
 CODEX_MATCHER = "apply_patch|Edit|Write"
@@ -152,6 +154,7 @@ def merge_guidance_blocks(original: str) -> str:
             _managed_block_span(
                 original, ARTIFACT_OUTBOX_START, ARTIFACT_OUTBOX_END, "artifact-outbox"
             ),
+            _managed_block_span(original, PR_REVIEW_START, PR_REVIEW_END, "pr-review"),
         )
         if span
     ]
@@ -159,12 +162,15 @@ def merge_guidance_blocks(original: str) -> str:
         for second in spans[index + 1:]:
             if max(first[0], second[0]) < min(first[1], second[1]):
                 raise InstallError("AGENTS managed blocks overlap")
-    return merge_artifact_outbox_block(
+    updated = merge_artifact_outbox_block(
         merge_change_evidence_block(
             merge_agents_block(original, agents_policy_block()),
             change_evidence_policy_block(),
         ),
         artifact_outbox_policy_block(),
+    )
+    return _merge_managed_block(
+        updated, pr_review_policy_block(), PR_REVIEW_START, PR_REVIEW_END, "pr-review"
     )
 
 
@@ -226,6 +232,24 @@ def artifact_outbox_policy_block() -> str:
         "- 출력의 `entry`와 `next_step`을 사용자에게 그대로 전한다. 발행과 확인은 그 안내대로 "
         "Claude Code의 `artifact-publish` skill이 한다. Codex 쪽에서 저장이나 발행이 끝났다고 말하지 않는다.\n"
         "- 스크립트가 없거나 거부하면 그 메시지를 전하고, 다른 경로로 발행을 시도하지 않는다.\n"
+    )
+
+
+def pr_review_policy_block() -> str:
+    """Mirror the Claude PR review request guidance with the Codex skill name."""
+    return (
+        "When the user asks to request a GitHub PR review, include the Codex GitHub App by default "
+        "for a newly opened PR and for follow-up reviews of commits on an existing PR. "
+        "Honor `--no-review` and explicit instructions to exclude Codex or use only named reviewers. "
+        "In `$jhw-pr`, `--reviewers` selects which reviews to wait for.\n"
+        "\n"
+        "- Confirm the target repository, PR number, and current GitHub head and base OIDs for each request. "
+        "For a new PR, use the PR returned by the canonical pre-PR Tribunal creation command.\n"
+        "- Use the installed `$jhw-pr` App request flow for a standalone `@codex review` PR comment. "
+        "Apply its repository eligibility check and App review budget. "
+        "If the active review flow already requested Codex, reuse its request. "
+        "Let the App request flow reuse a request for the same head/base and send a new request "
+        "when the head or base changes. Report the request comment link or the reason the request could not be sent.\n"
     )
 
 

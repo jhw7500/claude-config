@@ -48,6 +48,15 @@ This file (`~/.claude/global-guidance.md`) is imported from `~/.claude/CLAUDE.md
 
 ---
 
+## GitHub PR review requests — PR 리뷰 요청 (전역)
+
+When the user asks to request a GitHub PR review, include the Codex GitHub App by default for a newly opened PR and for follow-up reviews of commits on an existing PR. Honor `--no-review` and explicit instructions to exclude Codex or use only named reviewers. In `/jhw:pr`, `--reviewers` selects which reviews to wait for.
+
+- Confirm the target repository, PR number, and current GitHub head and base OIDs for each request. For a new PR, use the PR returned by the canonical pre-PR Tribunal creation command.
+- Use the installed `/jhw:pr` App request flow for a standalone `@codex review` PR comment. Apply its repository eligibility check and App review budget. If the active review flow already requested Codex, reuse its request. Let the App request flow reuse a request for the same head/base and send a new request when the head or base changes. Report the request comment link or the reason the request could not be sent.
+
+---
+
 ## Progress reporting — 진행상황 보고 (전역)
 
 - Before starting an exploration, say in 1–2 sentences what you are looking for.
