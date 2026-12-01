@@ -1,3 +1,5 @@
+import subprocess
+
 import pytest
 
 
@@ -32,6 +34,8 @@ def test_installs_codex_comment_review_for_new_and_existing_prs(installer, home,
         "`--reviewers` selects which reviews to wait for",
         "current GitHub head and base OIDs for each request",
         "canonical pre-PR Tribunal creation command",
+        "for both wait selection and `jhw_pr_request_eligible_apps`",
+        "When `codex` is in the filtered App list",
         "a standalone `@codex review` PR comment",
         "reuse a request for the same head/base",
         "a new request when the head or base changes",
@@ -47,3 +51,78 @@ def test_pr_review_block_rejects_overlap_with_other_guidance(installer):
     nested = f"{installer.CHANGE_EVIDENCE_START}\n{START}\n{END}\n{installer.CHANGE_EVIDENCE_END}\n"
     with pytest.raises(installer.InstallError, match="AGENTS managed blocks overlap"):
         installer.merge_guidance_blocks(nested)
+
+
+@pytest.mark.parametrize(
+    ("mode", "eligible", "allowed", "expected_apps"),
+    [
+        ("request", "codex\ngemini-code-assist", None, ["codex", "gemini-code-assist"]),
+        ("request", "codex\ngemini-code-assist", "claude", []),
+        ("request", "codex\ngemini-code-assist", "gemini-code-assist", ["gemini-code-assist"]),
+        ("request", "codex\ngemini-code-assist", "codex,claude", ["codex"]),
+        ("request", "codex", "", []),
+        ("request", "gemini-code-assist", "codex", []),
+        ("auto=true", "codex", None, ["codex"]),
+        ("skip", "codex", "codex", []),
+        ("auto=false", "codex", None, []),
+    ],
+    ids=[
+        "default", "claude-only", "exclude-codex", "include-codex", "no-apps",
+        "codex-unavailable", "auto-on", "no-review", "auto-off",
+    ],
+)
+def test_installed_guidance_filters_app_dispatch_before_budget_and_comment(
+    installer, mode, eligible, allowed, expected_apps,
+):
+    _, fence, body = installer.pr_review_policy_block().partition("```bash\n")
+    assert fence, "Expected an App selection step in the installed guidance"
+    selection = body.split("\n```", 1)[0]
+    fake_round = r"""
+set -eu
+mode="$1"
+JHW_PR_ELIGIBLE_APPS="$2"
+JHW_PR_AVAILABLE_WORKFLOWS='claude-code-review.yml'
+JHW_PR_REVIEWERS_FILTER='claude'
+shift 2
+
+jhw_pr_select_expected_reviewers() {
+  [[ -z "$JHW_PR_AVAILABLE_WORKFLOWS" ]] || return 4
+  local reviewer
+  local -a names
+  IFS=, read -r -a names <<< "$1"
+  for reviewer in "${names[@]}"; do
+    if grep -Fqx -- "$reviewer" <<< "$JHW_PR_ELIGIBLE_APPS"; then
+      printf '%s\n' "$reviewer"
+    fi
+  done
+}
+
+jhw_pr_request_eligible_apps() {
+  local app
+  while IFS= read -r app; do
+    if [[ -n "$app" ]]; then
+      printf 'budget %s\ncomment %s\n' "$app" "$app"
+    fi
+  done <<< "$2"
+}
+
+case "$mode" in
+  request|auto=true)
+    jhw_pr_restrict_app_reviewers "$@" || exit "$?"
+    [[ "$JHW_PR_AVAILABLE_WORKFLOWS" == claude-code-review.yml ]]
+    jhw_pr_request_eligible_apps round-head "$JHW_PR_ELIGIBLE_APPS"
+    ;;
+esac
+"""
+    args = [] if allowed is None else [allowed]
+    result = subprocess.run(
+        ["/bin/bash", "-c", selection + "\n" + fake_round, "review", mode, eligible, *args],
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        f"{effect} {app}" for app in expected_apps for effect in ("budget", "comment")
+    ]

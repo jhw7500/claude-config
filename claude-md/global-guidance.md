@@ -53,7 +53,20 @@ This file (`~/.claude/global-guidance.md`) is imported from `~/.claude/CLAUDE.md
 When the user asks to request a GitHub PR review, include the Codex GitHub App by default for a newly opened PR and for follow-up reviews of commits on an existing PR. Honor `--no-review` and explicit instructions to exclude Codex or use only named reviewers. In `/jhw:pr`, `--reviewers` selects which reviews to wait for.
 
 - Confirm the target repository, PR number, and current GitHub head and base OIDs for each request. For a new PR, use the PR returned by the canonical pre-PR Tribunal creation command.
-- Use the installed `/jhw:pr` App request flow for a standalone `@codex review` PR comment. Apply its repository eligibility check and App review budget. If the active review flow already requested Codex, reuse its request. Let the App request flow reuse a request for the same head/base and send a new request when the head or base changes. Report the request comment link or the reason the request could not be sent.
+- Resolve the user's recipient restrictions before triggering reviews. For named-only requests, use the named providers' individual request paths. In the App stage of each initial or follow-up round, run `jhw_pr_restrict_app_reviewers` after the review plan discovers eligible Apps. Pass the permitted comma-separated reviewer IDs for a restricted request and leave `codex` out when the user excludes it. Pass `''` when no Apps are permitted. Omit the argument for default selection. Proceed on exit 0 and use the filtered `JHW_PR_ELIGIBLE_APPS` for both wait selection and `jhw_pr_request_eligible_apps`.
+- When `codex` is in the filtered App list, use the installed `/jhw:pr` App request flow for a standalone `@codex review` PR comment. Apply its repository eligibility check and App review budget. If the active review flow already requested Codex, reuse its request. Let the App request flow reuse a request for the same head/base and send a new request when the head or base changes. Report the request comment link or the reason the request could not be sent.
+
+```bash
+jhw_pr_restrict_app_reviewers() {
+  (( $# <= 1 )) || return 2
+  (( $# == 1 )) || return 0
+  local apps=''
+  if [[ -n "$1" ]]; then
+    apps="$(JHW_PR_AVAILABLE_WORKFLOWS='' jhw_pr_select_expected_reviewers "$1")" || return
+  fi
+  JHW_PR_ELIGIBLE_APPS="$apps"
+}
+```
 
 ---
 
