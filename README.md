@@ -88,8 +88,10 @@ Pass 경로는 exact command-local `PATH=/usr/bin:/bin`과 literal `/usr/bin/gh`
 loader override는 `COMMAND_AMBIGUOUS`로 차단된다. 인식 범위에는 Bash `builtin command`/
 `builtin exec`와 `chrt`, `ionice`, `nice`, `nohup`, `setsid`, `stdbuf`, `sudo`, `taskset`,
 `timeout` 실행 래퍼가 포함된다.
-상속된 harness sentinel `GIT_EDITOR=true`만 target-neutral 예외로 허용하며 다른 값과
-command-local `GIT_EDITOR` 할당은 계속 차단한다. Bounded scanner reason은
+상속된 `GIT_EDITOR=true`를 허용한다. 상속된 `GIT_NO_REPLACE_OBJECTS=1`은 `refs/replace/`가
+없는 저장소에서 허용한다. 대체 참조가 함께 있으면 심사 diff 레시피와 PR 실행의 Git 객체 해석이
+달라질 수 있어 `REPOSITORY_UNSUPPORTED`로 차단한다. 두 변수의 다른 값과 command-local
+할당은 계속 차단한다. Bounded scanner reason은
 `[PRE-PR-TRIBUNAL:COMMAND_AMBIGUOUS:<REASON>]`에 포함되지만 명령 원문과 환경 값은
 반사하지 않는다.
 
