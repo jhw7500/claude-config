@@ -57,12 +57,17 @@ def tool_use(tool_id):
     return {"type": "tool_use", "id": tool_id, "name": "Read", "input": {"file_path": "/dev/null"}}
 
 
-def tool_result(tool_id, agent=AGENT):
+def handback(tool_id, value=TERMINAL):
+    return {"type": "tool_use", "id": tool_id, "name": "SubagentHandback", "input": {"message": value}}
+
+
+def tool_result(tool_id, agent=AGENT, *, is_error=None):
+    result = {"type": "tool_result", "tool_use_id": tool_id, "content": "ok"}
+    if is_error is not None:
+        result["is_error"] = is_error
     return {
         "type": "user", "agentId": agent, "isSidechain": True, "uuid": f"r-{tool_id}",
-        "message": {"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": tool_id, "content": "ok"},
-        ]},
+        "message": {"role": "user", "content": [result]},
     }
 
 
@@ -144,6 +149,120 @@ def test_selects_the_reply_to_the_latest_prompt_after_a_same_handle_retry(tmp_pa
 
     assert result.returncode == 0, result.stderr
     assert output.read_bytes() == TERMINAL.encode("utf-8")
+
+
+def test_extracts_acknowledged_handback_bytes(tmp_path):
+    exact_reply = ' \r\n{"note":"a -> b && c <d> 검증"}\n '
+    result, output = extract(tmp_path, [
+        prompt("review"),
+        assistant("m1", [THINKING]),
+        assistant("m1", [handback("h1", exact_reply)], "tool_use"),
+        hook(),
+        hook(),
+        tool_result("h1"),
+        subagent_stop(),
+    ])
+
+    assert result.returncode == 0, result.stderr
+    assert output.read_bytes() == exact_reply.encode("utf-8")
+    info = output.lstat()
+    assert stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+    assert json.loads(result.stdout)["sha256"] == hashlib.sha256(exact_reply.encode("utf-8")).hexdigest()
+
+
+def test_extracts_handback_to_the_latest_same_handle_request(tmp_path):
+    result, output = extract(tmp_path, [
+        prompt("review"),
+        assistant("m1", [handback("h1", "rejected format")], "tool_use"),
+        tool_result("h1"),
+        subagent_stop(),
+        follow_up("retry with the format fixed"),
+        assistant("m2", [handback("h2")], "tool_use"),
+        tool_result("h2", is_error=False),
+        subagent_stop(),
+    ])
+
+    assert result.returncode == 0, result.stderr
+    assert output.read_bytes() == TERMINAL.encode("utf-8")
+
+
+def test_keeps_a_delivered_handback_when_the_reviewer_reopens(tmp_path):
+    result, output = extract(tmp_path, [
+        prompt("review"),
+        assistant("m1", [handback("h1")], "tool_use"),
+        tool_result("h1"),
+        subagent_stop(),
+        reopened(),
+        assistant("m2", [text("unrequested reply")], "end_turn"),
+    ])
+
+    assert result.returncode == 0, result.stderr
+    assert output.read_bytes() == TERMINAL.encode("utf-8")
+
+
+def test_keeps_a_delivered_text_reply_before_a_handback(tmp_path):
+    result, output = extract(tmp_path, [
+        prompt("review"),
+        assistant("m1", [text(TERMINAL)], "end_turn"),
+        reopened(),
+        assistant("m2", [handback("h1", "already delivered")], "tool_use"),
+        tool_result("h1"),
+        subagent_stop(),
+    ])
+
+    assert result.returncode == 0, result.stderr
+    assert output.read_bytes() == TERMINAL.encode("utf-8")
+
+
+@pytest.mark.parametrize("later", [
+    pytest.param([hook()], id="missing"),
+    pytest.param([tool_result("unrelated")], id="unrelated"),
+    pytest.param([tool_result("h1"), hook()], id="result-without-stop"),
+    pytest.param([subagent_stop(), tool_result("h1")], id="stop-before-result"),
+])
+def test_handback_is_pending_until_result_and_stop_are_recorded(tmp_path, later):
+    result, output = extract(tmp_path, [
+        prompt("review"), assistant("m1", [handback("h1")], "tool_use"), *later,
+    ])
+
+    assert result.returncode == 1
+    assert result.stderr == b"PRE_PR_TRIBUNAL:RESPONSE_PENDING\n"
+    assert not os.path.lexists(output)
+
+
+@pytest.mark.parametrize("reply, later", [
+    pytest.param(
+        [handback("h1"), handback("h2")], [tool_result("h1")], id="multiple-handbacks",
+    ),
+    pytest.param(
+        [text("ambiguous"), handback("h1")], [tool_result("h1")], id="mixed-text",
+    ),
+    pytest.param(
+        [handback("h1", {"not": "text"})], [tool_result("h1")], id="invalid-message",
+    ),
+    pytest.param(
+        [handback("h1")], [tool_result("h1", is_error=True)], id="failed-result",
+    ),
+    pytest.param(
+        [handback("h1")], [tool_result("h1"), tool_result("h1")], id="duplicate-result",
+    ),
+    pytest.param(
+        [handback("h1")], [assistant("m2", [handback("h2")], "tool_use"), tool_result("h2")],
+        id="second-handback-before-delivery",
+    ),
+    pytest.param(
+        [handback("h1")], [tool_result("h1"), assistant("m2", [text("continued")], "end_turn")],
+        id="continued-turn",
+    ),
+])
+def test_rejects_a_handback_without_a_unique_delivered_reply(tmp_path, reply, later):
+    result, output = extract(tmp_path, [
+        prompt("review"), assistant("m1", reply, "tool_use"), *later, subagent_stop(),
+    ])
+
+    assert result.returncode == 1
+    assert result.stderr == b"PRE_PR_TRIBUNAL:RESPONSE_INVALID\n"
+    assert not os.path.lexists(output)
 
 
 def test_keeps_the_delivered_reply_when_a_background_task_reopens_the_reviewer(tmp_path):
@@ -569,16 +688,26 @@ def test_reports_an_output_path_that_cannot_be_created(tmp_path):
     assert not os.path.lexists(output)
 
 
-def test_extracted_reply_seals_with_a_receipt_matching_the_reviewer_bytes(git_repo, tmp_path):
+@pytest.mark.parametrize("use_handback", [
+    pytest.param(False, id="text"),
+    pytest.param(True, id="handback"),
+])
+def test_extracted_reply_seals_with_a_receipt_matching_the_reviewer_bytes(git_repo, tmp_path, use_handback):
     pending = begin_round(git_repo, base="master", runtime="claude", round_number=1, now=NOW)
     terminal = json.dumps(
         report(pending.snapshot, "A", findings=[{**finding(), "title": "Boundary a -> b && c <d> 검증"}]),
         ensure_ascii=False, separators=(",", ":"),
     )
     raw = terminal.encode("utf-8")
-    transcript = write_transcript(tmp_path / f"agent-{AGENT}.jsonl", [
-        prompt("review"), assistant("m1", [text(terminal)], "end_turn"), hook(),
-    ])
+    if use_handback:
+        reply = [
+            assistant("m1", [handback("h1", terminal)], "tool_use"),
+            tool_result("h1"),
+            subagent_stop(),
+        ]
+    else:
+        reply = [assistant("m1", [text(terminal)], "end_turn"), hook()]
+    transcript = write_transcript(tmp_path / f"agent-{AGENT}.jsonl", [prompt("review"), *reply])
     private = tmp_path / "private"
     private.mkdir(mode=0o700)
     output = private / "A.json"
