@@ -639,6 +639,10 @@ def _claude_reply(transcript: Path, agent: str) -> bytes:
     start = 1 + max((index for index, record in enumerate(records) if is_request(record)), default=-1)
     tail = records[start:]
 
+    def is_subagent_stop(record: dict) -> bool:
+        attachment = record.get("attachment")
+        return isinstance(attachment, dict) and attachment.get("hookEvent") == "SubagentStop"
+
     def is_stop(position: int) -> bool:
         # A stop is an assistant record no assistant record continues. Some
         # Claude Code versions leave stop_reason null on a delivered final
@@ -652,36 +656,94 @@ def _claude_reply(transcript: Path, agent: str) -> bytes:
                 return False
             if later.get("type") == "user":
                 break
-            attachment = later.get("attachment")
-            if isinstance(attachment, dict) and attachment.get("hookEvent") == "SubagentStop":
+            if is_subagent_stop(later):
                 stop_recorded = True
         reason = message(record).get("stop_reason")
         return reason == "end_turn" or (reason is None and stop_recorded)
 
-    # The delivered reply is the first stop. A stop hook continues the same
-    # reply; a later reopen does not replace it.
-    stops = [tail[position] for position in range(len(tail)) if is_stop(position)]
-    if not stops:
-        raise TribunalError("RESPONSE_PENDING")
-    reply_id = message(stops[0]).get("id")
-    if not isinstance(reply_id, str):
-        raise TribunalError("RESPONSE_INVALID")
-    reply = [record for record in tail if record.get("type") == "assistant" and message(record).get("id") == reply_id]
-    # Content that is not a block list is a damaged transcript: a dropped item
-    # could have been another text block, so no single reply is established.
-    for record in reply:
-        content = message(record).get("content")
-        if not (isinstance(content, list) and content and all(isinstance(block, dict) for block in content)):
+    def reply_blocks(record: dict) -> list[dict]:
+        reply_id = message(record).get("id")
+        if not isinstance(reply_id, str):
             raise TribunalError("RESPONSE_INVALID")
-    texts = [block.get("text") for record in reply for block in blocks(record) if block.get("type") == "text"]
-    # A stop without report text is an empty reply, like an empty text block:
-    # submit-report rejects it as a format failure the reviewer can retry.
-    if not texts:
-        return b""
-    if len(texts) != 1 or not isinstance(texts[0], str):
-        raise TribunalError("RESPONSE_INVALID")
+        reply = []
+        for sibling in tail:
+            if sibling.get("type") != "assistant" or message(sibling).get("id") != reply_id:
+                continue
+            # A dropped item could have been another reply block.
+            content = message(sibling).get("content")
+            if not (isinstance(content, list) and content and all(isinstance(block, dict) for block in content)):
+                raise TribunalError("RESPONSE_INVALID")
+            reply.extend(content)
+        return reply
+
+    def handback_reply(position: int, call: dict) -> str:
+        record = tail[position]
+        response = message(record)
+        if response.get("stop_reason") != "tool_use" or response.get("content") != [call]:
+            raise TribunalError("RESPONSE_INVALID")
+        if any(
+            block is not call and block.get("type") not in ("thinking", "redacted_thinking")
+            for block in reply_blocks(record)
+        ):
+            raise TribunalError("RESPONSE_INVALID")
+        call_id = call.get("id")
+        inputs = call.get("input")
+        answer = inputs.get("message") if isinstance(inputs, dict) else None
+        if not isinstance(call_id, str) or not call_id or not isinstance(answer, str):
+            raise TribunalError("RESPONSE_INVALID")
+
+        # The matching result acknowledges the call while the stop hook
+        # confirms delivery. A new user message can reopen a stopped reviewer.
+        delivered = False
+        stopped = False
+        for later in tail[position + 1:]:
+            if later.get("type") == "assistant":
+                raise TribunalError("RESPONSE_INVALID")
+            if later.get("type") != "user":
+                if delivered and is_subagent_stop(later):
+                    stopped = True
+                continue
+            results = [
+                block for block in blocks(later)
+                if block.get("type") == "tool_result" and block.get("tool_use_id") == call_id
+            ]
+            if not results:
+                break
+            if (
+                delivered or len(results) != 1 or message(later).get("content") != results
+                or results[0].get("is_error", False) is not False
+            ):
+                raise TribunalError("RESPONSE_INVALID")
+            delivered = True
+        if not stopped:
+            raise TribunalError("RESPONSE_PENDING")
+        return answer
+
+    # Select the first delivered reply to the latest request in transcript order.
+    for position, record in enumerate(tail):
+        if record.get("type") != "assistant":
+            continue
+        handback = next(
+            (block for block in blocks(record)
+             if block.get("type") == "tool_use" and block.get("name") == "SubagentHandback"),
+            None,
+        )
+        if handback is not None:
+            answer = handback_reply(position, handback)
+            break
+        if is_stop(position):
+            texts = [block.get("text") for block in reply_blocks(record) if block.get("type") == "text"]
+            # submit-report handles an empty reply as a retryable format error.
+            if not texts:
+                return b""
+            if len(texts) != 1 or not isinstance(texts[0], str):
+                raise TribunalError("RESPONSE_INVALID")
+            answer = texts[0]
+            break
+    else:
+        raise TribunalError("RESPONSE_PENDING")
     try:
-        return texts[0].encode("utf-8")
+        return answer.encode("utf-8")
     except UnicodeEncodeError:
         raise TribunalError("RESPONSE_INVALID") from None
 
