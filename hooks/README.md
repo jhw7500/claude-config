@@ -126,10 +126,12 @@ short-option cluster, unambiguous long-option 축약, split operand 뒤 argv, sh
 operand option, `pr`과 `create` 사이의 `gh` global option이 포함된다. 실행 위치에서 quote나
 backslash가 제거되어 `gh`가 되는 이름도 후보이며, GNU split-string `\c` 종료 문법은
 `COMMAND_AMBIGUOUS`로 fail closed한다. Official `gh pr new` alias, Bash `coproc` candidate와
-bound candidate 앞의 dynamic simple-command/`env` assignment도 ambiguous다. Inherited
-`GH_HOST=github.com`, 격리된 `GH_CONFIG_DIR`, harness sentinel인 exact `GIT_EDITOR=true`는
-target을 바꾸지 않으므로 허용하지만 다른 `GIT_EDITOR` 값, inherited host, `GH_REPO`,
-target에 영향을 주는 Git execution environment는 거부한다.
+bound candidate 앞의 dynamic simple-command/`env` assignment도 ambiguous다.
+상속된 `GH_HOST=github.com`, 격리된 `GH_CONFIG_DIR`, 정확한 `GIT_EDITOR=true`를 허용한다.
+상속된 `GIT_NO_REPLACE_OBJECTS=1`은 `refs/replace/`가 없는 저장소에서 허용한다. 대체 참조가
+함께 있으면 심사 diff 레시피와 PR 실행의 Git 객체 해석이 달라질 수 있어
+`REPOSITORY_UNSUPPORTED`로 차단한다. 두 Git 변수의 다른 값과 `GIT_DIR`·`GH_REPO` 등
+대상에 영향을 주는 환경 변수는 거부한다.
 System/global/local/worktree scope의 effective `remote.<name>.gh-resolved=base` marker는
 없거나 origin을 가리키는 exact marker 하나만 허용하며, 다른 default repository는
 `REPOSITORY_UNSUPPORTED`다.

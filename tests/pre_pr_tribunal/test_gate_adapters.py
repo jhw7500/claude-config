@@ -19,6 +19,7 @@ from pre_pr_tribunal import (
     round_grant,
 )
 from pre_pr_tribunal.gate import GateCode, evaluate_gate
+from pre_pr_tribunal.git_state import GitStateError, capture_snapshot
 from pre_pr_tribunal.model import VERDICT_SCHEMA_VERSION, Reviewer, SchemaError
 from pre_pr_tribunal.verdict_store import begin_round, finalize_round, read_verdict
 from tests.pre_pr_tribunal.test_model_store import submit_reviewer_report
@@ -1585,6 +1586,7 @@ def test_passing_verdict_rejects_inherited_target_override(
         ("GIT_EDITOR", "true"),
         ("GIT_PAGER", "cat"),
         ("GIT_OPTIONAL_LOCKS", "0"),
+        ("GIT_NO_REPLACE_OBJECTS", "1"),
     ),
 )
 def test_passing_verdict_allows_inherited_non_target_runtime_config(
@@ -1600,6 +1602,52 @@ def test_passing_verdict_allows_inherited_non_target_runtime_config(
 
     assert decision.block is False
     assert decision.code is GateCode.PASS
+
+
+@pytest.mark.parametrize("value", ("", "0", "true", "01"))
+def test_gate_rejects_other_inherited_no_replace_objects_values(git_repo, monkeypatch, value):
+    _passing_verdict(git_repo)
+    monkeypatch.setenv("GIT_NO_REPLACE_OBJECTS", value)
+
+    decision = evaluate_gate(git_repo, BOUND_COMMAND)
+
+    assert decision.block is True
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+    assert decision.reason == "TARGET_ENVIRONMENT"
+
+
+@pytest.mark.parametrize("name", ("GIT_DIR", "GH_REPO"))
+def test_gate_still_rejects_target_overrides_with_no_replace_objects(git_repo, monkeypatch, name):
+    _passing_verdict(git_repo)
+    monkeypatch.setenv("GIT_NO_REPLACE_OBJECTS", "1")
+    monkeypatch.setenv(name, "other")
+
+    decision = evaluate_gate(git_repo, BOUND_COMMAND)
+
+    assert decision.block is True
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+    assert decision.reason == "TARGET_ENVIRONMENT"
+
+
+def test_no_replace_objects_refuses_snapshot_and_pr_with_replace_refs(git_repo, monkeypatch):
+    _passing_verdict(git_repo)
+    head = _git(git_repo, "rev-parse", "HEAD")
+    head_tree = _git(git_repo, "rev-parse", "HEAD^{tree}")
+    base_tree = _git(git_repo, "rev-parse", "HEAD^1^{tree}")
+    assert head_tree != base_tree
+    replacement = _git(git_repo, "commit-tree", base_tree, "-p", "HEAD^", "-m", "test replacement")
+    _git(git_repo, "replace", head, replacement)
+    monkeypatch.delenv("GIT_NO_REPLACE_OBJECTS", raising=False)
+    assert _git(git_repo, "-c", "core.useReplaceRefs=true", "rev-parse", "HEAD^{tree}") == base_tree
+    monkeypatch.setenv("GIT_NO_REPLACE_OBJECTS", "1")
+    assert _git(git_repo, "-c", "core.useReplaceRefs=true", "rev-parse", "HEAD^{tree}") == head_tree
+
+    with pytest.raises(GitStateError, match="^REPLACE_REFS_UNSUPPORTED$"):
+        capture_snapshot(git_repo, "master")
+    decision = evaluate_gate(git_repo, BOUND_COMMAND)
+
+    assert decision.block is True
+    assert decision.code is GateCode.REPOSITORY_UNSUPPORTED
 
 
 @pytest.mark.parametrize("value", ("", "vim", "/tmp/editor-canary"))

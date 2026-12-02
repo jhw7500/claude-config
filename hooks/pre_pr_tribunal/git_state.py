@@ -131,11 +131,17 @@ def _check_review_ignored(cwd: Path, *, failure: str) -> None:
         raise GitStateError(failure)
 
 
+def _inherits_no_replace_objects() -> bool:
+    return os.environ.get("GIT_NO_REPLACE_OBJECTS") == "1"
+
+
 def _git_environment() -> dict[str, str]:
     environment = {
         key: value for key, value in os.environ.items() if not key.startswith("GIT_")
     }
     environment.update(_SANITIZED_GIT_ENVIRONMENT)
+    if _inherits_no_replace_objects():
+        environment["GIT_NO_REPLACE_OBJECTS"] = "1"
     return environment
 
 
@@ -546,6 +552,17 @@ def _created_at(now: Callable[[], str] | None) -> str:
     return value
 
 
+def _require_compatible_replace_refs(root: Path) -> None:
+    # The published diff recipe clears inherited Git variables. With no replace
+    # refs, it and the PR process resolve the same objects under the safe flag.
+    if _inherits_no_replace_objects() and _command_output(
+        root,
+        ("for-each-ref", "--count=1", "--format=%(refname)", "refs/replace/"),
+        failure="REPLACE_REFS_UNSUPPORTED",
+    ):
+        raise GitStateError("REPLACE_REFS_UNSUPPORTED")
+
+
 def _revalidate_snapshot_state(
     root: Path,
     *,
@@ -601,6 +618,7 @@ def _revalidate_snapshot_state(
     )
     if _worktree_is_dirty(final_status):
         raise GitStateError("WORKTREE_DIRTY")
+    _require_compatible_replace_refs(root)
 
 
 def capture_snapshot(
@@ -611,6 +629,7 @@ def capture_snapshot(
 ) -> Snapshot:
     requested_cwd = _validated_cwd(cwd)
     root = _physical_root(requested_cwd)
+    _require_compatible_replace_refs(root)
 
     symbolic_head = _run_git(root, "symbolic-ref", "-q", "HEAD")
     if symbolic_head.returncode != 0:

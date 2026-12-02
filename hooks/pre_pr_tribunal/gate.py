@@ -69,6 +69,7 @@ _UNSUPPORTED_GIT_CODES = {
     "DETACHED_HEAD",
     "NOT_GIT_REPOSITORY",
     "PATH_INVALID",
+    "REPLACE_REFS_UNSUPPORTED",
     "REPOSITORY_UNSUPPORTED",
 }
 _STALE_GIT_CODES = {"BASE_INVALID", "EMPTY_DIFF", "SNAPSHOT_CHANGED"}
@@ -89,7 +90,10 @@ def _decision(
 
 
 def _allowed_inherited_target(name: str, value: str) -> bool:
-    return name == "GIT_EDITOR" and value == "true"
+    return (name, value) in {
+        ("GIT_EDITOR", "true"),
+        ("GIT_NO_REPLACE_OBJECTS", "1"),
+    }
 
 
 def _exact_clean_root(cwd: Path) -> tuple[Path | None, GateCode | None]:

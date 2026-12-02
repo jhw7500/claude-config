@@ -64,6 +64,16 @@ def test_accepts_prefix_and_evaluates_target_not_hook_cwd(
     assert decision.block is False
 
 
+def test_accepts_prefix_with_inherited_no_replace_objects(git_repo, elsewhere, monkeypatch):
+    _passing_verdict(git_repo)
+    monkeypatch.setenv("GIT_NO_REPLACE_OBJECTS", "1")
+
+    decision = evaluate_gate(elsewhere, _bare(git_repo))
+
+    assert decision.code is GateCode.PASS
+    assert decision.block is False
+
+
 def test_target_is_evaluated_even_when_hook_cwd_is_another_unreviewed_repo(
     git_repo: Path,
 ):
