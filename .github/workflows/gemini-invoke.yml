@@ -34,7 +34,7 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
-    uses: jhw7500/automation/.github/workflows/gemini-invoke.yml@ac73b3308e29ef80d9cb01a92da376732978ba6c
+    uses: jhw7500/automation/.github/workflows/gemini-invoke.yml@5c522fcdf560e637614203b3faae11d24c67d3a3
     with:
       item_number: ${{ inputs.item_number }}
       item_title: ${{ inputs.item_title }}
