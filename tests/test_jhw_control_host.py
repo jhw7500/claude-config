@@ -4480,3 +4480,200 @@ def test_readme_documents_v5_contract_boundaries_rejects_outside_inventory_bypas
     assert mutated != readme
     with pytest.raises(AssertionError):
         _assert_readme_v5_contract_boundaries(mutated)
+
+
+def _recovery_guard_fixture() -> dict[str, object]:
+    return {
+        "transaction_id": "7b13d47a-0d80-4c1e-8882-4e275eb15b40",
+        "manifest_sha256": "a" * 64,
+        "generation": "01a0930d-4df3-7035-88ca-6fd3095a50ae",
+        "armed_at": "2026-11-11T06:00:00.000Z",
+        "holder_id": "hld-01a0930d-4df3-7035-88ca-6fd3095a50ae",
+        "holder_session": "session-qa",
+    }
+
+
+def _recovery_guard_status_payload(*, detail: bool) -> dict[str, object]:
+    board = {
+        "board_id": "pim",
+        "interfaces": [{"type": "serial", "address": "/dev/ttyUSB0"}],
+    }
+    if detail:
+        board.update({
+            "holders": [],
+            "reservations": [],
+            "truncated": False,
+            "recovery_guard": _recovery_guard_fixture(),
+        })
+        result = {"boards": [board]}
+    else:
+        board.update({
+            "holder_count": 0,
+            "reservation_count": 0,
+            "expired_holder_count": 0,
+            "recovery_guard_armed": True,
+        })
+        result = {"boards": [board], "total_boards": 1, "truncated": False}
+    return {"command": "board status", "result": result}
+
+
+def _run_recovery_guard_status(launcher, tmp_path, payload, *, detail=True):
+    command = ("board", "status", "pim") if detail else ("board", "status")
+    runner = FakeCommandRunner(launcher)
+    runner.control_results[command] = launcher.CommandResult(
+        0, json.dumps(payload).encode() + b"\n", b"",
+    )
+    result = run_secure(launcher, tmp_path, list(command), runner)
+    assert len(runner.calls) == 1
+    assert set(runner.calls[0]["env"]).isdisjoint(
+        {"GH_TOKEN", "GITHUB_TOKEN", "GH_PROJECT_TOKEN", "GH_REPO_TOKEN", "NOTION_API_KEY"}
+    )
+    return result
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["detail-null", "detail-armed", "summary-unarmed", "summary-armed",
+     "legacy-detail", "legacy-summary"],
+)
+def test_board_status_recovery_guard_fields_round_trip(launcher, tmp_path, kind):
+    detail = kind.startswith("detail-") or kind == "legacy-detail"
+    payload = _recovery_guard_status_payload(detail=detail)
+    board = payload["result"]["boards"][0]
+    if kind == "detail-null":
+        board["recovery_guard"] = None
+    elif kind == "summary-unarmed":
+        board["recovery_guard_armed"] = False
+    elif kind.startswith("legacy-"):
+        del board["recovery_guard" if detail else "recovery_guard_armed"]
+
+    result = _run_recovery_guard_status(launcher, tmp_path, payload, detail=detail)
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == payload
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "true", [], {}])
+def test_board_status_recovery_guard_armed_requires_boolean(launcher, tmp_path, value):
+    payload = _recovery_guard_status_payload(detail=False)
+    payload["result"]["boards"][0]["recovery_guard_armed"] = value
+
+    result = _run_recovery_guard_status(launcher, tmp_path, payload, detail=False)
+
+    assert result.returncode == 78
+    assert json.loads(result.stderr) == {"error": {"code": "CONTROL_OUTPUT_INVALID"}}
+
+
+@pytest.mark.parametrize("value", [False, True, 0, 1, "", "armed", []])
+def test_board_status_recovery_guard_requires_null_or_object(launcher, tmp_path, value):
+    payload = _recovery_guard_status_payload(detail=True)
+    payload["result"]["boards"][0]["recovery_guard"] = value
+
+    result = _run_recovery_guard_status(launcher, tmp_path, payload)
+
+    assert result.returncode == 78
+    assert json.loads(result.stderr) == {"error": {"code": "CONTROL_OUTPUT_INVALID"}}
+
+
+@pytest.mark.parametrize("field", list(_recovery_guard_fixture()))
+def test_board_status_recovery_guard_requires_every_public_field(launcher, tmp_path, field):
+    payload = _recovery_guard_status_payload(detail=True)
+    del payload["result"]["boards"][0]["recovery_guard"][field]
+
+    result = _run_recovery_guard_status(launcher, tmp_path, payload)
+
+    assert result.returncode == 78
+    assert json.loads(result.stderr) == {"error": {"code": "CONTROL_OUTPUT_INVALID"}}
+
+
+@pytest.mark.parametrize("field", ["token", "token_sha256", "board_id", "proof_path"])
+def test_board_status_recovery_guard_rejects_private_or_unknown_fields(launcher, tmp_path, field):
+    payload = _recovery_guard_status_payload(detail=True)
+    payload["result"]["boards"][0]["recovery_guard"][field] = "must-not-project"
+
+    result = _run_recovery_guard_status(launcher, tmp_path, payload)
+
+    assert result.returncode == 78
+    assert json.loads(result.stderr) == {"error": {"code": "CONTROL_OUTPUT_INVALID"}}
+    assert b"must-not-project" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("transaction_id", "7B13D47A-0D80-4C1E-8882-4E275EB15B40"),
+        ("transaction_id", "7b13d47a-0d80-0c1e-8882-4e275eb15b40"),
+        ("transaction_id", "7b13d47a-0d80-9c1e-8882-4e275eb15b40"),
+        ("transaction_id", "7b13d47a-0d80-4c1e-7882-4e275eb15b40"),
+        ("transaction_id", None),
+        ("generation", "not-a-uuid"),
+        ("generation", 7),
+        ("manifest_sha256", "A" * 64),
+        ("manifest_sha256", "g" * 64),
+        ("manifest_sha256", "a" * 63),
+        ("manifest_sha256", "a" * 65),
+        ("manifest_sha256", "a" * 64 + "\n"),
+        ("manifest_sha256", None),
+        ("armed_at", "2026-11-11T06:00:00"),
+        ("armed_at", "2026-02-30T06:00:00Z"),
+        ("armed_at", "2026-11-11T25:00:00Z"),
+        ("armed_at", 0),
+        ("holder_id", "hld-01a0930d-4df3-4035-88ca-6fd3095a50ae"),
+        ("holder_id", "hld-01a0930d-4df3-7035-78ca-6fd3095a50ae"),
+        ("holder_id", ""),
+        ("holder_session", ""),
+        ("holder_session", "a" * 256),
+        ("holder_session", "한" * 86),
+        ("holder_session", "session\nname"),
+        ("holder_session", "session\x00name"),
+        ("holder_session", "session\x7fname"),
+        ("holder_session", False),
+        *[(field, "\ud800") for field in _recovery_guard_fixture()],
+    ],
+)
+def test_board_status_recovery_guard_rejects_malformed_fields(launcher, tmp_path, field, value):
+    payload = _recovery_guard_status_payload(detail=True)
+    payload["result"]["boards"][0]["recovery_guard"][field] = value
+
+    result = _run_recovery_guard_status(launcher, tmp_path, payload)
+
+    assert result.returncode == 78
+    assert json.loads(result.stderr) == {"error": {"code": "CONTROL_OUTPUT_INVALID"}}
+
+
+@pytest.mark.parametrize("session", ["a" * 255, "한" * 85])
+def test_board_status_recovery_guard_preserves_maximum_utf8_session(launcher, tmp_path, session):
+    payload = _recovery_guard_status_payload(detail=True)
+    payload["result"]["boards"][0]["recovery_guard"]["holder_session"] = session
+
+    result = _run_recovery_guard_status(launcher, tmp_path, payload)
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == payload
+
+
+@pytest.mark.parametrize("version", range(1, 9))
+def test_board_status_recovery_guard_accepts_supported_uuid_versions(launcher, tmp_path, version):
+    payload = _recovery_guard_status_payload(detail=True)
+    guard = payload["result"]["boards"][0]["recovery_guard"]
+    guard["transaction_id"] = f"7b13d47a-0d80-{version}c1e-8882-4e275eb15b40"
+    guard["generation"] = f"01a0930d-4df3-{version}035-88ca-6fd3095a50ae"
+    guard["armed_at"] = "2026-11-11T15:00:00.000+09:00"
+
+    result = _run_recovery_guard_status(launcher, tmp_path, payload)
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == payload
+
+
+@pytest.mark.parametrize("subcommand", ["recovery-inspect", "recovery-arm", "recovery-clear"])
+def test_board_status_recovery_guard_support_does_not_expand_commands(launcher, subcommand):
+    def forbidden_runner(*args, **kwargs):
+        pytest.fail("unsupported recovery commands must not invoke a provider or control")
+
+    result = launcher.run_program(
+        ["board", subcommand, "pim"], command_runner=forbidden_runner,
+    )
+
+    assert result.returncode == 2
+    assert json.loads(result.stderr) == {"error": {"code": "INVALID_ARGUMENT"}}
