@@ -193,6 +193,70 @@ def test_transparent_execution_launcher_argument_data_remains_unrelated(command)
 @pytest.mark.parametrize(
     "command",
     [
+        "rtk gh pr create --base master",
+        "rtk proxy gh pr create --base master",
+        "rtk /usr/bin/gh pr create --base master",
+        "xargs -0 gh pr create --base master",
+        "npx gh pr create --base master",
+        "unbuffer gh pr create --base master",
+        "nohup rtk gh pr create --base master",
+        '"FOO=1" gh pr create',
+        "bash script.sh gh pr create",
+        "bash -s gh pr create < run.sh",
+        "bash -c '\"$@\"' _ gh pr create",
+        "sh -c 'exec \"$@\"' sh gh pr create",
+    ],
+)
+def test_unknown_launcher_candidates_are_ambiguous(command):
+    assert scan_pr_create(command) == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "UNKNOWN_LAUNCHER"
+    )
+    assert scan_pr_create(command, expected_base="master").kind is (
+        ScanKind.AMBIGUOUS_CANDIDATE
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "case x in *) rtk gh pr create --base master ;; esac",
+        "f() { :; }; xargs -0 gh pr create --base master",
+        "case x in *) bash script.sh gh pr create ;; esac",
+        "case x in *) bash -s gh pr create ;; esac",
+        "case x in *) bash -c '\"$@\"' _ gh pr create ;; esac",
+    ],
+)
+def test_unknown_launcher_candidates_are_ambiguous_without_a_full_parse(command):
+    assert scan_pr_create(command).kind is ScanKind.AMBIGUOUS_CANDIDATE
+
+
+def test_unknown_launcher_candidate_beyond_the_size_limit_is_ambiguous():
+    command = "rtk gh pr create --base master; echo " + "x" * MAX_COMMAND_BYTES
+
+    assert scan_pr_create(command) == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "COMMAND_LIMIT"
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ": gh pr create",
+        "true gh pr create",
+        "false gh pr create",
+        "echo gh pr create --base master",
+        "bash -c 'echo ok' _ pr create",
+        "rtk gh pr view 1",
+        "case x in *) printf gh pr create ;; esac",
+    ],
+)
+def test_argument_only_commands_with_pr_create_words_remain_unrelated(command):
+    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
         "builtin builtin command /usr/bin/gh pr create --base master",
         "builtin -- builtin -- exec /usr/bin/gh pr create --base master",
     ],
@@ -506,7 +570,6 @@ def test_wrapper_option_data_stays_ignored_at_token_limit(tail):
         "printf /usr/bin/gh pr create",
         "gh\npr create",
         "X=gh pr create",
-        '"FOO=1" gh pr create',
         "bash -c gh pr create",
         "bash -c $'printf\\nx'",
         "echo './gh\npr create'",
@@ -969,9 +1032,15 @@ def test_deep_backtick_child_preserves_outer_argument_context():
 
 
 def test_escaped_digit_is_not_a_numeric_fd_hint():
-    command = ("x;" * MAX_TOKENS) + r"\2>/tmp/x gh pr create"
+    # "bash -c 'gh pr create'" is a candidate only when it runs as the command,
+    # so the result tells whether "\2" was read as a word or as an fd number.
+    command = ("x;" * MAX_TOKENS) + r"\2>/tmp/x bash -c 'gh pr create'"
+    unescaped = ("x;" * MAX_TOKENS) + "2>/tmp/x bash -c 'gh pr create'"
 
     assert scan_pr_create(command) == ScanResult(ScanKind.NO_MATCH, "TOKEN_LIMIT")
+    assert scan_pr_create(unescaped) == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "TOKEN_LIMIT"
+    )
 
 
 @pytest.mark.parametrize(

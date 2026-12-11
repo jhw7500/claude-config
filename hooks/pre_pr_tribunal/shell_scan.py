@@ -63,6 +63,7 @@ _ALWAYS_AMBIGUOUS_FAILURES = {
     "PR_CREATE_ALIAS",
     "TARGET_BINDING",
     "TARGET_OVERRIDE",
+    "UNKNOWN_LAUNCHER",
     "UNSAFE_PR_CONTEXT",
 }
 
@@ -177,6 +178,9 @@ _ENV_LONG_OPTIONS = frozenset(
 _ENV_LONG_VALUE_OPTIONS = {"--chdir", "--unset"}
 _ENV_SHORT_FLAGS = frozenset("iv0")
 _SHELLS = {"sh", "bash", "dash"}
+# Commands that never run their arguments. Any other command the scanner does not
+# model may launch an unquoted `gh ... pr create` among its arguments.
+_DATA_COMMANDS = frozenset({"echo", "printf", ":", "true", "false"})
 _SHELL_LONG_VALUE_OPTIONS = {"--init-file", "--rcfile"}
 _SHELL_CONTROL_PREFIXES = {
     "!",
@@ -865,13 +869,16 @@ def _scan_simple_command(
         return False
     if name in _SHELLS:
         script = _shell_command_string(arguments)
+        positional = _shell_positional_arguments(arguments, script)
         if script is None:
+            _reject_launched_pr_create(positional)
             return False
         if script.dynamic:
             if script.ansi_c and _has_unquoted_candidate_hint(script.text):
                 raise ScanFailure("ANSI_C_QUOTE")
             if not script.ansi_c and _has_unquoted_candidate_hint(script.text):
                 raise ScanFailure("DYNAMIC_SHELL_SCRIPT")
+            _reject_launched_pr_create(positional)
             return False
         if not script.dynamic and not script.nested:
             parser = _Parser(script.text, budget)
@@ -883,7 +890,11 @@ def _scan_simple_command(
                 raise ScanFailure("UNSAFE_PR_CONTEXT")
             if matched and expected_base is not None and target_assignment:
                 raise ScanFailure("TARGET_OVERRIDE")
+            if not matched:
+                _reject_launched_pr_create(positional)
             return matched
+    if name not in _DATA_COMMANDS:
+        _reject_launched_pr_create(arguments)
     return False
 
 
@@ -1648,6 +1659,22 @@ def _could_contain_gh_pr_create(words: list[_Word]) -> bool:
     )
 
 
+def _reject_launched_pr_create(words: list[_Word]) -> None:
+    if _could_contain_gh_pr_create(words):
+        raise ScanFailure("UNKNOWN_LAUNCHER")
+
+
+def _shell_positional_arguments(
+    arguments: list[_Word], script: _Word | None
+) -> list[_Word]:
+    if script is None:
+        return arguments
+    for index, word in enumerate(arguments):
+        if word is script:
+            return arguments[index + 1 :]
+    return arguments
+
+
 def _contains_pr_create(words: list[_Word]) -> bool:
     return any(
         not left.dynamic
@@ -2144,13 +2171,15 @@ class _StreamingHint:
                 elif action == "value":
                     frame.phase = "SHELL_OPTION_VALUE"
                 elif action == "end":
-                    frame.phase = "ARGS"
+                    if executable_gh:
+                        return True
+                    frame.phase = "UNKNOWN_WRAPPER"
         elif frame.phase == "SHELL_OPTION_VALUE":
             frame.phase = "SHELL_OPTION"
         elif frame.phase == "SHELL_SCRIPT":
             if static:
                 self.work.add(text)
-            frame.phase = "ARGS"
+            frame.phase = "UNKNOWN_WRAPPER"
         frame.reset_word()
         return False
 
@@ -2189,8 +2218,10 @@ class _StreamingHint:
             frame.phase = "UNKNOWN_WRAPPER"
         elif name in _SHELLS:
             frame.phase = "SHELL_OPTION"
-        else:
+        elif name in _DATA_COMMANDS:
             frame.phase = "ARGS"
+        else:
+            frame.phase = "UNKNOWN_WRAPPER"
         return False
 
     def _push_command(self, terminator: str) -> None:

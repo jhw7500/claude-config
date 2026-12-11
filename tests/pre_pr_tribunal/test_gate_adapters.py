@@ -1048,6 +1048,9 @@ def test_alias_and_coproc_forms_are_command_ambiguous(
         "taskset -ca 0 /usr/bin/gh pr create --base master",
         "taskset -ac 0 /usr/bin/gh pr create --base master",
         "taskset -c -a 0 /usr/bin/gh pr create --base master",
+        "rtk /usr/bin/gh pr create --base master",
+        "xargs -0 /usr/bin/gh pr create --base master",
+        "bash script.sh /usr/bin/gh pr create --base master",
     ),
 )
 def test_control_and_execution_wrappers_are_command_ambiguous(
