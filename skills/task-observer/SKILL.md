@@ -103,12 +103,13 @@ above).
    reads `never` indefinitely: (a) take the scheduler's output root from
    its registration (the registered cron line, or
    `skill-observations/scheduler-registered.txt` when it records the root);
-   (b) open the newest REVIEW.md under that root; (c) find this log's exact
-   canonical path in it with a completed classification — a source listed
-   as skipped or unreadable is not a receipt; (d) state the result as "last
-   scheduled review: <run id>, <N> classified" or "no receipt". Only with
-   no receipt does the marker alone decide. When offering the review, name
-   the observations that postdate that run — only those are new to a review.
+   (b) read the run reports (REVIEW.md) newest first by review time;
+   (c) stop at the first completed classification for this log's exact
+   canonical path. If a run skipped, omitted, or could not read this source,
+   continue to earlier reports. (d) State "last scheduled review: <run id>,
+   <N> classified" for the match, or "no receipt" if none qualifies.
+   Use the later of the verified receipt time and the source marker's date.
+   When offering the review, name the observations added since that review.
 4. Once per session: if no CLAUDE.md (or equivalent) activation instruction
    for this skill exists, briefly suggest adding one (see
    `references/environments.md`). Skip if already configured.

@@ -140,8 +140,6 @@ for source in sources:
     for number in headers:
         locations[int(number)].append(str(source))
 
-if not locations:
-    raise SystemExit("No observation headers; check the source directory.")
 duplicates = sorted(n for n, files in locations.items() if len(files) > 1)
 for n in duplicates:
     print(f"{n}: {', '.join(locations[n])}")
@@ -149,7 +147,8 @@ raise SystemExit(bool(duplicates))
 PY
 ```
 
-Exit zero with empty output is the pass. A nonzero exit is an input or read
+A readable log with zero observations also passes this duplicate check.
+Continue to the active principles check below. Exit zero with empty output is the pass. A nonzero exit is an input or read
 failure or a duplicate, not a clean result. Run this guard from one observation
 source root at a time; do not combine logs from different projects. The
 append-time checks only stop new collisions;
