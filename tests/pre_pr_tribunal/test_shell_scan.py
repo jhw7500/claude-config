@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from pre_pr_tribunal.shell_scan import (
@@ -1099,3 +1101,165 @@ def test_comment_cannot_supply_a_redirection_operand():
 @pytest.mark.parametrize("command", [None, b"gh pr create", "gh\x00pr create"])
 def test_non_strings_and_nul_are_deterministic_no_match(command):
     assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+
+
+# Issue #287 (unit A): non-literal gh behind launchers and wrappers, the
+# `new` alias after an expansion or unknown option, glob words that cannot
+# name pr/create/new, and scan time bounded in the word count.
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rtk $GH pr create --base master",
+        "rtk /usr/bin/g[h] pr create --base master",
+        "rtk {gh,} pr create --base master",
+        "rtk $GH pr --title t create",
+        "nohup $GH pr create",
+        "sudo g? pr create",
+        "r?k $GH pr create",
+        "$L $GH pr create",
+        "nice $GH pr create",
+        "stdbuf -o0 $GH pr create",
+        "setsid g? pr create",
+        "sh -c x $GH pr create",
+        "command -x $GH pr create",
+        "env -x $GH pr create",
+        "rtk * pr create",
+        "rtk g? pr x* create",
+        pytest.param("rtk " + "$a " * 2000 + "pr create", id="rtk-2000-vars-pr-create"),
+        "$GH --repo o/r pr create",
+        "exec $GH --repo o/r pr create",
+        "rtk $GH --repo o/r pr create",
+        "rtk {f..h}{g..h} pr create",
+        "rtk {x,{z,gh}} pr create",
+        "rtk {a,b,c,d,e,f,g,h}{a,b,c,d,e,f,g,h}{a,b} pr create",
+        r"rtk \${x,/gh} pr create",
+        "rtk '$'{x,/gh} pr create",
+        r"rtk /usr/bin/[\${x,g]h} pr create",
+    ],
+)
+def test_non_literal_gh_after_launcher_or_wrapper_is_ambiguous(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh x* pr new",
+        "$GH pr new",
+        "gh pr --title t new",
+        "rtk gh pr --title t new",
+        "gh --unknown pr new",
+        "gh --unknown pr --title t create",
+        "gh $((-1)) x pr new",
+    ],
+)
+def test_pr_create_after_expansion_or_unknown_option_is_ambiguous(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep -n gh docs/*.md skills/*/SKILL.md",
+        "rg -l gh *.md *.py",
+    ],
+)
+def test_globs_that_cannot_name_pr_or_create_are_not_candidates(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr x* new",
+        "gh pr *.md new",
+        "rtk gh pr x* new",
+        "gh pr x* create",
+        "gh pr n*",
+        "gh P[R] create",
+        "gh pr C*",
+        "gh ${X} create",
+        "gh $OPTS pr create --base master",
+    ],
+)
+def test_expansions_that_can_name_pr_create_stay_ambiguous(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rtk gh pr list --label new",
+        "grep -n gh README.md",
+        'grep -n "$PAT" docs/*.md skills/*/SKILL.md',
+        "rg $Q src/*.rs tests/*.rs",
+        "cat $D/a* $D/b* $D/c*",
+        "cat $(ls) $(ls) $(ls)",
+        "cat *",
+        "ls -la *",
+        "du -sh *",
+        "ls *.c *.h *.txt",
+        "mkdir -p {src,test}",
+        "cat {a..c} {d..f} {g..i}",
+        "rtk {x,y{z,gh}} pr create",
+        r"cp \${a,b} x",
+        "cat {a,b} {c,d} {e,f}",
+        "cp file{,.bak}",
+    ],
+)
+def test_ordinary_expansion_commands_stay_no_match(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+
+
+@pytest.mark.parametrize(
+    ("command", "kind"),
+    [
+        pytest.param("gh pr " + "*" * 200 + "z", ScanKind.NO_MATCH, id="gh-pr-200-stars-z"),
+        pytest.param(
+            "rtk gh pr " + "*" * 200 + "z", ScanKind.NO_MATCH, id="rtk-gh-pr-200-stars-z"
+        ),
+        pytest.param("rtk " + "gh $a " * 2000, ScanKind.NO_MATCH, id="rtk-2000-gh-var"),
+        pytest.param("rtk gh " + "-R " * 2046 + "x", ScanKind.NO_MATCH, id="rtk-gh-2046-repo-options"),
+        pytest.param("A=$x " * 4000 + "true", ScanKind.NO_MATCH, id="4000-dynamic-assignments"),
+        pytest.param(
+            "rtk " + ("x" + "*" * 4090 + "z ") * 60,
+            ScanKind.NO_MATCH,
+            id="rtk-60-long-star-runs",
+        ),
+        pytest.param(
+            "rtk " + ("{0..31}x" + "*" * 4000 + "z ") * 4,
+            ScanKind.NO_MATCH,
+            id="rtk-4-braced-long-star-runs",
+        ),
+        pytest.param(
+            "rtk "
+            + ("{" + ",".join(f"a{n:02d}" for n in range(64)) + "}" + "*" * 3800 + "/gh ")
+            * 60,
+            ScanKind.NO_MATCH,
+            id="rtk-60-wide-braced-star-runs",
+        ),
+        pytest.param(
+            "rtk " + ("{0..31}x" + "*" * 4000 + "z ") * 60,
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            id="exhausted-match-budget-fails-safe",
+        ),
+    ],
+)
+def test_expansion_heavy_commands_finish_quickly(command, kind):
+    started = time.perf_counter()
+    result = scan_pr_create(command, expected_base="master")
+    elapsed = time.perf_counter() - started
+    assert result.kind is kind, result
+    assert elapsed < 1.0, elapsed
