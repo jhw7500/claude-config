@@ -49,6 +49,9 @@ ERROR_REASON_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 BOARD_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}$")
 HOLDER_ID_RE = re.compile(r"^hld-[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 RESERVATION_ID_RE = re.compile(r"^rsv-[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+RUNTIME_SESSION_BINDING_RE = re.compile(r"^s-[0-9a-f]{32}:[0-9a-f]{64}$")
+RECOVERY_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 BOARD_SUBCOMMANDS = frozenset({"status", "acquire", "with"})
 HANDOFF_SECTION_NAMES = frozenset(
     {
@@ -897,6 +900,17 @@ def _keyring_environment(home: Path, source: Mapping[str, str], *, uid: int) -> 
     return env
 
 
+def _runtime_session_binding_environment(source: Mapping[str, str]) -> dict[str, str]:
+    """Forward only the validated immutable-runtime session pin."""
+
+    binding = source.get("JHW_RUNTIME_SESSION_BINDING")
+    if binding is None:
+        return {}
+    if RUNTIME_SESSION_BINDING_RE.fullmatch(binding) is None:
+        raise LauncherError("RUNTIME_SESSION_BINDING_INVALID")
+    return {"JHW_RUNTIME_SESSION_BINDING": binding}
+
+
 def _child_environment(
     home: Path,
     source: Mapping[str, str],
@@ -916,6 +930,7 @@ def _child_environment(
             "NOTION_API_KEY": credentials.notion,
         }
     )
+    env.update(_runtime_session_binding_environment(source))
     socket_path = source.get("SSH_AUTH_SOCK")
     if socket_path:
         try:
@@ -943,6 +958,7 @@ def _board_environment(
 
     env = _base_identity_environment(home, source, uid=uid)
     env.update({"GCM_INTERACTIVE": "Never", "GIT_TERMINAL_PROMPT": "0", **config})
+    env.update(_runtime_session_binding_environment(source))
     socket_path = source.get("SSH_AUTH_SOCK")
     if socket_path:
         try:
@@ -1737,7 +1753,7 @@ def _validate_board_summary(value: object) -> dict[str, object]:
     summary = _exact_object(
         value,
         {"board_id", "interfaces", "holder_count", "reservation_count", "expired_holder_count"},
-        {"description"},
+        {"description", "recovery_guard_armed"},
     )
     projected: dict[str, object] = {
         "board_id": _board_id(summary["board_id"]),
@@ -1750,6 +1766,11 @@ def _validate_board_summary(value: object) -> dict[str, object]:
         raise LauncherError("CONTROL_OUTPUT_INVALID")
     if "description" in summary:
         projected["description"] = _bounded_text(summary["description"], maximum=255)
+    if "recovery_guard_armed" in summary:
+        armed = summary["recovery_guard_armed"]
+        if not isinstance(armed, bool):
+            raise LauncherError("CONTROL_OUTPUT_INVALID")
+        projected["recovery_guard_armed"] = armed
     return projected
 
 
@@ -1811,11 +1832,32 @@ def _validate_board_reservation(value: object) -> dict[str, object]:
     }
 
 
+def _validate_board_recovery_guard(value: object) -> dict[str, object]:
+    guard = _exact_object(
+        value,
+        {"transaction_id", "manifest_sha256", "generation", "armed_at",
+         "holder_id", "holder_session"},
+    )
+    # Public guard fields are strings; reject lone surrogates before UTF-8 validation.
+    fields = {
+        key: _bounded_zod_text(item, maximum=255)
+        for key, item in guard.items()
+    }
+    return {
+        "transaction_id": _canonical_id(fields["transaction_id"], RECOVERY_UUID_RE),
+        "manifest_sha256": _canonical_id(fields["manifest_sha256"], SHA256_RE),
+        "generation": _canonical_id(fields["generation"], RECOVERY_UUID_RE),
+        "armed_at": _timestamp(fields["armed_at"]),
+        "holder_id": _holder_id(fields["holder_id"]),
+        "holder_session": _bounded_text(fields["holder_session"], maximum=255),
+    }
+
+
 def _validate_board_detail(value: object, *, requested_board: str) -> dict[str, object]:
     detail = _exact_object(
         value,
         {"board_id", "interfaces", "holders", "reservations", "truncated"},
-        {"description"},
+        {"description", "recovery_guard"},
     )
     if _board_id(detail["board_id"]) != requested_board:
         raise LauncherError("CONTROL_OUTPUT_INVALID")
@@ -1837,6 +1879,9 @@ def _validate_board_detail(value: object, *, requested_board: str) -> dict[str, 
     }
     if "description" in detail:
         projected["description"] = _bounded_text(detail["description"], maximum=255)
+    if "recovery_guard" in detail:
+        guard = detail["recovery_guard"]
+        projected["recovery_guard"] = None if guard is None else _validate_board_recovery_guard(guard)
     return projected
 
 
