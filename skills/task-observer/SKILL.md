@@ -109,7 +109,10 @@ above).
    continue to earlier reports. (d) State "last scheduled review: <run id>,
    <N> classified" for the match, or "no receipt" if none qualifies.
    Use the later of the verified receipt time and the source marker's date.
-   When offering the review, name the observations added since that review.
+   When offering the review, name newly added observations only if a source
+   snapshot or a complete inventory of observation IDs from that review
+   supports the comparison. If only a timestamp or count is available,
+   say that the newly added observations could not be identified.
 4. Once per session: if no CLAUDE.md (or equivalent) activation instruction
    for this skill exists, briefly suggest adding one (see
    `references/environments.md`). Skip if already configured.
