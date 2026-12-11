@@ -209,6 +209,8 @@ The current contract binds Reviewer B's `review_budget` to the snapshot risk flo
 }
 ```
 
+The example covers one changed path. With two changed paths that one execution supports, such as `scripts/example.py` and its test `tests/test_example.py`, the report carries two claims, `B-R1-C001` and `B-R1-C002`, that both cite `B-R1-E001`, and the coverage block is `"primary_entry_paths": [{"path": "scripts/example.py", "claim_id": "B-R1-C001"}, {"path": "tests/test_example.py", "claim_id": "B-R1-C002"}]`.
+
 ## Complete Reviewer C empty report
 
 <!-- valid-reviewer-c -->

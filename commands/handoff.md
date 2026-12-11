@@ -36,6 +36,7 @@ Use `git rev-parse --show-toplevel` to find the repo root. From here on, "the ha
 - Rewrite the "Context for the next tool" section from scratch every time. Don't leave stale narrative.
 - Don't add new top-level sections. Keep the template stable so consumers know where to look.
 - Don't ask before saving. This is a one-shot operation.
+- After saving, run `git check-ignore -q <handoff file>`. If the file is not ignored, append `(not git-ignored: add its pattern to .git/info/exclude)` after the path in the saved line — an untracked snapshot at the repo root blocks clean-worktree gates such as the pre-PR Tribunal.
 - If you genuinely have no new information to add (e.g. ran twice in a row), update the timestamp and skip the rest.
 - Write the file content in English so any tool (Codex, Cursor, fresh Claude) can consume it without translation friction.
 - One handoff = one session. Do not merge unrelated sessions into the same file. If the current work doesn't match the existing file's "Active Task", warn the user once and ask whether to overwrite or pick a different session name — do not silently clobber another session's state.
