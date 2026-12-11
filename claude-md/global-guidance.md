@@ -19,7 +19,7 @@ This file (`~/.claude/global-guidance.md`) is imported from `~/.claude/CLAUDE.md
 3. **Independent verification is mandatory (독립 검증 필수)** — after implementing, use an independent means of verification in addition to self-checking.
 4. **Minimize the change scope** — change only what was requested. No "improving", refactoring or adding comments to surrounding code.
 5. **Check tests first** — run the existing tests before modifying to learn the current state.
-6. **Prefer reversible changes** — confirm in advance before irreversible operations (force push, drop table, etc.).
+6. **Prefer reversible changes** — confirm in advance before irreversible operations (force push, drop table, etc.). Before claiming a duplicate survives deletion, verify its retention rule or report 손실 범위 미확인.
 7. **Respond in Korean** — every reply, explanation, report and question to the user is written in Korean, even though this guidance is in English.
 8. **Two handoff layers (Handoff 층위 분리)** — the two handoffs differ in artifact and purpose, so both are used (revised 2026-08-22; the old "single handoff" rule is retired):
    - **Task Handoff (canonical)**: for jhw-control Project Control Tasks (`/jhw:task`), the canonical hand-over path is `task finish --status handoff` → in a new session `/jhw:task resume <tsk-id>`. The jhw-control record (Registry) is canonical for Task state, evidence and next steps. `.ai/handoff.md` is a local copy produced by the tool; never write or edit it directly.
@@ -65,6 +65,7 @@ When the user asks to request a GitHub PR review, include the Codex GitHub App b
 - If background work is running, state what is running.
 - Right after modifying code, say (what / which file / what will be verified).
 - When blocked, share it immediately (where it is blocked / causes ruled out / next workaround).
+- Give every decision item one label: `권장: …` or `권장 없음 — A/B 중 선택 필요`. Match label and item counts.
 - Do not call tools back to back in silence.
 
 ---
@@ -98,7 +99,7 @@ When the user asks to request a GitHub PR review, include the Codex GitHub App b
 
 **Trigger**: when an issue or request already describes a simpler approach and you are about to design a different one, or when introducing a new abstraction, a multi-file change or new state.
 
-1. **Write a 200-word design note first.** It holds only three things — ① the chosen approach ② **why it beats the simpler approach already written in the issue** ③ the two most plausible failure modes.
+1. **Write a 200-word design note first.** It holds only three things — ① the chosen approach ② **why it beats the simpler approach already written in the issue** ③ the two most plausible failure modes. Check each failure mode against comparable repository assets; label general risks separately.
 2. **Get approach-level feedback only.** Show reviewers (`/jhw:ship` review round, `code-reviewer`, `critic`) this note first, not code. Implementation details are out of scope at this stage.
 3. **If the reviewer prefers the original proposal, take it and drop the design.** Do not defend the more complex option. A design note is a document that *tests* the approach, not one that *sells* it.
 4. **A note that exceeds 200 words is itself a signal** — the approach is more complex than needed. Shorten and rewrite it, or go back to the simpler approach.
@@ -114,9 +115,9 @@ When the user asks to request a GitHub PR review, include the Codex GitHub App b
 Coordinates, quoted numbers, memory and delegated reports are only **pointers telling you where to look**; they do not guarantee what is there. Before using one in a judgment, re-read the primary source at that spot now and write it down together with what you read.
 
 1. **Quote coordinates together with content.** When writing `file:line`, attach one line of the actual content at that spot. If you cannot, you have not opened it yet, so do not use it as a premise. Coordinates given by a subagent are the same until you open them yourself.
-2. **Design premises start from the code location that enforces the behavior.** A design that relies on "the system does X" must, before the note is written, find the location that enforces X and quote it as in 1. If it is not found, record the search scope (repo source, installed copy, config, CI, etc.), mark X as an "enforcement unconfirmed" (강제 미확인) premise, and do not build a mechanism-changing design on it. Do not conclude that X is mere convention just because it was not found either.
-3. **Numbers written in issues and documents are claims.** Recompute direction-setting numbers from the raw data and record the raw-data path, the calculation method and the search scope. If you cannot recompute one, mark it "quoted (unverified)" (인용(미검증)) and do not build a design on it.
-4. **Re-print decision-critical values where you use them.** Values such as floors, thresholds, caps and version boundaries are never written from memory, even if you saw them earlier in the same session. Memory does not just fade; it turns into "what such values usually are", and the more the value matches conventional wisdom, the less you think to re-check it.
+2. **Design premises start from the code location that enforces the behavior.** A design that relies on "the system does X" must, before the note is written, find the location that enforces X and quote it as in 1. If it is not found, record the search scope (repo source, installed copy, config, CI, etc.), mark X as an "enforcement unconfirmed" (강제 미확인) premise, and do not build a mechanism-changing design on it. Do not conclude that X is mere convention just because it was not found either. For “only”, “once” or “never”, enumerate state writers and resets. Check delegated claims against possible counterexamples.
+3. **Numbers written in issues and documents are claims.** Recompute direction-setting numbers from the raw data and record the raw-data path, the calculation method and the search scope. If you cannot recompute one, mark it "quoted (unverified)" (인용(미검증)) and do not build a design on it. Verify defaults and approval costs against supplier source or shipped binaries, including coupled constants. Label estimates and report corrections before acting on approval.
+4. **Re-print decision-critical values where you use them.** Values such as floors, thresholds, caps and version boundaries are never written from memory, even if you saw them earlier in the same session. Memory does not just fade; it turns into "what such values usually are", and the more the value matches conventional wisdom, the less you think to re-check it. Query full SHAs and run IDs at use time; compare with local values before filtering.
 5. **Impose an obligation only within what the mechanism that fulfills it can produce today.** Before making a rule "back X with M", count the artifacts M can produce now. If they are poorer than what is submitted today, the rule is a regression, not an improvement.
 6. **Verify "just assembling existing parts" at the joints.** Each part existing on its own is not enough. Write the value you intend to insert once, as-is, in the current grammar/schema/allow-list of that spot. If it cannot be written, it is an extension, not an assembly.
 
@@ -144,7 +145,7 @@ When writing a design note for "Validate the approach before implementing", the 
 **Trigger**: when about to report a diagnosis such as "the cause is X", "it is because of X" or "X is the problem" (원인은 X다 / X 때문이다 / X가 문제다).
 
 **Mandatory self-check (right before reporting)**:
-1. What **single fact would falsify** X? (function signature, call path, return-value propagation, release/merge state, actual config value, etc.)
+1. What **single fact would falsify** X? (function signature, call path, return-value propagation, release/merge state, actual config value, etc.) For automatic triggers, compare measured values with actual thresholds and investigate mismatches.
 2. Did you **check that fact directly**? Matching log numbers, temporal proximity or circumstantial fit are not checks.
 3. **Did you read the output already in hand to the end?** Especially when the thing reporting failure is a tool or script you built, before suspecting the target, first check **whether the tool actually performed the action it claims** (its own output must not show "skipped / not run / early return / unobservable").
 4. Did you **mark what you could not check as an estimate** (추정)? Did you avoid mixing it with confirmed facts?
@@ -159,7 +160,7 @@ When writing a design note for "Validate the approach before implementing", the 
 
 **Trigger**: right before **every** command or tool call made to check a fact — `grep`/`rg`/`find`/`git`/`jq`/`readelf`/scripts, whatever the form.
 
-1. **Do not plant conclusions in commands.** No `|| echo "없음 → X 뿐"` (none → only X) patterns. When the tool finds nothing, the shell prints **the assumption you wrote in advance**, and you read it back as the tool's finding. Such a command is structurally unfalsifiable. Use only neutral markers — `|| echo "(no match)"`.
+1. **Do not plant conclusions in commands.** No `|| echo "없음 → X 뿐"` (none → only X) patterns. When the tool finds nothing, the shell prints **the assumption you wrote in advance**, and you read it back as the tool's finding. Such a command is structurally unfalsifiable. Use only neutral markers — `|| echo "(no match)"`. Capture the status immediately (`grep -c ...; rc=$?; printf 'rc=%s\n' "$rc"`). A zero count with status 1 means no match. Check word boundaries and inspect matched lines.
 
 2. **Attach the search scope to negative claims.** Not "X is the only one" but "in A/B, which I searched, only X". For a global claim, do a global search (`grep -rn` naming the target directories). Do not promote *absence within the searched scope* to *does not exist*.
 
@@ -167,13 +168,14 @@ When writing a design note for "Validate the approach before implementing", the 
 
 3. **"only / all / always / must" (유일 / 전부 / 항상 / 반드시) are stop signs.** To use such a word you must be able to present exhaustive search results alongside it. If you cannot, drop the word.
 
-4. **Cheap deterministic experiments before static reasoning.** Before starting to reason, ask "can I just run it now?". It usually takes seconds.
+4. **Cheap deterministic experiments before static reasoning.** Before starting to reason, ask "can I just run it now?". It usually takes seconds. Before changing state, check existing readers and read-only queries.
 
    | Question | Deterministic experiment |
    |---|---|
    | What is the build config | Change the config and actually regenerate (e.g. kernel `olddefconfig`) |
    | What state is the device in | Query that device directly |
    | Is there a binary dependency | `readelf -sW ... \| awk '$7=="UND"'` |
+   | Does target X now depend on file F | With `make -n X` reporting up to date: `make -n -W F X` (reruns) and a control `make -n -W F Y` (up to date) |
 
 5. **Observation ≠ implication.** A single observation being *compatible* with a hypothesis is different from it *implying* the hypothesis. A plausible mechanism plus one matching observation makes the story smooth, and the smoothness gets mistaken for evidence. Do not build a general claim on one observation.
 
@@ -183,7 +185,7 @@ When writing a design note for "Validate the approach before implementing", the 
 
 8. **Bind verification runs to their inputs.** For baseline and completion tests, record the intended absolute cwd, the command, the actual inputs (not just the SHA but the relevant uncommitted source, fixtures and config), the execution environment (interpreter absolute path and version, dependency source, number of collected tests), the expected range and the actual run/fail/skip counts, the target exit code and the raw log location. Editing inputs during a run is forbidden; to keep editing in parallel, run on a separate pinned working copy that nobody writes to, and make the edits elsewhere. Do not substitute candidate code for the pre-change baseline. Identical before/after digests do not rule out an intermediate change and recovery. A run during which input changes were observed is not attributed to an existing failure or a regression. If entering the path fails, block the subsequent checks, and capture the target exit code before truncating output. Do not judge a pass by a command's exit 0 or a count of PASS strings alone. For tools without check counts, use that tool's actual success evidence. This procedure does not authorize changes to shared working copies or production environments, nor privilege escalation.
 
-**No propagation into durable artifacts**: claims not confirmed by the procedure above never go into durable artifacts such as commit messages, documents, emails or issues. Mark inferences as estimates (추정). Once a claim enters an artifact its source is laundered, it drops out of review, and later rereads of the same file skip past the falsifying line.
+**No propagation into durable artifacts**: claims not confirmed by the procedure above never go into durable artifacts such as commit messages, documents, emails or issues. Mark inferences as estimates (추정). Once a claim enters an artifact its source is laundered, it drops out of review, and later rereads of the same file skip past the falsifying line. Confirm external actions with the actor or service record. Distinguish drafts and agreed wording from sent mail; interpret replies against the sent version.
 
 **Not applicable**: the user asserted the fact and only asked for execution; immediately checkable results of a single command.
 
@@ -302,6 +304,7 @@ python3 ~/.claude/scripts/bg-hud-complete.py <tool_use_id> <status>
 **Trigger**: the moment an investigation, exploration or log analysis is **expected to take more than 3** Bash/lookup calls.
 
 - Do not run it in the main thread; **delegate it to a subagent** and bring back only the conclusion plus evidence locations (file:line, 1–2 key output lines). Do not leave raw build logs, SSH output or grep dumps in the main thread (unless the user asked for the raw output).
+- For each delegated causal, ordering or containment claim, request the command and one output line. Mark unsupported links as tentative.
 - When delegating, follow [Prevent lost subagent reports] — launch without `name`.
 - **Not applicable**: deterministic checks done in 1–2 calls; small lookups where the delegation round trip costs more than the investigation itself; strongly sequential interactive debugging that needs continuous intermediate judgment.
 
@@ -310,6 +313,9 @@ python3 ~/.claude/scripts/bg-hud-complete.py <tool_use_id> <status>
 ## HANDOFF checkpoint — HANDOFF 체크포인트 (전역)
 
 On receiving the `[HANDOFF-CHECKPOINT]` reminder, or on reaching a phase boundary (implementation done / review round ended / right after an external gate verdict is final / merge / save done), read `~/.claude/guidance/handoff-checkpoint.md` and update repo root `HANDOFF.<세션>.md` in that format.
+
+- Record issue and PR state, time and `owner/repo#N`. On resume, refresh state there. Check linked merges and cited symbols at HEAD before treating work as pending; use the old revision as a positive control when needed. Mark uncertain resolution `해소 여부 미확인`.
+- Label privileged or manual prerequisites `사용자 수행 단계` with actor, exact command and expiry or precondition. Require direct evidence before marking completion.
 
 ---
 

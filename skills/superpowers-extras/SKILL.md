@@ -76,6 +76,14 @@ its numbered steps: it means *dependent* ones one at a time.
   that code will be able to do. A size quoted before that check can be off by an
   order of magnitude — and every trade-off you weighed against it silently
   inherits the error.
+- **Read the procedure before offering ways to run it.** When the options of a
+  question are different ways of running a documented procedure, read that
+  procedure's section end to end before writing the options, and quote in the
+  question itself any sentence that forbids or prescribes one of them. A
+  keyword search finds where a topic is discussed, not what is prohibited
+  there: rules are often phrased without the keyword you searched for. After a
+  first miss of this kind, read the whole governing section before any further
+  claim about that procedure, not only before recommendations.
 
 ### Adds to Red Flags
 
@@ -186,6 +194,15 @@ condition that the real target, with a handful, never does. Where the condition
 cannot be forced in this environment, exit with a distinct **skip** status; do
 not let it report as a pass.
 
+**A "0 failures" from a concurrency stress run needs the overlap count on the
+same line.** A harness that starts instances in the background and waits
+records nothing about whether their execution windows met, so a clean result is
+what a run that happened to serialize would also give. Record each instance's
+start and end time, count the rounds whose windows overlapped, and report "0
+failures in N rounds, M overlapped". That the unfixed code failed under the
+harness shows the harness can overlap; it does not show that each later round
+did.
+
 **Choose the mutation at the contract boundary the assertion names.** When a
 characterization test cannot be made red by reverting (there is no production
 change to revert), mutate the function whose return value the test actually
@@ -206,6 +223,14 @@ of every path the test uses to find its subject. Before trusting a control run,
 print the root the harness actually resolved and assert it lies inside the
 control directory.
 
+**A control run of the old code can itself be the interference.** When the
+defect being reproduced is interference through a resource the host shares (a
+fixed path, a port, a name), running the unfixed code disturbs every other user
+of that resource. Isolate the resource before the first run of the old code: a
+private `/tmp` namespace, a container, a dedicated host. A check that nothing
+else was running at the start does not stop another run that begins during
+yours.
+
 **Replacing an interpreter of input? Compare values, not verdicts.** When a
 parser, serializer or format converter is replaced, run the old and the new
 implementation over the same fixtures and compare their outputs. Both can
@@ -214,6 +239,17 @@ return a neighbouring section's value — so a pass/fail oracle hides exactly th
 defect that matters. Keep the old implementation reachable by the test (a build
 of the previous revision, or a pinned test-side copy) until the comparison is
 done; whether it also stays in the production build is a separate decision.
+
+**For an intermittent defect, run the revert arm first and judge by rate.**
+Forcing the failing code path to run (a lowered threshold, a loop) does not by
+itself recreate the condition under which the defect appeared. Use what the log
+of an observed failure recorded about that moment as a candidate acceptance
+criterion for the reproduction, not as an established cause. Run the original
+code under your condition before the fix: zero failures in the fixed arm is
+evidence only when the original arm fails at a measurably non-zero rate under
+the same condition, and the number of runs makes that zero unlikely by chance.
+A clean original arm means the condition has not been shown to test the fix;
+it does not by itself identify which state the defect needs.
 
 ### Adds to GREEN — minimal code
 
@@ -261,6 +297,22 @@ nothing (render, parse, config dump, help text, dry run), pin it as a fixture,
 and record the capture command and tool version beside it. Check a reviewer's
 proposed flag or fix against the same capture before adopting it.
 
+**When a fixture moves to a per-run temporary directory, delete it only on
+pass.** Removing it unconditionally at exit (an `atexit` hook, a `trap`) also
+removes the logs and captured output of a failing run, which the old fixed
+location kept for diagnosis; isolating a test must not reduce what a failure
+leaves behind. Clean up at the end of the passing path and leave the directory
+in place on failure. In a design note's failure-mode check, ask where the
+diagnostics of a failed run are kept.
+
+**A hard-coded input location is a verification barrier you can remove.** When
+the code under test reads a file at a fixed absolute path you cannot write (a
+system configuration directory), do not settle for "reading the code, it looks
+right". Make the location injectable with the smallest change — a build-time
+override such as `#ifndef` around the constant, or a parameter — as part of
+the verification work, then run the real code path against several fixtures.
+It is a legitimate production improvement; say so in review.
+
 ---
 
 ## superpowers:verification-before-completion
@@ -286,10 +338,25 @@ commit name does not itself prevent writes. An observed input change
 invalidates baseline/regression attribution; equal start/end digests do not
 exclude an intervening change and restore.
 
+Make that separation the default for a long completion run: copy the inputs to
+a fixed location at launch (the tree without `.git`), run there, and record the
+copy's digest in the run log. Waiting is when the edit happens, and repeating
+the rule louder does not stop it; a start/end digest comparison only reveals the
+wasted run afterwards, while the launch-time copy removes it.
+
 Gate directory entry before the runner. Capture the target process's exit
 status before formatting output; retain the raw log and read the actual
 summary as well. A pipeline-wide status is not necessarily the target status.
 The existing Instrument Check below governs skipped or unexecuted checks.
+
+**The directory gate covers read-only lookups too.** The capture example below
+notes that `cd target && setup; test` does not gate the test. The same holds
+for an inspection such as `cd "$G" && echo ...; git branch -vv; git log ...`:
+after a failed `cd`, every `;`-separated command runs in the session's own
+directory and prints its results under headings meant for the other tree. For
+inspections of another tree, name the target on each command (for git, its
+`-C <path>` option) or run the group in a subshell that exits when the `cd`
+fails, rather than relying on the ambient working directory.
 
 **The outer channel reports the wrapper, not the target.** A background job
 wrapped as `{ cmd; echo "EXIT=$?"; } > log` exits 0 whatever `cmd` returned, so
@@ -305,6 +372,29 @@ whose status you read, or when the wrapper's own redirection failed: print the
 log path and the target's status on one line outside the redirection, as the
 capture example below does, and confirm the log's timestamp belongs to this run.
 
+**A document under review is an input of that review.** The rule against
+editing inputs during a run covers documents being verified by agents, not only
+test runs: when the first reviewer's fixes are applied while others are still
+reading the same file, their reports carry line numbers that no longer match,
+and one of them may read a half-updated document. Hold all fixes until every
+reviewer of that file is terminal, or give each reviewer a frozen copy and
+apply fixes to the live file. Ask reviewers to quote the sentence they judge,
+never only a line number.
+
+**Rebuild a run's inputs from their recorded source paths.** A file name in a
+scratch directory does not identify its source: a re-run that looks each file
+up by basename can copy an unrelated tracked file with the same name. Record
+source-to-destination mappings in the log of the first run, rebuild from the
+recorded source path of each file, and compare the rebuilt input with the
+original input (digest) before running.
+
+**Two runs that agree prove nothing until the output shows they read different
+inputs.** A checker copied next to backup files still reads the originals when
+it holds an absolute input directory in a variable, and the matching outputs
+then look like "no new findings". Before a baseline run, grep the checker for
+its input paths and pass the input directory as an argument; print a digest or
+line count of each input in the checker's own output, and compare that first.
+
 **A cached build makes a repeated run measure less.** Diagnostics such as
 compiler warnings are emitted only for units that are actually compiled, so the
 second run of an incremental build reports zero warnings for a tree that has
@@ -315,6 +405,15 @@ test runners replay or skip unchanged tests and report them as cached or
 up to date — so for test counts too, confirm from the log that the tests
 actually executed in this run. A separate baseline checkout also keeps the rule
 above against editing a running input.
+
+**"It builds from the tracked sources" needs a clean-room build.** A build in
+the working tree is contaminated by untracked files and incremental state, may
+report that nothing needed doing, and can overwrite an existing artifact that
+may be the deployed one. Export only the tracked files of the revision (for
+example a `git archive` of `HEAD` unpacked into a scratch directory), build
+there, and compare the artifact's content identifier (a kernel module's
+`srcversion`, or a hash) with the existing artifact. A match supports "the
+tracked sources reproduce this binary"; a mismatch is itself a finding.
 
 ### Bash capture example
 
@@ -370,6 +469,10 @@ Ask before reporting it:
   the system persists output (logs, build artifacts, check-run output, API,
   attachments) before promoting "I did not find it" to "it does not exist" — a
   wrong absence claim also spawns work to fix a defect that isn't there.
+- **A capped command hides what it dropped.** `head -N`, `cut` or a `--limit`
+  turns "not shown" into "not present" unless the command reports what it
+  dropped: print the total count or a "+N more" marker beside the capped
+  output. A group whose line count equals the cap is unread, not negative.
 - **A path-scoped predicate answers only for the exact path you gave it.**
   `git check-ignore`, `git check-attr`, permission checks and path-matching
   linters report on their argument, not on what lies beneath it. A negative
@@ -383,6 +486,14 @@ Ask before reporting it:
   passing them: passes accumulate, confidence grows, and the gap grows with it.
   Pick the tool that rejects best, not the one that passes easiest — and if only
   a lenient one exists, say so when you report.
+- **A new checker's first result may be about the checker.** A positive result
+  such as "everything fails" needs a control too: before reporting it, run the
+  new checker on a known-good baseline, such as the previous edition that was
+  already accepted. The same pattern on the baseline means the checker's
+  assumption is wrong, not the target — a uniform +1 on every entry was the
+  checker equating a PDF's page index with the printed page number. When
+  comparing revisions, run the same check on the previous edition side by side
+  and judge only the differences.
 - **A check that was skipped reports the same colour as a check that passed.**
   Before citing CI — or any gate — as evidence that something builds or passes,
   read what the job actually *executed*. A build job that skips on an
@@ -390,6 +501,13 @@ Ask before reporting it:
   builds"; the real failure then rides through merge after merge with nothing
   anywhere showing red. "The pipeline is green" supports a completion claim only
   once you have seen the step run.
+- **A check that turned green may have stopped looking.** When a change turns
+  a red check green, run the check once more on a copy that puts the fixed
+  code back where the check actually looks. If that copy is green too, the
+  code is fixed; if it is red, the change only moved the code out of the
+  check's scope — an analyzer that follows only what is reachable from a
+  file's top level never reads code moved into a library function. Record this
+  control in the same place as the pass report.
 - **Silence is the failure mode of a broken instrument, not a neutral result.**
   A filter, poller or query that is misconfigured produces exactly the output of
   a correct one that found nothing. Before you read "no matches yet" as
@@ -412,6 +530,14 @@ Ask before reporting it:
   as hints, and verify each revision-history item in the canonical body.
   Without the canonical previous version, say so instead of stating "only N
   changes".
+- **A comparison that can pass on empty input has compared nothing.** When a
+  comparison goes through an extraction step — a section dumped by a tool and
+  piped into a hash — an extractor that cannot read the input yields nothing,
+  and both sides hash as the hash of empty input: "identical". Print how many
+  bytes or records each side produced on the same line as the verdict, and run
+  a self-comparison plus a known-different pair before trusting "identical".
+  Treat the hash of empty input as a stop sign. Write a sentence about a diff
+  only with the diff output on screen, not from the summary of an earlier run.
 - **Text extracted from a document is one channel, not the document.** Text in
   figures, drawings and scanned regions is often absent from the text layer, and
   extraction order is not spatial layout. A claim about what a figure shows — a
@@ -439,6 +565,16 @@ Ask before reporting it:
   catch. A summary that collapses rows by name — one row per check across
   reruns — answers a different question from "what did this run do"; read the
   specific run.
+- **A counter needs an input whose count you know.** A count can be wrong in
+  either direction while looking like data. A syscall trace logs one failed
+  `execve` per `PATH` entry before the successful one, so counting `execve`
+  lines counts attempts, not processes: count only the calls that returned 0.
+  An option that silently narrows the range makes a history tally read near
+  zero: `journalctl -k` also applies `-b`, the last boot only. Before a number
+  leaves the session, run the counter on a command with a known number of
+  events; in a history tally, print the events you already know as a control
+  line (expected N, actual M), and do not interpret the table when the control
+  does not match.
 - **A comparison rule needs near-miss negatives.** Before a rule that decides
   "this is the same document or output" goes into a skill, a test or a commit,
   cross-check it two by two: two known-matching pairs must pass, and two
@@ -448,6 +584,14 @@ Ask before reporting it:
   goal. A checker that fails its own matching pairs is measuring its
   normalization, not the target. (The containment rule under
   test-driven-development is the same trap inside a test.)
+- **A conditionally computed indicator is silent when its branch did not
+  run.** A safety flag or warning computed inside a branch (only when some slot
+  has a manual setting, for example) says nothing under a configuration that
+  skips the branch, and "no warning" then looks exactly like "safe". Before
+  citing such an indicator, trace back to the condition that enters the block
+  computing it and evaluate that condition against the configuration you will
+  actually run. If the block does not run, the indicator is absent, not
+  passing: replace it with an independent indicator from another layer.
 
 ### Adds to Key Patterns — negative results
 
@@ -460,6 +604,16 @@ Without a positive control, "blocked" and "never arrived" are
 indistinguishable — a malformed payload gets credited to a defense that was
 never exercised. Pair every "blocked" claim with either the same payload
 succeeding somewhere, or proof it reaches the code path at all.
+
+**A feature A/B test needs the feature to have operated in the control run.**
+A control run that only shows the path is alive ("reception is not zero") is
+not a control for the feature: when the peer does not permit the feature in
+negotiation it never operates, and both arms give the same result. Add the
+feature's activity indicator — a counter, a flag, the negotiation result —
+being non-zero to the control run's gate; when it is zero, do not run the A/B
+and find out why first. Measure prediction inputs such as limits and
+thresholds under the test conditions before using them, instead of taking
+upper bounds from reading the code.
 
 ### Adds to Key Patterns — mutation loops
 
@@ -616,6 +770,15 @@ whether the failure is deterministic — not the retry that systematic-debugging
 "Before re-running a failed job or command" rule forbids. Record which cells
 you ran; a cell that was never run is evidence for neither answer.
 
+**A multi-step verification script stops at the first step whose target did
+not move.** After each step, print that step's premises in the same output —
+for a restarted unit: whether it is active, its result, the time of its last
+update — and stop at once on a mismatch; a script that continues prints the
+previous run's record as its "result". Before a verification that restarts
+a unit repeatedly, query the unit's start rate limit (systemd's `StartLimit*`
+settings) and plan within it: a restart refused by that limit looks like a
+product defect until the unit's own log is read.
+
 ### Adds to Key Patterns — the instrument is your own tooling
 
 **Your control path must not run over the system under test.** When verifying a
@@ -714,6 +877,11 @@ the instrument first.
 
 ### Adds to Key Patterns — the claim's scope is the evidence's scope
 
+**A response-code claim is limited by reachability.** Enumerate emitters, trace
+the receiving entry point to each, and account for earlier returns of the same
+code. An "unreachable" test or comment narrows the claim rather than proving
+it. Ask reviewers to verify reachability, not branch presence.
+
 **Report a guard's coverage as the mutation classes you ran.** One red mutation
 is a fact about that mutation, not the guard's coverage. Write which classes
 you actually tried and how many runs went red out of how many (red in 16 of 19
@@ -746,6 +914,63 @@ a validation rule because of an observed identifier or value, collect the
 population that is one cheap call away (a list call, the existing records) and
 test the inferred alphabet or shape against it. A single-sample inference can
 go into notes as a guess; it should not drive a code change.
+
+**"Not tested" describes a claim's status, not its accuracy.** Before filing a
+prediction under "needs hardware we do not have", find the code that enforces
+the predicted behaviour and ask whether the mechanism can be exercised on the
+hardware that is available, in either direction. A hedge and a "not tested"
+label do not make a prediction safe to publish.
+
+**A test of one block supports a sentence about that block.** When several
+loops share state and you tested one of them in isolation, the result supports
+"this block behaves so", not "the system continues so": first check what the
+other loops do in the same state, by asking whether the same failure also
+makes their conditions true. A reviewer's "rare path" grade is a hypothesis
+unless the frequency was measured; when it is an estimate, run that path once
+before merging.
+
+**"Nothing changed in state X" is a claim about every changed path reachable
+in X.** Before answering it, take the question's scope as the whole series of
+changes, not the last one; count the changed lines in the branches specific to
+X; count separately the changed paths that do not test for X at all; and
+report the series-wide scope, the X-only count and the unconditional-path
+count separately. Zero changed lines in the X-only branch says nothing about
+common paths that also run in X.
+
+**An approval of "all of it" is valid only when the list is all of it.**
+Before answering a delete or clean-up request, decide where you counted: the
+target's siblings (other repositories on the same server, submodules), its
+facets (files, commit messages, branch and tag names), and the baseline range
+(only what was added, or the whole history). Report the range you counted
+together with the range you did not, and count a narrow pattern (a unique
+marker) and a broad one separately to see the difference.
+
+**The tests of the changed files are a subset of the checkers that read the
+change.** Repository-wide convention checks cannot be found from the list of
+changed files; find them by what you added (a log call, for example) and
+include them in the targeted run. When the project guidance names its quick
+tests, read that list as written and match it line by line against what you
+ran, instead of substituting your own selection of "related" tests;
+enumerating the tests that read the changed file and running all but the heavy
+ones is cheap. For a new log or output call, follow the output channel the
+file already uses.
+
+**A comparison is only as good as the claim that the reference is the right
+one.** Before comparing against a reference, tie the reference to the target
+with independent identifiers: version strings, hashes of files that survive on
+the target. List every build tree and every place outputs are kept (work
+directory, cache, deployed images) before reporting that no matching output
+exists, and treat a pattern seen in two cases as a hypothesis: look for a case
+that should break it.
+
+**Verification attaches to a revision round, not to the deliverable.** Before
+saying a deliverable is done, ask whether anything was edited after its last
+independent verification; if so, run verification once more on that diff
+alone. A document that passed is unverified by exactly what was edited since.
+Before writing "there is none", fix the search scope and look. Take an
+instruction to remove something as a class, not a word, and put reworded forms
+into the search: zero hits for a forbidden word says only that the word is
+gone.
 
 ### Adds to Key Patterns — changing a dependency pin
 
@@ -798,12 +1023,27 @@ two methods count the same thing, read both from their outputs and explain the
 difference in words. A reconstructed figure that sits next to a reproducible
 method is the first thing a reviewer refutes.
 
+**A helper inside a recorded command must end on its own.** Other shells may
+make `$!` name an exited launcher, so `kill` misses the real process. Make the
+helper finite, such as `bash -c 'sleep 3; sleep 3' & <test command>; wait`, not
+an endless loop plus a kill. Run the exact command in every intended shell
+mode, including interactive job-control when reviewers may use it, and confirm
+no started process remains.
+
 **Make an irreversible step depend on the check that allows it.** Never put a
 cleanup, deletion or release in the same unconditional script as the check
 that decides whether it is allowed. Run the check, read its result, and only
 then run the destructive step — or gate it explicitly on the check's success.
 A script that prints a mismatch and then cleans up anyway has destroyed the
 state a cheap retry needed.
+
+**An evidence record frozen ahead of execution is re-checked at execution
+time.** When a commit message is prepared and frozen before the step that uses
+it (bound into an approval plan, or fixed by a pre-commit review), re-read its
+validation claims against the newest verification immediately before
+executing. If newer verification exists or a claim no longer holds, prepare it
+again rather than executing it as approved: approval of the bytes is not
+approval of their continued accuracy.
 
 ### Adds to the evidence table
 
@@ -827,6 +1067,8 @@ state a cheap retry needed.
 | A setting stays applied | Other writers enumerated, plus a delayed re-check or a drift guard | A read-back right after the write |
 | A comparison rule identifies the same document | Two matching pairs pass and two near-miss crossed pairs fail | Every line of one appears in the other |
 | Two runs differ only by my change | A diff of their label sets, each difference attributed | The PASS count moved by the expected amount |
+| A is synced to B | A content comparison over the sync scope, with the exclusions listed | The remote ref or sync marker exists (it shows only that a push ran) |
+| A branch is absent from a clone | The remote-tracking refs as well as the local branches | The local branch listing |
 
 ### Adds to Common Failures
 
@@ -960,6 +1202,13 @@ retract.
   to "no sustained X": take one short high-rate sample, or read counters that
   integrate every episode (throttle and power-limit event counts, error
   counters), before excluding it.
+- **A fallback message at the end of a command chain names the last branch,
+  not the cause.** A check that chains a file lookup and a probe tool with
+  `&&` and prints "no file" for any failure in the chain reports a missing
+  probe binary as a missing file. Before running a plan on a new target, check
+  that every tool the plan's commands call exists there; when a chained check
+  reports a generic failure, run each link of the chain by hand on the target
+  and record which link fails.
 
 ### Adds to Phase 1 — evidence in multi-component systems
 
@@ -1020,6 +1269,14 @@ waiting on a probabilistic reproduction (a kill loop that hits one time in
 ten). A deterministic trigger is cheaper, and its negative result means
 something. This is the debugging side of the TDD rule above that probabilistic
 preconditions must be forced, not hoped for.
+
+**An isolated copy is trusted only after it reproduces the base.** A failure in
+a fresh sandbox, view or worktree is evidence about the change only if the same
+check passes there on the unchanged base. If the base fails there too, it is an
+environment defect, not a finding about the change. Before blaming the copy's
+location, test load and concurrency — run the check alone, then under CPU load
+and beside a concurrent run — because a suite that passes when idle can fail
+under load alone or when two runs overlap.
 
 ### Adds to Red Flags
 
@@ -1155,6 +1412,29 @@ its known members. This is the global rule "생성·수정 전 주변 열거" it
 Inside subagent-driven-development it applies to blocking findings only (see
 "Adds to the implementer brief" there); a bypass of a security guard is a
 security finding.
+
+**A reviewer's factual claim is a hypothesis; measure it before acting on it.**
+Sort findings into design or readability opinions and claims about behaviour or
+quantity — "this input raises", "this blocks for hundreds of milliseconds", "the
+document says X in three places". A behavioural claim is usually settled by a
+seconds-long experiment: call the code with the input the reviewer names, time
+it at the upper bound. Record the measurement and the reproduction command with
+the decision, so the same finding is settled at once if it returns, and pin a
+disproved claim with a regression test that catches a later change that really
+breaks it. Before a reviewer's count or citation enters a durable artifact,
+recount it and open each cited line: the problem a finding points at is usually
+real, while the supporting detail — the count, the line it cites — is where it
+goes wrong. Dense `file:line` evidence is a signal of accuracy, not a
+guarantee; the sentence you copy into the artifact stays your responsibility.
+
+**A predictor of a later step's refusals is an invariant you cannot
+enumerate.** When a read-only check is meant to predict every refusal of a
+later side-effecting step (a plan phase mirroring a deploy or wiring phase)
+and a review finds a second counterexample of the same class — a permission,
+a leftover transaction, a symlinked root — stop patching the predictor.
+Reorder instead: run the side-effecting step before the irreversible one, with
+a rollback from recorded preimages whose coverage you can enumerate (your own
+write sites). Keep the predictor only as a best-effort early warning.
 
 ---
 
@@ -1301,6 +1581,15 @@ outside this skill.
   two parts: CONFIRMED (each fact with file:line evidence) and UNCERTAIN (each
   with the means that would verify it). The uncertain list becomes the next
   experiment plan instead of being buried in prose.
+- **When the delegate must enumerate a defect class, give two vocabularies.**
+  List the vocabulary of the behaviour that changes, and separately the
+  vocabulary of what the change makes unreachable: the names, arguments and
+  comment wording of code paths that stop being exercised. A change that
+  removes a behaviour makes every sentence describing it false, and a delegate
+  that searches only the new behaviour's terms leaves those sentences behind.
+  Tell it to report a behaviour change outside the brief as a proposal, not to
+  make it; if it makes one anyway, it reports whether every path of that
+  behaviour got the same change.
 - **For inventories of configuration, allow-list what may be printed.**
   Secrets appear in at least three shapes — environment values,
   `--flag=value`, and `--flag value` — and a redaction that enumerates shapes
@@ -1317,6 +1606,12 @@ outside this skill.
   you saw in tool output in this session; mark the rest "estimate — verify or
   refute", and ask for refutation explicitly. Work out any number the premise
   rests on (a macro expansion, a type size, an ABI value) before you send it.
+- **Grade a shared brief line by line.** A confidence label on a section is
+  inherited by every line under it. In a brief shared by several agents, give
+  the grade per line — the command that showed it, or "estimate, verify or
+  refute" — not per section, and make a pre-dispatch pass: for each line under
+  a "confirmed" heading, name the tool call that produced it or move it to the
+  estimate list.
 - **Keep a read-only agent's writes out of the repository.** Say that the
   repository is read-only for it and that anything it writes goes to absolute
   paths under a scratch directory — a `cd` may not stick, since some harnesses
@@ -1352,6 +1647,15 @@ outside this skill.
   irreversible action from it — sending mail, publishing, filing — confirm the
   current plan with your human partner; the work may already be done through
   another channel.
+- **Check a delegated conclusion's classification step, not only its quoted
+  lines.** A name is a claim about function made by whoever chose it: a line
+  that a decompiled device tree and a driver both call "reset" can be a power
+  rail, and only a commented source-level description says so. When a
+  conclusion depends on what a named signal physically does, look for the
+  hardware description at source level (a commented device tree, schematic
+  notes, commit messages) before classifying by name, and list those sources
+  in the brief. Search the document being edited for existing statements about
+  the same pins or components first.
 
 ---
 
