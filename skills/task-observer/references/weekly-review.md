@@ -115,6 +115,51 @@ In multi-source mode, correct the review's classification, not the raw log.
 If the counts differ, the delta is statusless entries — surface and
 triage them (as OPEN) rather than proceeding as if the log were clean.
 
+**Duplicate-number guard:** also assert that no observation number is held
+by two entries anywhere in the active log and its archives:
+
+```bash
+python3 - <<'PY'
+from collections import defaultdict
+from pathlib import Path
+import re
+
+active, archive = Path("log.md"), Path("archive")
+sources = [active]
+try:
+    sources.extend(sorted(p for p in archive.iterdir() if p.match("log-*.md")))
+except FileNotFoundError:
+    if archive.is_symlink():
+        raise
+
+locations = defaultdict(list)
+for source in sources:
+    if not source.is_file():
+        raise SystemExit(f"Missing or non-regular observation log: {source}")
+    headers = re.findall(r"^### Observation ([0-9]+):", source.read_text(encoding="utf-8"), re.M)
+    for number in headers:
+        locations[int(number)].append(str(source))
+
+if not locations:
+    raise SystemExit("No observation headers; check the source directory.")
+duplicates = sorted(n for n, files in locations.items() if len(files) > 1)
+for n in duplicates:
+    print(f"{n}: {', '.join(locations[n])}")
+raise SystemExit(bool(duplicates))
+PY
+```
+
+Exit zero with empty output is the pass. A nonzero exit is an input or read
+failure or a duplicate, not a clean result. Run this guard from one observation
+source root at a time; do not combine logs from different projects. The
+append-time checks only stop new collisions;
+a duplicate created earlier (for example by numbering from the active log
+alone after an archival) stays until the whole set is scanned. Do not
+renumber on your own — a number that has been cited must keep pointing at
+the entry it was cited for. Report each duplicated number with the files
+that hold it, cite those entries as `<file>#N` until the user decides, and
+leave the entries themselves untouched.
+
 Also read all active cross-cutting principles. If there are no unresolved
 observations and no outstanding principles: report "no open observations
 or outstanding principles", update the timestamp, and stop.

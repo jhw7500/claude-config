@@ -97,6 +97,18 @@ above).
    and proceed with the user's task unless they opt in; never gate their
    work on the review. Only a scheduled/autonomous run loads
    `references/weekly-review.md` and runs the review unprompted.
+
+   Make the receipt check concrete and run it before the marker decides —
+   a read-only scheduler never writes the marker, so a source it covers
+   reads `never` indefinitely: (a) take the scheduler's output root from
+   its registration (the registered cron line, or
+   `skill-observations/scheduler-registered.txt` when it records the root);
+   (b) open the newest REVIEW.md under that root; (c) find this log's exact
+   canonical path in it with a completed classification — a source listed
+   as skipped or unreadable is not a receipt; (d) state the result as "last
+   scheduled review: <run id>, <N> classified" or "no receipt". Only with
+   no receipt does the marker alone decide. When offering the review, name
+   the observations that postdate that run — only those are new to a review.
 4. Once per session: if no CLAUDE.md (or equivalent) activation instruction
    for this skill exists, briefly suggest adding one (see
    `references/environments.md`). Skip if already configured.
