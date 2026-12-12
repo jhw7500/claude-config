@@ -52,6 +52,7 @@ workflows:
 
   claude-code-review:
     enabled: true
+    model: "claude-sonnet-5"
     description: "Claude automatic PR review"
 
 # === Shared Settings ===
