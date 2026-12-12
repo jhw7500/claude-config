@@ -303,3 +303,39 @@ def test_guidance_never_assembles_credentials_raw_control_or_internal_values(gui
     claude_guidance = guidance_surfaces["claude-global"]
     assert '"$HOME/.local/bin/jhw-control-host" preflight' in claude_guidance
     assert 'jhw-control-host" portfolio status' not in claude_guidance
+
+
+def test_claude_rule_runs_the_codex_checker_when_no_nudge_has_arrived(guidance_surfaces):
+    """Tools the nudge does not watch must not leave the container choice without a status."""
+    codex_checker = [
+        line
+        for line in guidance_surfaces["codex-agents"].splitlines()
+        if "--manual-check" in line
+    ]
+    assert len(codex_checker) == 1, codex_checker
+    timing = [
+        line
+        for line in guidance_surfaces["claude-global"].splitlines()
+        if "**적용 시점**" in line
+    ]
+    assert len(timing) == 1, len(timing)
+    bullet = timing[0]
+    assert codex_checker[0] in bullet
+    # Before the first substantive change, Bash included; (1) skips it and a failure stays unknown.
+    missing = [
+        phrase
+        for phrase in (
+            "대상 저장소의 등록 상태를 아직 받지 못했으면",
+            "첫 실질 변경 전에",
+            "넛지가 보지 않는 도구",
+            "브랜치·worktree 생성",
+            "파일 변경",
+            "커밋",
+            "제외 작업",
+            "unknown",
+            "(3)",
+        )
+        if phrase not in bullet
+    ]
+    assert not missing, missing
+    assert re.search(r"넛지[^.]*기다린다", bullet) is None
