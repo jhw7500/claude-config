@@ -737,6 +737,15 @@ def _scan_simple_command(
     ]
     if not words:
         return False
+    # Bash turns a brace word into one word per alternative before the command
+    # runs, so an alternative can land anywhere after it, such as in an
+    # option's value. The parsers below read such a word as one word, so the
+    # whole word list is checked first. Data commands only print their words.
+    if any(_may_become_several_words(word) for word in words) and not (
+        _runs_data_command(words)
+    ):
+        if _could_contain_gh_pr_create(words):
+            raise ScanFailure("DYNAMIC_PR_ARGUMENT")
 
     index = 0
     target_assignment = False
@@ -877,6 +886,12 @@ def _scan_simple_command(
         if script is None:
             _reject_launched_pr_create(positional)
             return False
+        if _may_become_several_words(script):
+            # The script is the first alternative, not the brace word's text.
+            if _brace_alternative_hint(script):
+                raise ScanFailure("DYNAMIC_SHELL_SCRIPT")
+            _reject_launched_pr_create(positional)
+            return False
         if script.dynamic:
             if script.ansi_c and _has_unquoted_candidate_hint(script.text):
                 raise ScanFailure("ANSI_C_QUOTE")
@@ -911,6 +926,11 @@ def _scan_eval(arguments: list[_Word], depth: int, budget: _Budget) -> None:
         and arguments[0].text == "--"
     ):
         index = 1
+    if any(
+        _may_become_several_words(word) and _brace_alternative_hint(word)
+        for word in arguments[index:]
+    ):
+        raise ScanFailure("UNSAFE_PR_CONTEXT")
 
     pieces = []
     for word in arguments[index:]:
@@ -941,7 +961,7 @@ def _shell_command_string(arguments: list[_Word]) -> _Word | None:
     while index < len(arguments):
         word = arguments[index]
         if word.dynamic or word.shell_expansion:
-            if any(
+            if _brace_alternative_hint(word) or any(
                 _has_unquoted_candidate_hint(candidate.text)
                 for candidate in arguments[index + 1 :]
             ):
@@ -1655,6 +1675,9 @@ _TRAIT_OPTION = 2
 _TRAIT_PR = 4
 _TRAIT_CREATE = 8
 _TRAIT_NEW = 16
+# The word can become several words: a brace word with more than one
+# alternative, or one past the expansion limit.
+_TRAIT_SEVERAL = 32
 _ROLE_TRAITS = _TRAIT_PR | _TRAIT_CREATE | _TRAIT_NEW
 _VALUE_TRAITS = {"pr": _TRAIT_PR, "create": _TRAIT_CREATE, "new": _TRAIT_NEW}
 
@@ -2010,28 +2033,31 @@ def _compute_word_traits(word: _Word) -> int:
     # leaves no trace in the text and can print a negative number, so a
     # dynamic word may always be an option.
     role_traits = _ROLE_TRAITS if word.shell_expansion else 0
-    if word.ansi_c and word.dynamic:
-        return _TRAIT_GH | _TRAIT_OPTION | _ROLE_TRAITS
-    if word.nested:
-        return _TRAIT_GH | _TRAIT_OPTION | role_traits
+    several = 0
     alternatives: list[str] | None = [text]
     if word.shell_expansion:
         alternatives = _brace_alternatives(text, skip_parameter=False)
+        readings = [alternatives]
         if word.dynamic and alternatives is not None:
             parameter_reading = _brace_alternatives(text, skip_parameter=True)
+            readings.append(parameter_reading)
             alternatives = (
                 None
                 if parameter_reading is None
                 else list(dict.fromkeys(alternatives + parameter_reading))
             )
-    if alternatives is None:
-        return _TRAIT_GH | _TRAIT_OPTION | role_traits
+        if any(reading is None or len(reading) > 1 for reading in readings):
+            several = _TRAIT_SEVERAL
+    if word.ansi_c and word.dynamic:
+        return _TRAIT_GH | _TRAIT_OPTION | _ROLE_TRAITS | several
+    if word.nested or alternatives is None:
+        return _TRAIT_GH | _TRAIT_OPTION | role_traits | several
     candidates = [(_TRAIT_GH, _GH_AUTOMATON)]
     if not word.dynamic:
         candidates.append((_TRAIT_OPTION, _OPTION_AUTOMATON))
     if word.shell_expansion:
         candidates.extend(_ROLE_AUTOMATA)
-    traits = _TRAIT_OPTION if word.dynamic else 0
+    traits = (_TRAIT_OPTION if word.dynamic else 0) | several
     for trait, automaton in candidates:
         if any(
             _text_could_match(
@@ -2063,6 +2089,21 @@ def _literal_gh_option_states(value: str) -> tuple[int, int] | None:
 
 
 def _summary_step(word: _Word, after: int) -> int:
+    if not _word_traits(word) & _TRAIT_SEVERAL:
+        return _one_word_summary_step(word, after)
+    # Bash turns a brace word into one word per alternative, so the word may
+    # stand for any run of words that each have its traits, including none. A
+    # glob is still read as one word. The step only adds states as its input
+    # grows, so this stops within one pass per state bit.
+    summary = after
+    while True:
+        grown = after | _one_word_summary_step(word, summary)
+        if grown == summary:
+            return summary
+        summary = grown
+
+
+def _one_word_summary_step(word: _Word, after: int) -> int:
     traits = _word_traits(word)
     summary = _REACH_A
     if after & _REACH_P or traits & _TRAIT_GH and after & _REACH_G:
@@ -2162,6 +2203,36 @@ def _could_contain_gh_pr_create(words: list[_Word]) -> bool:
 def _reject_launched_pr_create(words: list[_Word]) -> None:
     if _could_contain_gh_pr_create(words):
         raise ScanFailure("UNKNOWN_LAUNCHER")
+
+
+def _may_become_several_words(word: _Word) -> bool:
+    return bool(_word_traits(word) & _TRAIT_SEVERAL)
+
+
+def _runs_data_command(words: list[_Word]) -> bool:
+    for word in words:
+        if _is_assignment(word):
+            continue
+        return (
+            not word.dynamic
+            and not word.shell_expansion
+            and _basename(word.text) in _DATA_COMMANDS
+        )
+    return False
+
+
+def _brace_alternative_hint(word: _Word) -> bool:
+    """Whether some alternative of a shell-expansion word reads as a gh call."""
+    if not word.shell_expansion:
+        return False
+    readings = [False, True] if word.dynamic else [False]
+    for skip_parameter in readings:
+        alternatives = _brace_alternatives(word.text, skip_parameter=skip_parameter)
+        if any(
+            _has_unquoted_candidate_hint(text) for text in alternatives or [word.text]
+        ):
+            return True
+    return False
 
 
 def _shell_positional_arguments(

@@ -1166,6 +1166,66 @@ def test_pr_create_after_expansion_or_unknown_option_is_ambiguous(command):
 @pytest.mark.parametrize(
     "command",
     [
+        "gh {pr,create} {--base,master}",
+        "gh {pr,create} {--fill,--draft}",
+        "rtk gh {pr,create} {--fill,--draft}",
+        "$GH {pr,create} {--fill,--draft}",
+        "gh {pr,create} --base master",
+        "rtk gh {pr,create}",
+        "rtk {gh,pr} create",
+        "{gh,pr,create}",
+    ],
+)
+def test_words_that_expand_to_several_words_can_fill_several_roles(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh -R {o/r,pr,create}",
+        "gh -R {o/r,pr} create",
+        "gh --repo {o/r,pr,create} --base master",
+        "gh pr -R {o/r,create}",
+        "gh pr --repo {o/r,new}",
+        "env -u {X,gh} pr create",
+        "nice -n {5,gh} pr create",
+        "bash -c {'gh pr create',x}",
+        "bash -c {x,'gh pr create'}",
+        "sh -c {'gh pr create',}",
+        "bash {-c,'gh pr create'}",
+        "eval {'gh pr create',x}",
+    ],
+)
+def test_brace_alternatives_can_spill_out_of_a_value_or_script(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo {gh,pr} create",
+        "printf '%s\\n' {gh,pr,create}",
+        "gh pr view {1,2}",
+        "gh api repos/{owner}/{repo}/pulls",
+        "bash -c {'echo hi',x}",
+        "env -u {X,Y} make",
+        "nice -n {5,10} make",
+    ],
+)
+def test_brace_words_without_a_pr_create_reading_stay_no_match(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
         "grep -n gh docs/*.md skills/*/SKILL.md",
         "rg -l gh *.md *.py",
     ],
@@ -1239,9 +1299,16 @@ def test_ordinary_expansion_commands_stay_no_match(command):
             id="rtk-60-long-star-runs",
         ),
         pytest.param(
-            "rtk " + ("{0..31}x" + "*" * 4000 + "z ") * 4,
+            "rtk " + ("{0..31}x" + "*" * 4000 + "z ") * 2,
             ScanKind.NO_MATCH,
-            id="rtk-4-braced-long-star-runs",
+            id="rtk-2-braced-long-star-runs",
+        ),
+        # Four of these words spend the whole step budget. The last word is then
+        # assumed to match anything, and a brace word may stand for several words.
+        pytest.param(
+            "rtk " + ("{0..31}x" + "*" * 4000 + "z ") * 4,
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            id="rtk-4-braced-long-star-runs-exhaust-budget",
         ),
         pytest.param(
             "rtk "
