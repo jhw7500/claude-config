@@ -303,3 +303,16 @@ def test_guidance_never_assembles_credentials_raw_control_or_internal_values(gui
     claude_guidance = guidance_surfaces["claude-global"]
     assert '"$HOME/.local/bin/jhw-control-host" preflight' in claude_guidance
     assert 'jhw-control-host" portfolio status' not in claude_guidance
+
+
+def test_claude_rule_runs_the_codex_checker_when_no_nudge_has_arrived(guidance_surfaces):
+    """Tools the nudge does not watch must not leave the container choice without a status."""
+    codex_checker = [
+        line
+        for line in guidance_surfaces["codex-agents"].splitlines()
+        if "--manual-check" in line
+    ]
+    assert len(codex_checker) == 1, codex_checker
+    claude_guidance = guidance_surfaces["claude-global"]
+    assert codex_checker[0] in claude_guidance
+    assert "첫 넛지를 기다린다" not in claude_guidance
