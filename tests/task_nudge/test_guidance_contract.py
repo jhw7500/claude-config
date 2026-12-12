@@ -313,6 +313,29 @@ def test_claude_rule_runs_the_codex_checker_when_no_nudge_has_arrived(guidance_s
         if "--manual-check" in line
     ]
     assert len(codex_checker) == 1, codex_checker
-    claude_guidance = guidance_surfaces["claude-global"]
-    assert codex_checker[0] in claude_guidance
-    assert "첫 넛지를 기다린다" not in claude_guidance
+    timing = [
+        line
+        for line in guidance_surfaces["claude-global"].splitlines()
+        if "**적용 시점**" in line
+    ]
+    assert len(timing) == 1, len(timing)
+    bullet = timing[0]
+    assert codex_checker[0] in bullet
+    # Before the first substantive change, Bash included; (1) skips it and a failure stays unknown.
+    missing = [
+        phrase
+        for phrase in (
+            "대상 저장소의 등록 상태를 아직 받지 못했으면",
+            "첫 실질 변경 전에",
+            "넛지가 보지 않는 도구",
+            "브랜치·worktree 생성",
+            "파일 변경",
+            "커밋",
+            "제외 작업",
+            "unknown",
+            "(3)",
+        )
+        if phrase not in bullet
+    ]
+    assert not missing, missing
+    assert re.search(r"넛지[^.]*기다린다", bullet) is None

@@ -75,7 +75,7 @@ fi
 
 ## Task nudge 운영
 
-설치된 stateless 수동 확인은 정확히 다음 명령이다. Codex AGENTS fallback과 Claude 전역 지침 규칙 9가 함께 쓴다. 이는 hook marker를 만들지 않으므로 native hook이 아직 trust되지 않았거나, matcher 밖의 변경을 검토하거나, 넛지를 받기 전에 브랜치·worktree·커밋을 만들 때만 사용한다.
+설치된 stateless 수동 확인은 정확히 다음 명령이다. Codex AGENTS fallback과 Claude 전역 지침 규칙 9가 함께 쓴다. 이는 hook marker를 만들지 않으므로 Codex native hook이 아직 trust되지 않았거나, matcher 밖의 변경을 검토하거나, 넛지나 이 명령으로 대상 저장소의 등록 상태를 받기 전에 첫 실질 변경(브랜치·worktree 생성, 파일 변경, 커밋)을 할 때만 사용한다.
 
 ```bash
 /usr/bin/python3 $HOME/.local/share/claude-config/hooks/task-nudge-codex.py --manual-check --cwd "$PWD"
