@@ -201,6 +201,8 @@ _SHELLS = {
     "csh",
     "tcsh",
 }
+# The shells whose options _shell_option_action models, when named directly.
+_MODELED_SHELLS = frozenset({"sh", "bash", "dash"})
 # Multi-call binaries that run the applet their first word names.
 _MULTI_CALL_BINARIES = frozenset({"busybox", "toybox"})
 _SOURCE_COMMANDS = frozenset({"source", "."})
@@ -914,13 +916,16 @@ def _scan_simple_command(
         executable = words[index]
         # A lone `{` opens a group, though the parser marks it as an expansion.
         # Bash expands an alias on `{` before it reads the reserved word, so `{`
-        # may stand for gh when the words after it could form `pr create`.
+        # may stand for gh or for a launcher: it is refused whenever it would be
+        # as an expansion (below), and only then are its words scanned.
         if (
             executable.text == "{"
             and not executable.quoted
             and not executable.dynamic
         ):
-            if _could_form_pr_create(words[index + 1 :]):
+            if _could_form_pr_create(words[index + 1 :]) or _could_contain_gh_pr_create(
+                words[index:]
+            ):
                 raise ScanFailure("DYNAMIC_PR_ARGUMENT")
             control_context = True
             index += 1
@@ -1035,6 +1040,7 @@ def _scan_simple_command(
     # heredoc or any input redirection but one from /dev/null (the parser drops
     # fd numbers).
     fed = piped or _redirects_stdin(tokens)
+    modeled_shell = name in _MODELED_SHELLS
     if name in _MULTI_CALL_BINARIES and arguments:
         applet = arguments[0]
         if applet.dynamic or applet.shell_expansion:
@@ -1050,6 +1056,10 @@ def _scan_simple_command(
             raise ScanFailure("SHELL_STDIN_SCRIPT")
         if _shell_reads_stdin(arguments, fed):
             raise ScanFailure("SHELL_STDIN_SCRIPT")
+        if not modeled_shell:
+            # Its options are not modeled here, so its words are judged as any
+            # launcher's are (see below) before the shell's own rules.
+            _reject_launched_pr_create(arguments)
         script = _shell_command_string(arguments)
         positional = _shell_positional_arguments(arguments, script)
         if script is None:
@@ -3038,6 +3048,9 @@ class _StreamingHint:
                 elif action == "value":
                     frame.phase = "SHELL_OPTION_VALUE"
         elif frame.phase == "SHELL_OPTION_VALUE":
+            # The parser refuses an option value that may be gh, as a launcher's.
+            if executable_gh:
+                return True
             frame.phase = "SHELL_OPTION"
         elif frame.phase == "SHELL_OPERAND":
             if not static or _has_glob_character(text):
@@ -3053,7 +3066,7 @@ class _StreamingHint:
             elif not static or _has_glob_character(text):
                 frame.shell_unknown = True
                 frame.phase = "UNKNOWN_WRAPPER"
-            elif text.startswith("-") or _is_device_path(text):
+            elif executable_gh or text.startswith("-") or _is_device_path(text):
                 return True
             else:
                 if _names_unknown_file(text):

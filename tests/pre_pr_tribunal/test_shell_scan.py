@@ -1919,6 +1919,94 @@ def test_lone_brace_groups_without_pr_create_stay_no_match(command):
         assert scan_pr_create(command, expected_base=base).kind is ScanKind.NO_MATCH
 
 
+# Review fix (A-R2-001): the lone `{` branch kept only half of the condition the
+# group was refused with before. A `{` aliased to a launcher (`alias '{=env -u'`)
+# runs the word after it, so `gh ... pr create` anywhere in the group refuses it.
+_BRACE_GROUPS_THAT_MAY_HOLD_PR_CREATE = [
+    "shopt -s expand_aliases; alias '{=env -u'\n{ gh gh pr create --fill",
+    "{ gh gh pr create --base master; }",
+    "{ gh pr list gh pr create --fill; }",
+    "! { gh gh pr create --fill",
+    "{ { gh gh pr create --fill; }; }",
+    "{ exec -a x gh gh pr create --fill; }",
+]
+
+
+@pytest.mark.parametrize("command", _BRACE_GROUPS_THAT_MAY_HOLD_PR_CREATE)
+def test_lone_brace_group_that_may_hold_pr_create_is_refused(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result == ScanResult(
+            ScanKind.AMBIGUOUS_CANDIDATE, "DYNAMIC_PR_ARGUMENT"
+        ), (base, result)
+
+
+# Only sh, bash and dash named directly have their options modeled. The words of
+# any other shell, or of a shell busybox runs, are still judged as a launcher's
+# words, as they were before the shell branch handled them.
+_SHELL_WORDS_THAT_MAY_RUN_PR_CREATE = [
+    "zsh -c gh pr create",
+    "busybox sh -c gh pr create",
+    "busybox bash -c gh pr create",
+    "toybox sh -c gh pr new",
+]
+
+
+@pytest.mark.parametrize("command", _SHELL_WORDS_THAT_MAY_RUN_PR_CREATE)
+def test_shell_words_that_may_run_pr_create_are_refused(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+# The hint judge follows the parser, which refuses a word that may be gh as a
+# shell option's value or as a source operand.
+_HINT_GH_AS_SHELL_VALUE_OR_SOURCE_OPERAND = [
+    "source gh pr create",
+    ". gh pr create --fill",
+    "builtin source gh pr create",
+    "nohup sh --rcfile gh pr create",
+    "busybox sh --rcfile gh pr create",
+    "zsh --init-file gh pr create",
+    "nohup sh -o gh pr create",
+    "sh --rcfile gh pr create",
+]
+
+
+@pytest.mark.parametrize("command", _HINT_GH_AS_SHELL_VALUE_OR_SOURCE_OPERAND)
+def test_hint_judge_refuses_gh_as_shell_value_or_source_operand(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command + "\necho x)", expected_base=base)
+        assert result == ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR"), (
+            base,
+            result,
+        )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sh -c 'gh pr list'",
+        "zsh -c 'echo hi'",
+        "busybox sh -c 'echo hi'",
+        "bash --rcfile rc x",
+        "source ./x.sh",
+        "sh --rcfile rc x\necho x)",
+        "source ./x.sh\necho x)",
+        "nohup sh -o vi x\necho x)",
+    ],
+)
+def test_shell_and_source_forms_without_gh_stay_no_match(command):
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base).kind is ScanKind.NO_MATCH
+
+
+def test_quoted_shell_script_still_reaches_the_pr_create_judgment():
+    assert scan_pr_create("bash -c 'gh pr create --base master'") == ScanResult(
+        ScanKind.PR_CREATE, None
+    )
+
+
 @pytest.mark.parametrize(
     "command",
     [
