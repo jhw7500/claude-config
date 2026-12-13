@@ -56,6 +56,7 @@ _EXECUTION_WRAPPERS = frozenset(
 _ALWAYS_AMBIGUOUS_FAILURES = {
     "ANSI_C_QUOTE",
     "BASE_OPTION",
+    "BRACE_EXPANSION",
     "DYNAMIC_PR_ARGUMENT",
     "DYNAMIC_SHELL_SCRIPT",
     "ENV_SPLIT_STRING",
@@ -109,6 +110,8 @@ class _Word:
     assignment: bool = False
     shell_expansion: bool = False
     nested: list["_Context"] = field(default_factory=list)
+    # An unquoted brace group opened in the word and did not close in it.
+    split_brace: bool = False
 
 
 @dataclass
@@ -346,8 +349,11 @@ class _Parser:
         pieces: list[str] = []
         word = _Word("")
         assignment_prefix_valid = True
+        groups = parameters = 0
+        after_dollar = False
         while self.index < self.length:
             char = self.command[self.index]
+            follows_dollar, after_dollar = after_dollar, False
             if terminator is not None and char == terminator:
                 break
             if char in " \t\n;<>()|&":
@@ -419,8 +425,19 @@ class _Parser:
                 if not word.assignment:
                     assignment_prefix_valid = False
                 word.dynamic = True
+                after_dollar = True
             if char in "*?[{}":
                 word.shell_expansion = True
+            if char == "{":
+                if follows_dollar:
+                    parameters += 1
+                else:
+                    groups += 1
+            elif char == "}":
+                if parameters:
+                    parameters -= 1
+                elif groups:
+                    groups -= 1
             if (
                 char == "="
                 and not word.assignment
@@ -433,6 +450,8 @@ class _Parser:
             pieces.append(char)
             self.index += 1
         word.text = "".join(pieces)
+        # A lone `{` is a reserved word.
+        word.split_brace = groups > 0 and word.text != "{"
         return word, start, self.index
 
     def _parse_ansi_c_quoted(self, word: _Word, pieces: list[str]) -> None:
@@ -738,14 +757,19 @@ def _scan_simple_command(
     if not words:
         return False
     # Bash turns a brace word into one word per alternative before the command
-    # runs, so an alternative can land anywhere after it, such as in an
-    # option's value. The parsers below read such a word as one word, so the
-    # whole word list is checked first. Data commands only print their words.
-    if any(_may_become_several_words(word) for word in words) and not (
-        _runs_data_command(words)
-    ):
-        if _could_contain_gh_pr_create(words):
-            raise ScanFailure("DYNAMIC_PR_ARGUMENT")
+    # runs, so an alternative can land in any role, an option's value or a
+    # script. Modeling that kept missing forms, so a command with a brace word
+    # is refused without analysis. Data commands only print their words.
+    if not _runs_data_command(words):
+        if any(_is_brace_word(word) for word in words):
+            raise ScanFailure("BRACE_EXPANSION")
+        # The parser ends a word inside `${...}`, `$[...]` or `<(...)` where
+        # bash does not, which can cut a brace group into pieces that are not
+        # brace words. Such a piece may still stand for several words.
+        if any(
+            _may_become_several_words(word) for word in words
+        ) and _could_contain_gh_pr_create(words):
+            raise ScanFailure("BRACE_EXPANSION")
 
     index = 0
     target_assignment = False
@@ -886,12 +910,6 @@ def _scan_simple_command(
         if script is None:
             _reject_launched_pr_create(positional)
             return False
-        if _may_become_several_words(script):
-            # The script is the first alternative, not the brace word's text.
-            if _brace_alternative_hint(script):
-                raise ScanFailure("DYNAMIC_SHELL_SCRIPT")
-            _reject_launched_pr_create(positional)
-            return False
         if script.dynamic:
             if script.ansi_c and _has_unquoted_candidate_hint(script.text):
                 raise ScanFailure("ANSI_C_QUOTE")
@@ -926,11 +944,6 @@ def _scan_eval(arguments: list[_Word], depth: int, budget: _Budget) -> None:
         and arguments[0].text == "--"
     ):
         index = 1
-    if any(
-        _may_become_several_words(word) and _brace_alternative_hint(word)
-        for word in arguments[index:]
-    ):
-        raise ScanFailure("UNSAFE_PR_CONTEXT")
 
     pieces = []
     for word in arguments[index:]:
@@ -961,7 +974,9 @@ def _shell_command_string(arguments: list[_Word]) -> _Word | None:
     while index < len(arguments):
         word = arguments[index]
         if word.dynamic or word.shell_expansion:
-            if _brace_alternative_hint(word) or any(
+            if (
+                word.shell_expansion and _has_unquoted_candidate_hint(word.text)
+            ) or any(
                 _has_unquoted_candidate_hint(candidate.text)
                 for candidate in arguments[index + 1 :]
             ):
@@ -1664,9 +1679,6 @@ _MATCH_TEXT_LIMIT = 4096
 # Matcher loop steps, including star-run tables, one scan may spend; past it a
 # word is assumed to match anything.
 _MATCH_STEP_BUDGET = 1 << 20
-_BRACE_ALTERNATIVE_LIMIT = 64
-_BRACE_DEPTH_LIMIT = 32
-_BRACE_SEQUENCE_BODY_LIMIT = 64
 _OTHER_CHAR = "\x00"
 _PARAMETER_SPECIALS = "?$!#*@-"
 
@@ -1675,8 +1687,7 @@ _TRAIT_OPTION = 2
 _TRAIT_PR = 4
 _TRAIT_CREATE = 8
 _TRAIT_NEW = 16
-# The word can become several words: a brace word with more than one
-# alternative, or one past the expansion limit.
+# The word can become several words: a brace word, or a piece of one.
 _TRAIT_SEVERAL = 32
 _ROLE_TRAITS = _TRAIT_PR | _TRAIT_CREATE | _TRAIT_NEW
 _VALUE_TRAITS = {"pr": _TRAIT_PR, "create": _TRAIT_CREATE, "new": _TRAIT_NEW}
@@ -1899,117 +1910,6 @@ def _text_could_match(
     return bool(states[length] & automaton.accept)
 
 
-_BRACE_INTEGER_SEQUENCE = re.compile(r"([+-]?\d+)\.\.([+-]?\d+)(?:\.\.([+-]?\d+))?")
-_BRACE_CHARACTER_SEQUENCE = re.compile(r"(.)\.\.(.)(?:\.\.([+-]?\d+))?", re.S)
-
-
-def _brace_sequence(body: str) -> list[str] | None | bool:
-    """Return the alternatives of a sequence body, None past the limit, or
-    False when the body is not a sequence expression."""
-    if ".." not in body:
-        return False
-    if len(body) > _BRACE_SEQUENCE_BODY_LIMIT:
-        return None
-    integer = _BRACE_INTEGER_SEQUENCE.fullmatch(body)
-    if integer is not None:
-        first, last = int(integer.group(1)), int(integer.group(2))
-        step = abs(int(integer.group(3) or "1")) or 1
-        if abs(last - first) // step + 1 > _BRACE_ALTERNATIVE_LIMIT:
-            return None
-        width = max(len(integer.group(1)), len(integer.group(2)))
-        values = range(first, last + 1, step) if first <= last else range(
-            first, last - 1, -step
-        )
-        alternatives: list[str] = []
-        for value in values:
-            alternatives.append(str(value))
-            alternatives.append(str(value).zfill(width))
-        return list(dict.fromkeys(alternatives))
-    character = _BRACE_CHARACTER_SEQUENCE.fullmatch(body)
-    if character is not None:
-        first, last = ord(character.group(1)), ord(character.group(2))
-        step = abs(int(character.group(3) or "1")) or 1
-        if abs(last - first) // step + 1 > _BRACE_ALTERNATIVE_LIMIT:
-            return None
-        values = range(first, last + 1, step) if first <= last else range(
-            first, last - 1, -step
-        )
-        return [chr(value) for value in values]
-    return False
-
-
-def _brace_alternatives(text: str, *, skip_parameter: bool) -> list[str] | None:
-    """Expand brace groups the way bash could; None when past the limit.
-
-    With skip_parameter a brace right after `$` is left as a parameter
-    expansion. A `$` that was quoted or escaped looks the same in the word
-    text, so callers that cannot tell take both readings."""
-    if "{" not in text:
-        return [text]
-    if len(text) > _MATCH_TEXT_LIMIT:
-        return None
-    closing: dict[int, int] = {}
-    commas: dict[int, list[int]] = {}
-    stack: list[int] = []
-    for index, char in enumerate(text):
-        if char == "{":
-            stack.append(index)
-        elif char == "}" and stack:
-            closing[stack.pop()] = index
-        elif char == "," and stack:
-            commas.setdefault(stack[-1], []).append(index)
-
-    def expand(start: int, end: int, depth: int) -> list[str] | None:
-        if depth > _BRACE_DEPTH_LIMIT:
-            return None
-        results = [""]
-        cursor = start
-        index = start
-        while index < end:
-            close = closing.get(index)
-            if (
-                close is None
-                or close >= end
-                or text[index] != "{"
-                or skip_parameter
-                and index > 0
-                and text[index - 1] == "$"
-            ):
-                index += 1
-                continue
-            separators = commas.get(index)
-            alternatives: list[str] | None | bool
-            if separators:
-                alternatives = []
-                bounds = [index] + separators + [close]
-                for left, right in zip(bounds, bounds[1:]):
-                    part = expand(left + 1, right, depth + 1)
-                    if part is None:
-                        return None
-                    alternatives.extend(part)
-            else:
-                alternatives = _brace_sequence(text[index + 1 : close])
-                if alternatives is False:
-                    index += 1
-                    continue
-                if alternatives is None:
-                    return None
-            chunk = text[cursor:index]
-            results = [
-                result + chunk + alternative
-                for result in results
-                for alternative in alternatives
-            ]
-            if len(results) > _BRACE_ALTERNATIVE_LIMIT:
-                return None
-            index = close + 1
-            cursor = index
-        tail = text[cursor:end]
-        return [result + tail for result in results]
-
-    return expand(0, len(text), 0)
-
-
 def _word_traits(word: _Word) -> int:
     cached = _trait_cache.get(id(word))
     if cached is not None and cached[0] is word:
@@ -2032,41 +1932,24 @@ def _compute_word_traits(word: _Word) -> int:
     # text the parser could not decode can name anything. Arithmetic expansion
     # leaves no trace in the text and can print a negative number, so a
     # dynamic word may always be an option.
+    # A brace word, or a piece of one, may become any words.
     role_traits = _ROLE_TRAITS if word.shell_expansion else 0
     several = 0
-    alternatives: list[str] | None = [text]
-    if word.shell_expansion:
-        alternatives = _brace_alternatives(text, skip_parameter=False)
-        readings = [alternatives]
-        if word.dynamic and alternatives is not None:
-            parameter_reading = _brace_alternatives(text, skip_parameter=True)
-            readings.append(parameter_reading)
-            alternatives = (
-                None
-                if parameter_reading is None
-                else list(dict.fromkeys(alternatives + parameter_reading))
-            )
-        if any(reading is None or len(reading) > 1 for reading in readings):
-            several = _TRAIT_SEVERAL
+    if word.split_brace or word.shell_expansion and _is_brace_text(word.text):
+        several = _TRAIT_SEVERAL
     if word.ansi_c and word.dynamic:
         return _TRAIT_GH | _TRAIT_OPTION | _ROLE_TRAITS | several
-    if word.nested or alternatives is None:
+    if word.nested or several:
         return _TRAIT_GH | _TRAIT_OPTION | role_traits | several
     candidates = [(_TRAIT_GH, _GH_AUTOMATON)]
     if not word.dynamic:
         candidates.append((_TRAIT_OPTION, _OPTION_AUTOMATON))
     if word.shell_expansion:
         candidates.extend(_ROLE_AUTOMATA)
-    traits = (_TRAIT_OPTION if word.dynamic else 0) | several
+    traits = _TRAIT_OPTION if word.dynamic else 0
     for trait, automaton in candidates:
-        if any(
-            _text_could_match(
-                alternative,
-                automaton,
-                glob=word.shell_expansion,
-                dynamic=word.dynamic,
-            )
-            for alternative in alternatives
+        if _text_could_match(
+            text, automaton, glob=word.shell_expansion, dynamic=word.dynamic
         ):
             traits |= trait
     return traits
@@ -2091,10 +1974,9 @@ def _literal_gh_option_states(value: str) -> tuple[int, int] | None:
 def _summary_step(word: _Word, after: int) -> int:
     if not _word_traits(word) & _TRAIT_SEVERAL:
         return _one_word_summary_step(word, after)
-    # Bash turns a brace word into one word per alternative, so the word may
-    # stand for any run of words that each have its traits, including none. A
-    # glob is still read as one word. The step only adds states as its input
-    # grows, so this stops within one pass per state bit.
+    # The word may stand for any run of words that each have its traits,
+    # including none. The step only adds states as its input grows, so this
+    # stops within one pass per state bit.
     summary = after
     while True:
         grown = after | _one_word_summary_step(word, summary)
@@ -2205,6 +2087,29 @@ def _reject_launched_pr_create(words: list[_Word]) -> None:
         raise ScanFailure("UNKNOWN_LAUNCHER")
 
 
+# A bash sequence expression: integers or single characters, optional step.
+_BRACE_SEQUENCE = re.compile(
+    r"\{(?:[+-]?\d+\.\.[+-]?\d+|[^{}]\.\.[^{}])(?:\.\.[+-]?\d+)?\}"
+)
+
+
+def _is_brace_text(text: str) -> bool:
+    """Whether bash may brace-expand text whose `{` was unquoted.
+
+    A brace group needs a `,` between `{` and `}`, or is a sequence
+    expression. Quotes are already removed from the text, so a quoted `,` or
+    `}` also counts; that only refuses more."""
+    opening = text.find("{")
+    closing = text.rfind("}")
+    if 0 <= opening < closing and "," in text[opening:closing]:
+        return True
+    return _BRACE_SEQUENCE.search(text) is not None
+
+
+def _is_brace_word(word: _Word) -> bool:
+    return word.shell_expansion and _is_brace_text(word.text)
+
+
 def _may_become_several_words(word: _Word) -> bool:
     return bool(_word_traits(word) & _TRAIT_SEVERAL)
 
@@ -2218,20 +2123,6 @@ def _runs_data_command(words: list[_Word]) -> bool:
             and not word.shell_expansion
             and _basename(word.text) in _DATA_COMMANDS
         )
-    return False
-
-
-def _brace_alternative_hint(word: _Word) -> bool:
-    """Whether some alternative of a shell-expansion word reads as a gh call."""
-    if not word.shell_expansion:
-        return False
-    readings = [False, True] if word.dynamic else [False]
-    for skip_parameter in readings:
-        alternatives = _brace_alternatives(word.text, skip_parameter=skip_parameter)
-        if any(
-            _has_unquoted_candidate_hint(text) for text in alternatives or [word.text]
-        ):
-            return True
     return False
 
 
@@ -2303,6 +2194,10 @@ class _HintFrame:
     started: bool = False
     quoted: bool = False
     dynamic: bool = False
+    brace: bool = False
+    groups: int = 0
+    parameters: int = 0
+    after_dollar: bool = False
     assignment: bool = False
     assignment_prefix_valid: bool = True
     truncated: bool = False
@@ -2316,6 +2211,10 @@ class _HintFrame:
         self.started = False
         self.quoted = False
         self.dynamic = False
+        self.brace = False
+        self.groups = 0
+        self.parameters = 0
+        self.after_dollar = False
         self.assignment = False
         self.assignment_prefix_valid = True
         self.truncated = False
@@ -2369,6 +2268,7 @@ class _StreamingHint:
 
     def _scan_command_char(self, frame: _HintFrame) -> bool:
         char = self.command[self.index]
+        follows_dollar, frame.after_dollar = frame.after_dollar, False
         if frame.quote == "SINGLE":
             if char == "'":
                 frame.quote = None
@@ -2527,6 +2427,19 @@ class _StreamingHint:
             frame.dynamic = True
             if not frame.assignment:
                 frame.assignment_prefix_valid = False
+            frame.after_dollar = True
+        if char in "{}":
+            frame.brace = True
+        if char == "{":
+            if follows_dollar:
+                frame.parameters += 1
+            else:
+                frame.groups += 1
+        elif char == "}":
+            if frame.parameters:
+                frame.parameters -= 1
+            elif frame.groups:
+                frame.groups -= 1
         if (
             char == "="
             and not frame.assignment
@@ -2605,6 +2518,12 @@ class _StreamingHint:
             frame.reset_word()
             return False
 
+        # The same rule as the parser's: a brace word may become any words, so
+        # it is a candidate wherever it stands.
+        if frame.brace and (
+            _is_brace_text(text) or frame.groups > 0 and text != "{"
+        ):
+            return True
         static = not frame.dynamic and not frame.truncated
         name = _basename(text) if static else ""
         executable_gh = static and name == "gh"
