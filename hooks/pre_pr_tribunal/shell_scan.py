@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from enum import Enum
+import posixpath
 import re
 
 
@@ -62,6 +63,7 @@ _ALWAYS_AMBIGUOUS_FAILURES = {
     "ENV_SPLIT_STRING",
     "EXECUTABLE_UNTRUSTED",
     "PR_CREATE_ALIAS",
+    "SHELL_STDIN_SCRIPT",
     "TARGET_BINDING",
     "TARGET_OVERRIDE",
     "UNKNOWN_LAUNCHER",
@@ -181,10 +183,29 @@ _ENV_LONG_OPTIONS = frozenset(
 )
 _ENV_LONG_VALUE_OPTIONS = {"--chdir", "--unset"}
 _ENV_SHORT_FLAGS = frozenset("iv0")
-_SHELLS = {"sh", "bash", "dash"}
-# Commands that never run their arguments. Any other command the scanner does not
-# model may launch an unquoted `gh ... pr create` among its arguments.
-_DATA_COMMANDS = frozenset({"echo", "printf", ":", "true", "false"})
+_SHELLS = {
+    "sh",
+    "bash",
+    "rbash",
+    "dash",
+    "ash",
+    "zsh",
+    "ksh",
+    "mksh",
+    "lksh",
+    "oksh",
+    "pdksh",
+    "posh",
+    "yash",
+    "fish",
+    "csh",
+    "tcsh",
+}
+# Multi-call binaries that run the applet their first word names.
+_MULTI_CALL_BINARIES = frozenset({"busybox", "toybox"})
+_SOURCE_COMMANDS = frozenset({"source", "."})
+# Options with which a shell only prints and exits.
+_SHELL_EXIT_OPTIONS = frozenset({"--help", "--version"})
 _SHELL_LONG_VALUE_OPTIONS = {"--init-file", "--rcfile"}
 _SHELL_CONTROL_PREFIXES = {
     "!",
@@ -234,6 +255,7 @@ def scan_pr_create(command: str, *, expected_base: str | None = None) -> ScanRes
         not isinstance(expected_base, str) or not expected_base
     ):
         return ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "TARGET_BINDING")
+    _bash_env_named[0] = _names_bash_env(command)
     if len(command.encode("utf-8", "surrogatepass")) > MAX_COMMAND_BYTES:
         candidate_hint = _has_unquoted_candidate_hint(command)
         kind = ScanKind.AMBIGUOUS_CANDIDATE if candidate_hint else ScanKind.NO_MATCH
@@ -782,18 +804,27 @@ def _scan_parsed_context(
                     raise ScanFailure("UNSAFE_PR_CONTEXT")
 
     segments: list[list[_Token]] = []
+    piped_segments: list[bool] = []
     segment: list[_Token] = []
+    piped = False
     for token in context.tokens + [_Token("OP", -1, -1, ";")]:
         if token.kind in {"OP", "NESTED"}:
             if segment:
                 segments.append(segment)
+                piped_segments.append(piped)
+                piped = token.kind == "OP" and token.value == "|"
+            elif not (piped and token.kind == "OP" and token.value in {"&", "\n"}):
+                # `|&` and a line break right after `|` keep the pipe open.
+                piped = token.kind == "OP" and token.value == "|"
             segment = []
         else:
             segment.append(token)
 
     candidate: list[_Token] | None = None
-    for segment in segments:
-        if _scan_simple_command(segment, context.depth, budget, expected_base):
+    for segment, piped in zip(segments, piped_segments):
+        if _scan_simple_command(
+            segment, context.depth, budget, expected_base, piped=piped
+        ):
             if candidate is not None:
                 raise ScanFailure("UNSAFE_PR_CONTEXT")
             candidate = segment
@@ -819,6 +850,8 @@ def _scan_simple_command(
     depth: int,
     budget: _Budget,
     expected_base: str | None = None,
+    *,
+    piped: bool = False,
 ) -> bool:
     words = [
         token.word
@@ -830,17 +863,17 @@ def _scan_simple_command(
     # Bash turns a brace word into one word per alternative before the command
     # runs, so an alternative can land in any role, an option's value or a
     # script. Modeling that kept missing forms, so a command with a brace word
-    # is refused without analysis. Data commands only print their words.
-    if not _runs_data_command(words):
-        if any(_is_brace_word(word) for word in words):
-            raise ScanFailure("BRACE_EXPANSION")
-        # The parser still ends a word inside `$(case ...)` or `<(...)`, where
-        # bash does not, which can cut a brace group into pieces that are not
-        # brace words. Such a piece may still stand for several words.
-        if any(
-            _may_become_several_words(word) for word in words
-        ) and _could_contain_gh_pr_create(words):
-            raise ScanFailure("BRACE_EXPANSION")
+    # is refused without analysis. That includes echo and the other printing
+    # builtins, since the command may redefine them.
+    if any(_is_brace_word(word) for word in words):
+        raise ScanFailure("BRACE_EXPANSION")
+    # The parser still ends a word inside `$(case ...)` or `<(...)`, where
+    # bash does not, which can cut a brace group into pieces that are not
+    # brace words. Such a piece may still stand for several words.
+    if any(
+        _may_become_several_words(word) for word in words
+    ) and _could_contain_gh_pr_create(words):
+        raise ScanFailure("BRACE_EXPANSION")
 
     index = 0
     target_assignment = False
@@ -850,6 +883,8 @@ def _scan_simple_command(
     control_context = False
     execution_wrapper = False
     unsafe_wrapper_context = False
+    # Words launchers consume as their own options, option values and operands.
+    consumed: list[tuple[int, int]] = []
     while index < len(words):
         while index < len(words) and _is_assignment(words[index]):
             assignment = words[index]
@@ -877,6 +912,15 @@ def _scan_simple_command(
         if index >= len(words):
             break
         executable = words[index]
+        # A lone `{` opens a group, though the parser marks it as an expansion.
+        if (
+            executable.text == "{"
+            and not executable.quoted
+            and not executable.dynamic
+        ):
+            control_context = True
+            index += 1
+            continue
         if executable.dynamic or executable.shell_expansion:
             if _could_form_pr_create(words[index + 1 :]) or _could_contain_gh_pr_create(
                 words[index:]
@@ -902,42 +946,50 @@ def _scan_simple_command(
             ):
                 index += 1
             continue
+        start = index + 1
         if name == "exec":
             execution_wrapper = True
-            index = _skip_exec(words, index + 1)
+            index = _skip_exec(words, start)
+            consumed.append((start, index))
             continue
         if name == "time":
             execution_wrapper = True
             unsafe_wrapper_context = True
-            index = _skip_time(words, index + 1)
+            index = _skip_time(words, start)
+            consumed.append((start, index))
             continue
         if name == "builtin":
             execution_wrapper = True
             unsafe_wrapper_context = True
-            index = _skip_builtin(words, index + 1)
+            index = _skip_builtin(words, start)
+            consumed.append((start, index))
             continue
         if name == "command":
             execution_wrapper = True
-            index = _skip_command(words, index + 1)
+            index = _skip_command(words, start)
+            consumed.append((start, index))
             continue
         if name == "env":
             execution_wrapper = True
             index = _skip_env(
                 words,
-                index + 1,
+                start,
                 depth=depth,
                 budget=budget,
                 expected_base=expected_base,
                 enforce_target_binding=expected_base is not None,
             )
+            consumed.append((start, index))
             continue
         if name in _EXECUTION_WRAPPERS:
             execution_wrapper = True
             unsafe_wrapper_context = True
-            index = _skip_execution_wrapper(words, index + 1, name)
+            index = _skip_execution_wrapper(words, start, name)
+            consumed.append((start, index))
             continue
         break
 
+    _reject_launcher_values(words, consumed)
     if index >= len(words):
         return False
     executable = words[index]
@@ -975,7 +1027,25 @@ def _scan_simple_command(
     if name == "eval":
         _scan_eval(arguments, depth, budget)
         return False
+    # The command visibly feeds this command's stdin: a pipe, a here-string, a
+    # heredoc or any input redirection but one from /dev/null (the parser drops
+    # fd numbers).
+    fed = piped or _redirects_stdin(tokens)
+    if name in _MULTI_CALL_BINARIES and arguments:
+        applet = arguments[0]
+        if applet.dynamic or applet.shell_expansion:
+            if fed:
+                raise ScanFailure("SHELL_STDIN_SCRIPT")
+        elif _basename(applet.text) in _SHELLS:
+            name = _basename(applet.text)
+            arguments = arguments[1:]
+    if name in _SOURCE_COMMANDS and _source_reads_stdin(arguments, fed):
+        raise ScanFailure("SHELL_STDIN_SCRIPT")
     if name in _SHELLS:
+        if fed and _bash_env_named[0]:
+            raise ScanFailure("SHELL_STDIN_SCRIPT")
+        if _shell_reads_stdin(arguments, fed):
+            raise ScanFailure("SHELL_STDIN_SCRIPT")
         script = _shell_command_string(arguments)
         positional = _shell_positional_arguments(arguments, script)
         if script is None:
@@ -1001,8 +1071,10 @@ def _scan_simple_command(
             if not matched:
                 _reject_launched_pr_create(positional)
             return matched
-    if name not in _DATA_COMMANDS:
-        _reject_launched_pr_create(arguments)
+    # Data commands get no exemption here: a function, an alias, a definition
+    # imported from the environment or sourced, or `enable` can make them run
+    # their words, and those ways cannot all be listed.
+    _reject_launched_pr_create(arguments)
     return False
 
 
@@ -1069,6 +1141,115 @@ def _shell_command_string(arguments: list[_Word]) -> _Word | None:
                 raise ScanFailure("DYNAMIC_SHELL_SCRIPT")
             return arguments[index + 1]
     return None
+
+
+def _redirects_stdin(tokens: list[_Token]) -> bool:
+    for index, token in enumerate(tokens):
+        if token.kind != "REDIR" or not token.value.startswith("<"):
+            continue
+        target = tokens[index + 1] if index + 1 < len(tokens) else None
+        if (
+            token.value == "<"
+            and target is not None
+            and target.kind == "WORD"
+            and target.word is not None
+            and not target.word.dynamic
+            and not target.word.shell_expansion
+            and target.word.text == "/dev/null"
+        ):
+            continue
+        return True
+    return False
+
+
+def _shell_reads_stdin(arguments: list[_Word], fed: bool) -> bool:
+    """Whether a shell started with these arguments reads its commands from stdin.
+
+    Those commands come from a pipe, a here-string, a heredoc or whatever stdin
+    the shell inherits, none of which the scanner reads as commands, so such a
+    shell is refused whatever feeds it. A word whose value is unknown may be
+    `-s` or a stdin path, and so may a script operand the scanner cannot place
+    (see _names_unknown_file); either is taken for a script unless the command
+    visibly feeds the shell's stdin."""
+    index = 0
+    while index < len(arguments):
+        word = arguments[index]
+        if word.dynamic or word.shell_expansion:
+            return fed
+        if word.text in _SHELL_EXIT_OPTIONS:
+            return False
+        if _has_stdin_option(word.text):
+            return True
+        action = _shell_option_action(word.text)
+        if action == "script":
+            return False
+        if action == "end":
+            if word.text in {"--", "-", "+"}:
+                index += 1
+            break
+        index += 2 if action == "value" else 1
+    if index >= len(arguments):
+        return True
+    operand = arguments[index]
+    if operand.dynamic or operand.shell_expansion:
+        return fed
+    if _is_device_path(operand.text):
+        return True
+    return fed and _names_unknown_file(operand.text)
+
+
+def _source_reads_stdin(arguments: list[_Word], fed: bool) -> bool:
+    """Whether `source` or `.` with these arguments may read stdin as commands."""
+    index = 0
+    if (
+        arguments
+        and not arguments[0].dynamic
+        and not arguments[0].shell_expansion
+        and arguments[0].text == "--"
+    ):
+        index = 1
+    if index >= len(arguments):
+        return False
+    operand = arguments[index]
+    if operand.dynamic or operand.shell_expansion:
+        return fed
+    if operand.text.startswith("-") or _is_device_path(operand.text):
+        return True
+    return fed and _names_unknown_file(operand.text)
+
+
+def _has_stdin_option(value: str) -> bool:
+    """`-s` reads commands from stdin; `-i` makes the shell interactive, so it
+    runs the file ENV or --rcfile names, which may be stdin."""
+    return (
+        value.startswith("-")
+        and not value.startswith("--")
+        and any(flag in value[1:] for flag in "si")
+    )
+
+
+def _names_unknown_file(text: str) -> bool:
+    """Whether a static script operand names a file the scanner cannot place.
+
+    Bash looks a name without a slash up in PATH, which the command may have
+    pointed at /dev, and a leading `~` expands to a home directory."""
+    return text.startswith("~") or "/" not in text
+
+
+def _is_device_path(text: str) -> bool:
+    """Whether an absolute path names a file under /dev or /proc, such as stdin.
+
+    No script lives there, and /dev/null reads as empty. A relative path or a
+    link may lead there too; the scanner cannot tell without the file system,
+    so such a script is judged as a file."""
+    if not text.startswith("/"):
+        return False
+    normalized = posixpath.normpath("/" + text.lstrip("/"))
+    if normalized == "/dev/null":
+        return False
+    return normalized in {"/dev", "/proc"} or normalized.startswith(
+        ("/dev/", "/proc/")
+    )
 
 
 def _shell_option_action(value: str) -> str:
@@ -1208,12 +1389,9 @@ def _skip_builtin(words: list[_Word], index: int) -> int:
                 raise ScanFailure("UNSAFE_PR_CONTEXT")
             return len(words)
         break
-    if index >= len(words):
-        return index
-    builtin_name = _basename(words[index].text)
-    if builtin_name in {"builtin", "command", "eval", "exec"}:
-        return index
-    return len(words)
+    # The builtin it names is scanned like any command: `source` may read stdin,
+    # and the command may have redefined `builtin` itself.
+    return index
 
 
 def _skip_execution_wrapper(
@@ -1794,6 +1972,24 @@ def _clear_scan_caches() -> None:
     _suffix_cache.clear()
     _trait_cache.clear()
     _match_steps[0] = 0
+    _bash_env_named[0] = False
+
+
+# Whether the command being scanned names BASH_ENV, the file every
+# non-interactive bash runs first. Set once per scan_pr_create call.
+_bash_env_named = [False]
+
+
+def _names_bash_env(command: str) -> bool:
+    """Whether the command names BASH_ENV, also when quotes or escapes split it.
+
+    A command that names it and also feeds a shell's stdin, or holds a process
+    substitution, may point it at text the scanner reads as data
+    (`BASH_ENV=/dev/stdin bash -c true <<< '...'`). The ways to set it cannot all
+    be listed, so naming it is enough. A name assembled at run time
+    (`"${n}_ENV"`) stays invisible."""
+    text = command.replace("\\\n", "")
+    return "BASH_ENV" in text.translate({ord(char): None for char in "'\"\\"})
 
 
 @dataclass(frozen=True)
@@ -2158,6 +2354,19 @@ def _reject_launched_pr_create(words: list[_Word]) -> None:
         raise ScanFailure("UNKNOWN_LAUNCHER")
 
 
+def _reject_launcher_values(
+    words: list[_Word], consumed: list[tuple[int, int]]
+) -> None:
+    """Refuse a launcher's own words that, with the words after them, may form
+    `gh ... pr create`: a function named like the launcher may run them."""
+    for start, end in consumed:
+        for index in range(start, min(end, len(words))):
+            if _word_traits(words[index]) & _TRAIT_GH and _could_contain_gh_pr_create(
+                words[index:]
+            ):
+                raise ScanFailure("UNKNOWN_LAUNCHER")
+
+
 # A bash sequence expression: integers or single characters, optional step.
 _BRACE_SEQUENCE = re.compile(
     r"\{(?:[+-]?\d+\.\.[+-]?\d+|[^{}]\.\.[^{}])(?:\.\.[+-]?\d+)?\}"
@@ -2183,18 +2392,6 @@ def _is_brace_word(word: _Word) -> bool:
 
 def _may_become_several_words(word: _Word) -> bool:
     return bool(_word_traits(word) & _TRAIT_SEVERAL)
-
-
-def _runs_data_command(words: list[_Word]) -> bool:
-    for word in words:
-        if _is_assignment(word):
-            continue
-        return (
-            not word.dynamic
-            and not word.shell_expansion
-            and _basename(word.text) in _DATA_COMMANDS
-        )
-    return False
 
 
 def _shell_positional_arguments(
@@ -2274,6 +2471,18 @@ class _HintFrame:
     saved_phase: str = "EXEC"
     heredocs: list[tuple[str, bool]] = field(default_factory=list)
     arithmetic_depth: int = 0
+    # The current command's stdin is visibly fed, and a shell or `source` in it
+    # was given a word of unknown value.
+    fed: bool = False
+    shell_unknown: bool = False
+    # The last operator was `|` and no word has followed it yet.
+    after_pipe: bool = False
+    # The command's executable is a shell (see _names_bash_env).
+    shell_command: bool = False
+    # Progress through `<word that may be gh> [options] pr create` (see
+    # _track_launched_gh).
+    gh_state: int = 0
+    gh_option: bool = False
 
     def reset_word(self) -> None:
         self.chars.clear()
@@ -2285,6 +2494,22 @@ class _HintFrame:
         self.assignment = False
         self.assignment_prefix_valid = True
         self.truncated = False
+
+
+# A shell whose command ends in one of these phases has no operand left and
+# reads its commands from stdin.
+_HINT_STDIN_SHELL_PHASES = frozenset(
+    {"SHELL_OPTION", "SHELL_OPTION_VALUE", "SHELL_OPERAND"}
+)
+# Phases where a process substitution would be a shell's or source's script or
+# option value: a /dev/fd path another command writes.
+_HINT_SCRIPT_PHASES = _HINT_STDIN_SHELL_PHASES | {"SOURCE_OPERAND", "MULTI_CALL"}
+# Phases whose word is a launcher's option value.
+_HINT_VALUE_PHASES = frozenset({"ENV_VALUE", "EXEC_VALUE", "TIME_VALUE"})
+
+
+def _has_glob_character(text: str) -> bool:
+    return any(char in text for char in "*?[{}")
 
 
 @dataclass
@@ -2329,9 +2554,9 @@ class _StreamingHint:
                     return True
             elif self._scan_command_char(frame):
                 return True
-        if self.overflow_depth and self._finish_word(self.overflow):
+        if self.overflow_depth and self._end_command(self.overflow):
             return True
-        return any(self._finish_word(frame) for frame in self.frames)
+        return any(self._end_command(frame) for frame in self.frames)
 
     def _scan_command_char(self, frame: _HintFrame) -> bool:
         char = self.command[self.index]
@@ -2390,7 +2615,7 @@ class _StreamingHint:
             return False
 
         if frame.terminator is not None and char == frame.terminator:
-            if self._finish_word(frame):
+            if self._end_command(frame):
                 return True
             self.index += 1
             self._pop_frame()
@@ -2408,7 +2633,13 @@ class _StreamingHint:
             self.index = self.length if newline < 0 else newline
             return False
         if char == "\n":
-            if self._finish_word(frame):
+            if frame.after_pipe and not frame.started:
+                # A line break right after `|` continues the pipeline.
+                self.index += 1
+                if frame.heredocs:
+                    self._consume_heredocs(frame)
+                return False
+            if self._end_command(frame):
                 return True
             self.index += 1
             if frame.heredocs:
@@ -2422,18 +2653,37 @@ class _StreamingHint:
                 frame.reset_word()
             elif self._finish_word(frame):
                 return True
+            process_substitution = (
+                redirection in {"<", ">"} and self._peek(len(redirection)) == "("
+            )
+            if process_substitution and (
+                frame.phase in _HINT_SCRIPT_PHASES or _bash_env_named[0]
+            ):
+                return True
             frame.saved_phase = frame.phase
             frame.skip_operand = "HEREDOC" if redirection in {"<<", "<<-"} else "REDIR"
+            if (
+                redirection.startswith("<")
+                and not process_substitution
+                and not (redirection == "<" and self._redirects_from_dev_null())
+            ):
+                frame.fed = True
             if frame.skip_operand == "HEREDOC":
                 frame.saved_phase += "\t" if redirection == "<<-" else ""
             self.index += len(redirection)
             return False
         operator = self._operator()
         if operator is not None:
-            if self._finish_word(frame):
+            if operator == "&" and frame.after_pipe and not frame.started:
+                # `|&` pipes stderr too; the next command is still fed.
+                self.index += 1
+                return False
+            if self._end_command(frame):
                 return True
             frame.phase = "EXEC"
             frame.skip_operand = None
+            frame.fed = operator == "|"
+            frame.after_pipe = operator == "|"
             self.index += len(operator)
             return False
         if self.command.startswith("$((", self.index):
@@ -2465,8 +2715,16 @@ class _StreamingHint:
             self._push_command(")")
             return False
         if char == ")":
+            # A `)` that closes no frame ends a case pattern, or a line bash
+            # refuses to run, so no shell before it reads stdin.
             if self._finish_word(frame):
                 return True
+            frame.fed = False
+            frame.shell_unknown = False
+            frame.after_pipe = False
+            frame.shell_command = False
+            frame.gh_state = 0
+            frame.gh_option = False
             frame.phase = "EXEC"
             self.index += 1
             return False
@@ -2600,9 +2858,20 @@ class _StreamingHint:
         self.index += 1
         return False
 
+    def _redirects_from_dev_null(self) -> bool:
+        """Whether the `<` at the cursor reads the unquoted word /dev/null."""
+        index = self.index + 1
+        while index < self.length and self.command[index] in " \t":
+            index += 1
+        end = index + len("/dev/null")
+        return self.command.startswith("/dev/null", index) and (
+            end >= self.length or self.command[end] in " \t\n;&|)"
+        )
+
     def _finish_word(self, frame: _HintFrame) -> bool:
         if not frame.started:
             return False
+        frame.after_pipe = False
         text = "".join(frame.chars)
         if frame.skip_operand is not None:
             if frame.skip_operand == "HEREDOC" and not frame.truncated:
@@ -2623,6 +2892,7 @@ class _StreamingHint:
         static = not frame.dynamic and not frame.truncated
         name = _basename(text) if static else ""
         executable_gh = static and name == "gh"
+        slot = frame.phase
         if frame.phase in {"EXEC", "WRAPPED_EXEC"}:
             if frame.phase == "EXEC" and frame.assignment:
                 pass
@@ -2738,25 +3008,118 @@ class _StreamingHint:
             if executable_gh:
                 return True
         elif frame.phase == "SHELL_OPTION":
-            if not static:
+            # The parser's rule: a shell left without an operand reads stdin,
+            # and a word of unknown value is taken for its script unless the
+            # command feeds its stdin.
+            if not static or _has_glob_character(text):
+                frame.shell_unknown = True
                 frame.phase = "UNKNOWN_WRAPPER"
+            elif text in _SHELL_EXIT_OPTIONS:
+                frame.phase = "UNKNOWN_WRAPPER"
+            elif _has_stdin_option(text):
+                return True
             else:
                 action = _shell_option_action(text)
                 if action == "script":
                     frame.phase = "SHELL_SCRIPT"
+                elif action == "end":
+                    if executable_gh or _is_device_path(text):
+                        return True
+                    if text in {"--", "-", "+"}:
+                        frame.phase = "SHELL_OPERAND"
+                    else:
+                        if _names_unknown_file(text):
+                            frame.shell_unknown = True
+                        frame.phase = "UNKNOWN_WRAPPER"
                 elif action == "value":
                     frame.phase = "SHELL_OPTION_VALUE"
-                elif action == "end":
-                    if executable_gh:
-                        return True
-                    frame.phase = "UNKNOWN_WRAPPER"
         elif frame.phase == "SHELL_OPTION_VALUE":
             frame.phase = "SHELL_OPTION"
+        elif frame.phase == "SHELL_OPERAND":
+            if not static or _has_glob_character(text):
+                frame.shell_unknown = True
+            elif executable_gh or _is_device_path(text):
+                return True
+            elif _names_unknown_file(text):
+                frame.shell_unknown = True
+            frame.phase = "UNKNOWN_WRAPPER"
+        elif frame.phase == "SOURCE_OPERAND":
+            if static and text == "--":
+                pass
+            elif not static or _has_glob_character(text):
+                frame.shell_unknown = True
+                frame.phase = "UNKNOWN_WRAPPER"
+            elif text.startswith("-") or _is_device_path(text):
+                return True
+            else:
+                if _names_unknown_file(text):
+                    frame.shell_unknown = True
+                frame.phase = "UNKNOWN_WRAPPER"
+        elif frame.phase == "MULTI_CALL":
+            # busybox and toybox run the applet their first word names.
+            if executable_gh:
+                return True
+            if not static:
+                frame.shell_unknown = True
+                frame.phase = "UNKNOWN_WRAPPER"
+            else:
+                frame.shell_command = name in _SHELLS
+                frame.phase = "SHELL_OPTION" if name in _SHELLS else "UNKNOWN_WRAPPER"
+        elif frame.phase == "WRAPPER_ARGS":
+            # A wrapper's options and their values come before the command it
+            # runs; a shell word among them is taken to be that command.
+            if executable_gh:
+                return True
+            if static and (name in _SHELLS or name in _SOURCE_COMMANDS):
+                self._enter_executable(frame, name, False)
+        elif frame.phase == "COPROC":
+            if not static:
+                frame.phase = "UNKNOWN_WRAPPER"
+            elif self._enter_executable(frame, name, executable_gh):
+                return True
+            elif frame.phase == "UNKNOWN_WRAPPER":
+                # The word may name the coprocess of a compound command.
+                frame.phase = "COPROC_NAME"
+        elif frame.phase == "COPROC_NAME":
+            if executable_gh:
+                return True
+            frame.phase = (
+                "EXEC" if text == "{" and not frame.quoted else "UNKNOWN_WRAPPER"
+            )
         elif frame.phase == "SHELL_SCRIPT":
             if static:
                 self.work.add(text)
             frame.phase = "UNKNOWN_WRAPPER"
+        if self._track_launched_gh(frame, slot, text, static, executable_gh):
+            return True
         frame.reset_word()
+        return False
+
+    @staticmethod
+    def _track_launched_gh(
+        frame: _HintFrame, slot: str, text: str, static: bool, executable_gh: bool
+    ) -> bool:
+        """The parser's rule for words a command may run: a word that may be gh,
+        standing as a launcher's option value or as an argument of unknown
+        value, may not be followed by `pr create` (options may come between)."""
+        if (slot in _HINT_VALUE_PHASES and (executable_gh or not static)) or (
+            slot == "UNKNOWN_WRAPPER" and not static
+        ):
+            frame.gh_state = 1
+            frame.gh_option = False
+        elif frame.gh_state == 1:
+            if static and text.startswith("-"):
+                frame.gh_option = True
+            elif frame.gh_option:
+                frame.gh_option = False
+            elif static and text == "pr":
+                frame.gh_state = 2
+            else:
+                frame.gh_state = 0
+        elif frame.gh_state == 2:
+            if static and text in {"create", "new"}:
+                return True
+            frame.gh_state = 0
         return False
 
     def _consume_env_split_hint(self, frame: _HintFrame, text: str) -> bool:
@@ -2765,7 +3128,8 @@ class _StreamingHint:
         script = text.replace("\\_", " ")
         if script:
             self.work.add(script)
-            frame.phase = "ARGS"
+            # The words that follow are the split command's arguments.
+            frame.phase = "UNKNOWN_WRAPPER"
         else:
             frame.phase = "ENV"
         return False
@@ -2787,18 +3151,39 @@ class _StreamingHint:
         elif name == "time":
             frame.phase = "TIME_OPTION"
         elif name == "builtin":
-            frame.phase = "UNKNOWN_WRAPPER"
+            frame.phase = "WRAPPED_EXEC"
         elif name == "coproc":
-            frame.phase = "UNKNOWN_WRAPPER"
+            frame.phase = "COPROC"
         elif name in _EXECUTION_WRAPPERS:
-            frame.phase = "UNKNOWN_WRAPPER"
+            frame.phase = "WRAPPER_ARGS"
         elif name in _SHELLS:
+            frame.shell_command = True
             frame.phase = "SHELL_OPTION"
-        elif name in _DATA_COMMANDS:
-            frame.phase = "ARGS"
+        elif name in _SOURCE_COMMANDS:
+            frame.phase = "SOURCE_OPERAND"
+        elif name in _MULTI_CALL_BINARIES:
+            frame.phase = "MULTI_CALL"
         else:
+            # Data commands included: the command may redefine them.
             frame.phase = "UNKNOWN_WRAPPER"
         return False
+
+    def _end_command(self, frame: _HintFrame) -> bool:
+        """Finish the command's last word, then refuse a shell left reading stdin."""
+        if self._finish_word(frame):
+            return True
+        reads_stdin = (
+            frame.phase in _HINT_STDIN_SHELL_PHASES
+            or (frame.shell_unknown and frame.fed)
+            or (frame.shell_command and frame.fed and _bash_env_named[0])
+        )
+        frame.fed = False
+        frame.shell_unknown = False
+        frame.after_pipe = False
+        frame.shell_command = False
+        frame.gh_state = 0
+        frame.gh_option = False
+        return reads_stdin
 
     def _push_command(self, terminator: str) -> None:
         if self.overflow_depth:
@@ -2856,6 +3241,11 @@ class _StreamingHint:
             or frame.assignment
             or frame.skip_operand is not None
             or bool(frame.heredocs)
+            or frame.fed
+            or frame.shell_unknown
+            or frame.after_pipe
+            or frame.shell_command
+            or frame.gh_state != 0
         )
         if not needs_restore:
             return
