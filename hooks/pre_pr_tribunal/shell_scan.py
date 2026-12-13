@@ -65,6 +65,7 @@ _ALWAYS_AMBIGUOUS_FAILURES = {
     "TARGET_BINDING",
     "TARGET_OVERRIDE",
     "UNKNOWN_LAUNCHER",
+    "UNMODELED_EXPANSION",
     "UNSAFE_PR_CONTEXT",
 }
 
@@ -250,6 +251,71 @@ def scan_pr_create(command: str, *, expected_base: str | None = None) -> ScanRes
         _clear_scan_caches()
 
 
+# A `${...}` or `$[...]` is read only when it is simple: bash then ends it at
+# its first `}` or `]` too, and it stays inside the word. Anything else refuses
+# the command instead of modeling bash's grammar for it: quotes, escapes,
+# backticks, nested braces or substitutions, `@` transforms such as `${x@P}`
+# that run code, a leading blank or `|` (a bash 5.3 command substitution), a
+# line continuation after `$`, and, outside double quotes, a blank or a shell
+# operator. Brackets must pair up inside `${...}`: bash runs a subscript
+# `${name[` to its matching `]`, past a `}`. Field splitting of the expanded
+# value is a separate gap (#294).
+_NAME_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
+)
+_SIMPLE_PARAMETER_CHARS = _NAME_CHARS | frozenset(":#%/=+-.,*?!^~[]@")
+_SIMPLE_ARITHMETIC_CHARS = _NAME_CHARS | frozenset("+-*/%<>=!&|^~,.")
+_DOUBLE_QUOTED_EXTRA_CHARS = frozenset(" \t;|&<>()")
+
+
+def _is_simple_region(content: str, opening: str, quoted: bool) -> bool:
+    if opening == "{" and content[:1] in {" ", "\t", "|"}:
+        return False
+    allowed = _SIMPLE_PARAMETER_CHARS if opening == "{" else _SIMPLE_ARITHMETIC_CHARS
+    if quoted:
+        allowed = allowed | _DOUBLE_QUOTED_EXTRA_CHARS
+    depth = 0
+    for position, char in enumerate(content):
+        if char == "$":
+            if content[position + 1 : position + 2] not in _NAME_CHARS:
+                return False
+        elif char == "@":
+            subscript = (
+                content[position - 1 : position] == "["
+                and content[position + 1 : position + 2] == "]"
+            )
+            if not subscript and content[:position] not in {"", "#", "!"}:
+                return False
+        elif char not in allowed:
+            return False
+        elif char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
+def _dollar_region_end(command: str, index: int, *, quoted: bool) -> int | None:
+    """Return the end of a simple region opened by the `$` at ``index``.
+
+    ``None`` means the `$` opens no `${...}` or `$[...]`. An unmodeled region
+    raises ``UNMODELED_EXPANSION``.
+    """
+    following = command[index + 1 : index + 2]
+    if following == "\\" and command[index + 2 : index + 3] == "\n":
+        raise ScanFailure("UNMODELED_EXPANSION")
+    if following not in {"{", "["}:
+        return None
+    closing = command.find("}" if following == "{" else "]", index + 2)
+    if closing < 0 or not _is_simple_region(
+        command[index + 2 : closing], following, quoted
+    ):
+        raise ScanFailure("UNMODELED_EXPANSION")
+    return closing + 1
+
+
 class _Parser:
     def __init__(
         self,
@@ -349,20 +415,12 @@ class _Parser:
         pieces: list[str] = []
         word = _Word("")
         assignment_prefix_valid = True
-        groups = parameters = brackets = 0
-        after_dollar = False
+        groups = 0
         while self.index < self.length:
             char = self.command[self.index]
-            follows_dollar, after_dollar = after_dollar, False
-            # bash keeps `${...}` and `$[...]` in one word whatever they hold.
-            inside = parameters > 0 or brackets > 0
-            if (
-                terminator is not None
-                and char == terminator
-                and not (inside and terminator == ")")
-            ):
+            if terminator is not None and char == terminator:
                 break
-            if not inside and char in " \t\n;<>()|&":
+            if char in " \t\n;<>()|&":
                 break
             if char == "\\":
                 if self.index + 1 >= self.length:
@@ -429,23 +487,18 @@ class _Parser:
                 if not word.assignment:
                     assignment_prefix_valid = False
                 word.dynamic = True
-                after_dollar = True
+                end = _dollar_region_end(self.command, self.index, quoted=False)
+                if end is not None:
+                    word.shell_expansion = True
+                    pieces.append(self.command[self.index : end])
+                    self.index = end
+                    continue
             if char in "*?[{}":
                 word.shell_expansion = True
             if char == "{":
-                if follows_dollar:
-                    parameters += 1
-                else:
-                    groups += 1
-            elif char == "}":
-                if parameters:
-                    parameters -= 1
-                elif groups:
-                    groups -= 1
-            elif char == "[" and follows_dollar:
-                brackets += 1
-            elif char == "]" and brackets:
-                brackets -= 1
+                groups += 1
+            elif char == "}" and groups:
+                groups -= 1
             if (
                 char == "="
                 and not word.assignment
@@ -562,6 +615,11 @@ class _Parser:
                 continue
             if char == "$":
                 word.dynamic = True
+                end = _dollar_region_end(self.command, self.index, quoted=True)
+                if end is not None:
+                    pieces.append(self.command[self.index : end])
+                    self.index = end
+                    continue
             pieces.append(char)
             self.index += 1
         if not self.tolerant:
@@ -602,6 +660,11 @@ class _Parser:
                 self.index += 1
                 nested.append(self.parse(depth + 1, "`"))
                 continue
+            if char == "$":
+                end = _dollar_region_end(self.command, self.index, quoted=False)
+                if end is not None:
+                    self.index = end
+                    continue
             if char == "(":
                 parentheses += 1
             elif char == ")":
@@ -2204,9 +2267,6 @@ class _HintFrame:
     dynamic: bool = False
     brace: bool = False
     groups: int = 0
-    parameters: int = 0
-    brackets: int = 0
-    after_dollar: bool = False
     assignment: bool = False
     assignment_prefix_valid: bool = True
     truncated: bool = False
@@ -2222,9 +2282,6 @@ class _HintFrame:
         self.dynamic = False
         self.brace = False
         self.groups = 0
-        self.parameters = 0
-        self.brackets = 0
-        self.after_dollar = False
         self.assignment = False
         self.assignment_prefix_valid = True
         self.truncated = False
@@ -2278,7 +2335,6 @@ class _StreamingHint:
 
     def _scan_command_char(self, frame: _HintFrame) -> bool:
         char = self.command[self.index]
-        follows_dollar, frame.after_dollar = frame.after_dollar, False
         if frame.quote == "SINGLE":
             if char == "'":
                 frame.quote = None
@@ -2320,16 +2376,19 @@ class _StreamingHint:
                 return False
             if char == "$":
                 frame.dynamic = True
+                try:
+                    end = _dollar_region_end(self.command, self.index, quoted=True)
+                except ScanFailure:
+                    return True
+                if end is not None:
+                    for piece in self.command[self.index : end]:
+                        self._append(frame, piece)
+                    self.index = end
+                    return False
             self._append(frame, char)
             self.index += 1
             return False
 
-        inside = frame.parameters > 0 or frame.brackets > 0
-        if inside and char not in "$`'\"\\{}[]":
-            frame.started = True
-            self._append(frame, char)
-            self.index += 1
-            return False
         if frame.terminator is not None and char == frame.terminator:
             if self._finish_word(frame):
                 return True
@@ -2443,23 +2502,24 @@ class _StreamingHint:
             frame.dynamic = True
             if not frame.assignment:
                 frame.assignment_prefix_valid = False
-            frame.after_dollar = True
+            try:
+                end = _dollar_region_end(self.command, self.index, quoted=False)
+            except ScanFailure:
+                return True
+            if end is not None:
+                if self.command[self.index + 1] == "{":
+                    frame.brace = True
+                frame.started = True
+                for piece in self.command[self.index : end]:
+                    self._append(frame, piece)
+                self.index = end
+                return False
         if char in "{}":
             frame.brace = True
         if char == "{":
-            if follows_dollar:
-                frame.parameters += 1
-            else:
-                frame.groups += 1
-        elif char == "}":
-            if frame.parameters:
-                frame.parameters -= 1
-            elif frame.groups:
-                frame.groups -= 1
-        elif char == "[" and follows_dollar:
-            frame.brackets += 1
-        elif char == "]" and frame.brackets:
-            frame.brackets -= 1
+            frame.groups += 1
+        elif char == "}" and frame.groups:
+            frame.groups -= 1
         if (
             char == "="
             and not frame.assignment
@@ -2492,6 +2552,14 @@ class _StreamingHint:
                 self.index += 1
                 self._push_command("`")
                 return False
+            if frame.quote == '"' and char == "$":
+                try:
+                    end = _dollar_region_end(self.command, self.index, quoted=True)
+                except ScanFailure:
+                    return True
+                if end is not None:
+                    self.index = end
+                    return False
             self.index += 1
             return False
         if char in {"'", '"'}:
@@ -2513,6 +2581,14 @@ class _StreamingHint:
             self.index += 1
             self._push_command("`")
             return False
+        if char == "$":
+            try:
+                end = _dollar_region_end(self.command, self.index, quoted=False)
+            except ScanFailure:
+                return True
+            if end is not None:
+                self.index = end
+                return False
         if char == "(":
             frame.arithmetic_depth += 1
         elif char == ")":

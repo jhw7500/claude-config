@@ -827,15 +827,28 @@ def test_round_two_bypasses_are_rejected_under_target_binding(command):
 @pytest.mark.parametrize(
     "command",
     [
-        'gh pr create --base master --title "${VALUE@P}"',
-        'gh pr create --base master --title="${VALUE@P}"',
-        'gh pr create --base master -t"${VALUE@P}"',
         'gh pr create --base master --body "$BODY"',
     ],
 )
 def test_bound_dynamic_content_values_are_rejected(command):
     assert scan_pr_create(command, expected_base="master") == ScanResult(
         ScanKind.AMBIGUOUS_CANDIDATE, "DYNAMIC_PR_ARGUMENT"
+    )
+
+
+# `@P` runs code from the value, so the expansion refuses the command before
+# its argument is read.
+@pytest.mark.parametrize(
+    "command",
+    [
+        'gh pr create --base master --title "${VALUE@P}"',
+        'gh pr create --base master --title="${VALUE@P}"',
+        'gh pr create --base master -t"${VALUE@P}"',
+    ],
+)
+def test_prompt_expansion_in_a_bound_value_is_refused(command):
+    assert scan_pr_create(command, expected_base="master") == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "UNMODELED_EXPANSION"
     )
 
 
@@ -1347,10 +1360,11 @@ def test_brace_words_in_unparsed_or_dynamic_scripts_are_ambiguous(command):
         assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
 
 
-# A brace group that holds any of these stays ambiguous. The parser keeps
-# `${...}` and `$[...]` in one word as bash does, but it still ends a word
-# inside `$(case ...)` or a process substitution, so such a group reaches the
-# scanner in pieces that are not brace words.
+# A brace group that holds any of these stays ambiguous. The parser refuses a
+# `${...}` or `$[...]` that holds a blank or a shell operator outside quotes,
+# and it still ends a word inside `$(case ...)` or a process substitution, so
+# such a group is refused or reaches the scanner in pieces that are not brace
+# words.
 _WORD_CUTS = [
     "${x# }",
     "${x#\t}",
@@ -1412,9 +1426,35 @@ def test_brace_group_after_an_empty_quote_is_ambiguous(command):
         assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
 
 
-# Blanks, `;`, `|` and `)` inside `${...}` or `$[...]` belong to the word, and
-# its braces belong to a parameter expansion, not to a brace group. The function
-# definitions send their commands to the hint judge.
+# A simple `${...}` or `$[...]` ends at its first `}` or `]` in bash too, so the
+# parser keeps it inside the word, and its braces do not open a brace group.
+# Inside double quotes a blank, `;` or `|` is part of it. `$${x}` is `$$` and
+# `{x}` in bash, still one word.
+@pytest.mark.parametrize(
+    "command",
+    [
+        'first="${sh%% *}"; echo $first',
+        'b="${spec%% *}"; want="${spec#* }"',
+        "ls ${dir:-/tmp} | head",
+        "echo ${x:-}}",
+        'echo ${HOME}/x ${#arr[@]} "${arr[@]}" ${@:2} ${x//a/b} ${x:-$HOME}',
+        'echo $[1+2] "$[ 1 + 2 ]"',
+        'echo "${x:-a b; c|d}"',
+        "echo $${x}",
+        "echo ${x[0]} ${a[i+1]}",
+    ],
+)
+def test_simple_parameter_and_bracket_expansions_are_no_match(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+
+
+# The cost of refusing an expansion the parser does not model: these cannot
+# create a PR but are refused. Quoting the expansion avoids the refusal, and
+# so does moving a pattern that holds a blank into a variable:
+# `p=' *'; first=${sh%%$p}`. The function definitions send their commands to
+# the hint judge, which refuses them too.
 @pytest.mark.parametrize(
     "command",
     [
@@ -1424,35 +1464,38 @@ def test_brace_group_after_an_empty_quote_is_ambiguous(command):
         "a=${pair% *}; c=${pair#* }",
         "f() { u=${u%% *}; echo $u; }; f",
         "x=${y:-a b} make",
-        "ls ${dir:-/tmp} | head",
-        "echo ${x:-}}",
         "echo $[ 1 + 2 ]",
-        "echo $(echo ${x:-)}) gh pr create --fill",
+        "echo ${p%%|*}",
+        'echo "${c#"$MAIN"}"',
+        "echo ${x",
+        "echo ${x/[}a]/y}",
         "f() { :; }; echo ${x:-;} gh pr create --fill",
         "f() { :; }; echo $[ x | 1 ] gh pr create --fill",
     ],
 )
-def test_parameter_and_bracket_expansions_with_blanks_are_no_match(command):
-    for base in (None, "master"):
-        result = scan_pr_create(command, expected_base=base)
-        assert result.kind is ScanKind.NO_MATCH, (base, result)
-
-
-# The parser keeps `${x# -R }` inside the word, so each of these is one brace
-# word, refused although it is read as an option value.
-@pytest.mark.parametrize(
-    "command",
-    [
-        "gh -R {o/r,pr,create${x# -R }}",
-        "gh -R {o/r,pr,create${x# -R }} --fill",
-        "gh --repo {o/r,pr,create${x# --repo }}",
-    ],
-)
-def test_brace_pieces_read_as_option_values_are_refused(command):
+def test_unmodeled_expansions_without_a_pr_command_are_refused(command):
     for base in (None, "master"):
         result = scan_pr_create(command, expected_base=base)
         assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
-        assert result.reason == "BRACE_EXPANSION", (base, result)
+
+
+# A blank inside `${...}` refuses the first three before the brace check. With
+# a simple expansion the word is one brace word, refused although it is read as
+# an option value.
+@pytest.mark.parametrize(
+    ("command", "reason"),
+    [
+        ("gh -R {o/r,pr,create${x# -R }}", "UNMODELED_EXPANSION"),
+        ("gh -R {o/r,pr,create${x# -R }} --fill", "UNMODELED_EXPANSION"),
+        ("gh --repo {o/r,pr,create${x# --repo }}", "UNMODELED_EXPANSION"),
+        ("gh -R {o/r,pr,create${x}} --fill", "BRACE_EXPANSION"),
+    ],
+)
+def test_brace_pieces_read_as_option_values_are_refused(command, reason):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+        assert result.reason == reason, (base, result)
 
 
 # A word left with an unclosed brace group refuses the command when its words
@@ -1465,10 +1508,10 @@ def test_unclosed_brace_group_refuses_a_reachable_pr_create():
         assert result.reason == "BRACE_EXPANSION", (base, result)
 
 
-# bash keeps `${...}` and `$[...]` in one word whatever they hold. A parser
-# that ends the word at a blank, `;`, `|` or newline inside them leaves pieces
-# that cannot spell `gh`, `pr` or `create`, or makes `echo` look like the
-# command. The function definition sends the last one to the hint judge.
+# bash keeps `${...}` and `$[...]` in one word whatever they hold. A blank,
+# `;`, `|` or newline inside them outside quotes refuses the command, so the
+# pieces never reach the scanner. The function definition sends the last one
+# to the hint judge.
 @pytest.mark.parametrize(
     "command",
     [
@@ -1483,26 +1526,117 @@ def test_unclosed_brace_group_refuses_a_reachable_pr_create():
         "f() { :; }; x=${y:- echo } gh pr create --fill",
     ],
 )
-def test_words_holding_a_parameter_or_bracket_expansion_stay_whole(command):
+def test_expansions_with_blanks_inside_a_word_are_refused(command):
     for base in (None, "master"):
         result = scan_pr_create(command, expected_base=base)
         assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
 
 
-# `)` inside `${...}` does not end the command substitution around it, so the
-# parser reads these commands itself instead of leaving them to the hint judge.
+# `)` inside `${...}` does not end the command substitution around it in
+# bash. The parser refuses it before it can end the substitution, instead of
+# leaving these commands to the hint judge.
 @pytest.mark.parametrize(
-    ("command", "kind"),
+    "command",
     [
-        ("x=$(echo ${y:-)}) gh pr create --fill", ScanKind.AMBIGUOUS_CANDIDATE),
-        ("echo $(echo ${x:-)}) gh pr create --fill", ScanKind.NO_MATCH),
+        "x=$(echo ${y:-)}) gh pr create --fill",
+        "echo $(echo ${x:-)}) gh pr create --fill",
     ],
 )
-def test_parenthesis_inside_a_parameter_stays_in_the_substitution(command, kind):
+def test_parenthesis_inside_a_parameter_refuses_the_command(command):
     for base in (None, "master"):
         result = scan_pr_create(command, expected_base=base)
-        assert result.kind is kind, (base, result)
-        assert result.reason != "PARSE_ERROR", (base, result)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+        assert result.reason == "UNMODELED_EXPANSION", (base, result)
+
+
+# The parser cannot match bash's extent for these expansions: `$${` is `$$`
+# and a literal brace, a line continuation joins `$` to `{` or `[`, `$[` nests
+# brackets, a leading blank or `|` makes the bash 5.3 command substitution
+# `${ command; }` or `${|command;}`, double quotes nest inside `${...}`, an
+# arithmetic context counts parentheses, a subscript `${name[` runs to its
+# matching `]` even past a `}`, and `@P` and `$(` run code from inside the
+# expansion. Each refuses the command whatever the hint judge would find.
+# bash 5.1 runs `gh pr create` in all of them except the four bash 5.3 forms
+# and the two `$((` forms, which it rejects as a bad substitution or a syntax
+# error.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo $${ ; gh pr create --fill ; echo }",
+        "echo $$[ ; gh pr create --fill ; echo ]",
+        "echo $${\ngh pr create --fill\necho }",
+        "echo $${\ngh pr create --fill\necho }\n)",
+        "x=$\\\n{y:- echo } gh pr create --fill",
+        "x=$\\\n[ echo ] gh pr create --fill",
+        "x=$[ g[0] ||echo ] gh pr create --fill",
+        "x=$[g[0] ||echo ] gh pr create --fill",
+        "echo ${x[}'$(gh pr create --fill)']}",
+        "echo ${!x[}'$(gh pr create --fill)']}",
+        "x=${x[}'$(gh pr create --fill)']}",
+        "${ gh pr create --fill; }",
+        "echo ${ gh pr create --fill }; }",
+        'echo "${ gh pr create --fill; }"',
+        'echo "${| gh pr create --fill; }"',
+        "echo \"${x#'\"'}\"; gh pr create --fill\n'",
+        "x='$(gh pr create --fill)'; echo ${x@P}",
+        "x='$(gh pr create --fill)'; echo \"${x@P}\"",
+        'echo "${x:-$(gh pr create --fill)}"',
+        'echo "${x:-`gh pr create --fill`}"',
+        "x=1; (( ${x:-(} + 1 )); gh pr create --fill",
+        "x=1; (( \"${x#'\"'}\" )); gh pr create --fill\n'",
+        "echo $(( ${x:-(} + 1 )); gh pr create --fill",
+        'echo "$(( ${x:-(} + 1 ))"; gh pr create --fill',
+    ],
+)
+def test_unmodeled_expansions_refuse_a_reachable_pr_create(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+        assert result.reason == "UNMODELED_EXPANSION", (base, result)
+
+
+# A script handed to `bash -c` or `eval` is read the same way.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash -c 'echo $${ ; gh pr create --fill ; echo }'",
+        "eval 'echo $${ ; gh pr create --fill ; echo }'",
+    ],
+)
+def test_unmodeled_expansions_in_shell_scripts_are_refused(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+# The function definition fails the parser first, so the hint judge decides.
+# It refuses the same expansions instead of reading past them. bash 5.1 runs
+# `gh pr create` in all of them except the last, a syntax error there.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "f() { :; }; echo $${ ; gh pr create --fill ; echo }",
+        "f() { :; }; x=$[ g[0] ||echo ] gh pr create --fill",
+        "f() { :; }; x=$\\\n[ echo ] gh pr create --fill",
+        "f() { :; }; echo ${x[}'$(gh pr create --fill)']}",
+        "f() { :; }; echo \"${x#'\"'}\"; gh pr create --fill\n'",
+        "f() { :; }; x='$(gh pr create --fill)'; echo ${x@P}",
+        "f() { :; }; x=1; (( ${x:-(} + 1 )); gh pr create --fill",
+        "f() { :; }; x=1; (( \"${x#'\"'}\" )); gh pr create --fill\n'",
+        'f() { :; }; echo "$(( ${x:-(} + 1 ))"; gh pr create --fill',
+    ],
+)
+def test_hint_judge_refuses_unmodeled_expansions(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+        assert result.reason == "PARSE_ERROR", (base, result)
+
+
+def test_unmodeled_expansion_is_refused_without_the_hint_judge():
+    from pre_pr_tribunal import shell_scan
+
+    assert "UNMODELED_EXPANSION" in shell_scan._ALWAYS_AMBIGUOUS_FAILURES
 
 
 # The cost of refusing without analysis: these cannot create a PR but are
