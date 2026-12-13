@@ -913,11 +913,15 @@ def _scan_simple_command(
             break
         executable = words[index]
         # A lone `{` opens a group, though the parser marks it as an expansion.
+        # Bash expands an alias on `{` before it reads the reserved word, so `{`
+        # may stand for gh when the words after it could form `pr create`.
         if (
             executable.text == "{"
             and not executable.quoted
             and not executable.dynamic
         ):
+            if _could_form_pr_create(words[index + 1 :]):
+                raise ScanFailure("DYNAMIC_PR_ARGUMENT")
             control_context = True
             index += 1
             continue

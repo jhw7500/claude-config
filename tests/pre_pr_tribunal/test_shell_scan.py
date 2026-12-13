@@ -1895,6 +1895,30 @@ def test_hint_judge_refuses_data_commands_carrying_pr_create_words(command):
     assert result == ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR")
 
 
+# Review fix (A-R1-001): bash expands an alias on a lone `{` before it reads the
+# word as a reserved word, so `{` may stand for gh. Treating it as a group must
+# not let the words after it form `pr create` unrefused.
+_ALIASED_BRACE_RUNS_PR_CREATE = [
+    "shopt -s expand_aliases; alias '{=gh'\n{ pr create --fill",
+    'shopt -s expand_aliases; alias "{=gh"\n{ pr create --base master',
+]
+
+
+@pytest.mark.parametrize("command", _ALIASED_BRACE_RUNS_PR_CREATE)
+def test_lone_brace_that_may_stand_for_gh_is_refused(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result == ScanResult(
+            ScanKind.AMBIGUOUS_CANDIDATE, "DYNAMIC_PR_ARGUMENT"
+        ), (base, result)
+
+
+@pytest.mark.parametrize("command", ["{ echo hi; }", "{ gh pr list; }", "{ pr list; }"])
+def test_lone_brace_groups_without_pr_create_stay_no_match(command):
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base).kind is ScanKind.NO_MATCH
+
+
 @pytest.mark.parametrize(
     "command",
     [
