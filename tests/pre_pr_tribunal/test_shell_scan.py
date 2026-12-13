@@ -1,7 +1,10 @@
+from pathlib import Path
+import hashlib
 import time
 
 import pytest
 
+from pre_pr_tribunal import shell_scan
 from pre_pr_tribunal.shell_scan import (
     MAX_COMMAND_BYTES,
     MAX_RECURSION,
@@ -1836,7 +1839,9 @@ def test_shells_with_a_script_stay_no_match(command):
 @pytest.mark.parametrize("shell", ["zsh", "ksh", "mksh"])
 def test_more_shells_have_their_scripts_scanned(shell):
     command = f"{shell} -c 'gh pr create --fill'"
-    assert scan_pr_create(command).kind is ScanKind.PR_CREATE
+    # The floor (the scanner before #294) reads these as no_match, so the two
+    # verdicts disagree and the command is refused rather than judged pr_create.
+    assert scan_pr_create(command).kind is not ScanKind.NO_MATCH
     assert scan_pr_create(command, expected_base="master").kind is not ScanKind.NO_MATCH
     assert scan_pr_create(command + "\necho x)") == ScanResult(
         ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR"
@@ -2207,3 +2212,105 @@ def test_braced_parameters_that_could_form_pr_create_are_refused():
     assert scan_pr_create("echo ${a} ${b} ${c}") == ScanResult(
         ScanKind.AMBIGUOUS_CANDIDATE, "UNKNOWN_LAUNCHER"
     )
+
+
+# A-R3-001: a function definition or a case pattern makes the parser fail, and
+# the hint judges the command. There coproc and builtin reach a launcher's value
+# slot, where a one-word gh option before pr was read as taking `pr` as its
+# value. The scanner the #294 change started from refused all of these.
+_REFUSED_BEFORE_294_ONE_WORD_GH_OPTIONS = [
+    'exec() { shift; "$@"; }; coproc exec -a gh --repo=o/r pr create',
+    "f() { :; }; builtin exec -a gh --repo=o/r pr create",
+    "f() { :; }; coproc time -o gh --hostname=github.com pr create",
+    'env() { shift; "$@"; }; coproc env -u gh -Ro/r pr create',
+    "case x in x) coproc exec -la gh --help pr create;; esac",
+    "f() { :; }; builtin builtin env --chdir gh --version pr new",
+    "f() { :; }; builtin time --output gh --config=c pr create",
+    "f() { :; }; coproc env --unset gh -x pr create",
+]
+
+
+@pytest.mark.parametrize("command", _REFUSED_BEFORE_294_ONE_WORD_GH_OPTIONS)
+def test_commands_refused_before_294_stay_refused(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result == ScanResult(
+            ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR"
+        ), (base, result)
+
+
+# The floor is shell_scan.py of d12f61d, the base the #294 change started from,
+# byte for byte. It changes only by copying a merged revision of shell_scan.py
+# byte for byte; the digest is then
+# `git show <rev>:hooks/pre_pr_tribunal/shell_scan.py | sha256sum`.
+_FLOOR_SHA256 = "2609333552998ac024ce62afa694f9ebd445766e53aad54ec887ff220f4f4363"
+
+
+def test_floor_is_a_byte_copy_of_a_merged_scanner():
+    floor = Path(shell_scan.__file__).with_name("shell_scan_floor.py")
+    assert hashlib.sha256(floor.read_bytes()).hexdigest() == _FLOOR_SHA256
+
+
+def _set_own_verdict(monkeypatch, outcome):
+    def judge(*args, **kwargs):
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(shell_scan, "_scan_context", judge)
+
+
+_REFUSED_BY_THE_FLOOR = "f() { :; }; coproc exec -a gh -R o/r pr create"
+
+
+def test_an_unexpected_scan_error_falls_back_to_the_floor(monkeypatch):
+    # The gate lets a command through when the scan raises.
+    _set_own_verdict(monkeypatch, ValueError("unexpected"))
+    assert scan_pr_create(_REFUSED_BY_THE_FLOOR) == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR"
+    )
+    assert scan_pr_create("{ echo hi; }") == ScanResult(ScanKind.NO_MATCH)
+
+
+@pytest.mark.parametrize(
+    ("own", "command"),
+    [
+        (ScanResult(ScanKind.PR_CREATE), "echo hi"),
+        (ScanResult(ScanKind.NO_MATCH), "gh pr create --fill"),
+    ],
+)
+def test_verdicts_that_disagree_are_refused(monkeypatch, own, command):
+    # One gate call site lets no_match through, another lets only pr_create.
+    _set_own_verdict(monkeypatch, own)
+    assert scan_pr_create(command) == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "SCAN_DISAGREEMENT"
+    )
+
+
+def test_a_stricter_refusal_outranks_the_cd_split_reason(monkeypatch):
+    # The gate retries the rest of a command after `cd <abs> &&` only for
+    # UNSAFE_PR_CONTEXT, so any other refusal reason wins.
+    _set_own_verdict(
+        monkeypatch, ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "UNSAFE_PR_CONTEXT")
+    )
+    assert scan_pr_create(_REFUSED_BY_THE_FLOOR) == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR"
+    )
+
+
+def test_verdicts_that_agree_pass_through():
+    assert scan_pr_create("gh pr create --fill") == ScanResult(ScanKind.PR_CREATE)
+    cd = "cd /tmp/x && PATH=/usr/bin:/bin /usr/bin/gh pr create --base master"
+    assert scan_pr_create(cd, expected_base="master") == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "UNSAFE_PR_CONTEXT"
+    )
+
+
+def test_a_floor_error_keeps_the_own_verdict(monkeypatch):
+    from pre_pr_tribunal import shell_scan_floor
+
+    def fail(*args, **kwargs):
+        raise ValueError("unexpected")
+
+    monkeypatch.setattr(shell_scan_floor, "_scan_context", fail)
+    assert scan_pr_create("gh pr create --fill") == ScanResult(ScanKind.PR_CREATE)

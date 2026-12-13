@@ -5,6 +5,8 @@ from enum import Enum
 import posixpath
 import re
 
+from . import shell_scan_floor
+
 
 MAX_COMMAND_BYTES = 256 * 1024
 MAX_TOKENS = 4096
@@ -250,7 +252,51 @@ _SHELL_REDIRECTIONS = (
 )
 
 
+# Every command the scanner refused before this file changed for #294 stays
+# refused: shell_scan_floor.py keeps that scanner (d12f61d) byte for byte, and it
+# judges each command too. Its verdict is the floor of this one, so a route this
+# file models more precisely cannot drop a refusal it used to make. One gate call
+# site lets no_match through and another lets only pr_create through, so a
+# verdict passes only when both scanners give it; any disagreement is refused.
+# The floor changes only by copying a merged revision of this file byte for
+# byte, with the digest pinned in tests/pre_pr_tribunal/test_shell_scan.py.
+_CD_SPLIT_REASON = "UNSAFE_PR_CONTEXT"
+
+
 def scan_pr_create(command: str, *, expected_base: str | None = None) -> ScanResult:
+    try:
+        own = _scan_own(command, expected_base=expected_base)
+    except Exception:
+        # The gate lets a command through when the scan raises, so an error in
+        # this scanner falls back to the floor's verdict.
+        return _floor_verdict(command, expected_base)
+    try:
+        floor = _floor_verdict(command, expected_base)
+    except Exception:
+        return own
+    if own.kind is floor.kind and own.kind is not ScanKind.AMBIGUOUS_CANDIDATE:
+        return own
+    refusals = [
+        result
+        for result in (own, floor)
+        if result.kind is ScanKind.AMBIGUOUS_CANDIDATE
+    ]
+    if not refusals:
+        return ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "SCAN_DISAGREEMENT")
+    # Only UNSAFE_PR_CONTEXT lets the gate retry the rest of a `cd <abs> &&`
+    # command, so any other refusal reason wins.
+    for result in refusals:
+        if result.reason != _CD_SPLIT_REASON:
+            return result
+    return refusals[0]
+
+
+def _floor_verdict(command: str, expected_base: str | None) -> ScanResult:
+    result = shell_scan_floor.scan_pr_create(command, expected_base=expected_base)
+    return ScanResult(ScanKind(result.kind.value), result.reason)
+
+
+def _scan_own(command: str, *, expected_base: str | None = None) -> ScanResult:
     if not isinstance(command, str) or "\x00" in command:
         return ScanResult(ScanKind.NO_MATCH)
     if expected_base is not None and (
