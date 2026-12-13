@@ -1347,9 +1347,10 @@ def test_brace_words_in_unparsed_or_dynamic_scripts_are_ambiguous(command):
         assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
 
 
-# The parser ends a word inside `${...}`, `$[...]`, `$(case ...)` or a
-# process substitution where bash keeps one word, so a brace group can reach
-# the scanner in pieces that are not brace words.
+# A brace group that holds any of these stays ambiguous. The parser keeps
+# `${...}` and `$[...]` in one word as bash does, but it still ends a word
+# inside `$(case ...)` or a process substitution, so such a group reaches the
+# scanner in pieces that are not brace words.
 _WORD_CUTS = [
     "${x# }",
     "${x#\t}",
@@ -1379,14 +1380,14 @@ def test_brace_groups_cut_into_pieces_stay_ambiguous(template, cut):
         assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
 
 
-# A parameter expansion that closes before the cut does not close the brace
-# group around it. The function definition sends the last one to the hint judge.
+# A `}` closes the parameter expansion before the brace group around it, so
+# the `;` after `${x}` still ends the command and `gh pr create` runs. The
+# function definition sends the second one to the hint judge.
 @pytest.mark.parametrize(
     "command",
     [
-        "gh {pr${x}${y# },create} --fill",
-        "{gh${x}${y# },pr,create} --fill",
-        "f() { :; }; {gh${x}${y# },pr,create} --fill",
+        "echo {a${x}; gh pr create --fill; echo }",
+        "f() { :; }; echo {a${x}; gh pr create --fill; echo }",
     ],
 )
 def test_brace_group_around_a_closed_parameter_stays_ambiguous(command):
@@ -1396,9 +1397,14 @@ def test_brace_group_around_a_closed_parameter_stays_ambiguous(command):
 
 
 # `${` opens a parameter expansion only when the `$` is right before the
-# brace; an empty quote in between leaves a brace group.
+# brace; after an empty quote the brace opens a group, so the `;` after it still
+# ends the command. The function definition sends the second one to the hint judge.
 @pytest.mark.parametrize(
-    "command", ['$""{gh,pr,create${x# }}', 'gh $""{pr${x# },create} --fill']
+    "command",
+    [
+        'echo $""{x; gh pr create --fill; echo }',
+        'f() { :; }; echo $""{x; gh pr create --fill; echo }',
+    ],
 )
 def test_brace_group_after_an_empty_quote_is_ambiguous(command):
     for base in (None, "master"):
@@ -1406,9 +1412,9 @@ def test_brace_group_after_an_empty_quote_is_ambiguous(command):
         assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
 
 
-# The parser ends a word at the space inside `${x%% *}`, so each piece has a
-# brace without its partner. They belong to a parameter expansion, not to a
-# brace group, and the function definition sends the last one to the hint judge.
+# Blanks, `;`, `|` and `)` inside `${...}` or `$[...]` belong to the word, and
+# its braces belong to a parameter expansion, not to a brace group. The function
+# definitions send their commands to the hint judge.
 @pytest.mark.parametrize(
     "command",
     [
@@ -1417,16 +1423,23 @@ def test_brace_group_after_an_empty_quote_is_ambiguous(command):
         "FSTAT=${META%% *}; FSHA=${META#* }",
         "a=${pair% *}; c=${pair#* }",
         "f() { u=${u%% *}; echo $u; }; f",
+        "x=${y:-a b} make",
+        "ls ${dir:-/tmp} | head",
+        "echo ${x:-}}",
+        "echo $[ 1 + 2 ]",
+        "echo $(echo ${x:-)}) gh pr create --fill",
+        "f() { :; }; echo ${x:-;} gh pr create --fill",
+        "f() { :; }; echo $[ x | 1 ] gh pr create --fill",
     ],
 )
-def test_parameter_expansions_cut_by_the_parser_are_no_match(command):
+def test_parameter_and_bracket_expansions_with_blanks_are_no_match(command):
     for base in (None, "master"):
         result = scan_pr_create(command, expected_base=base)
         assert result.kind is ScanKind.NO_MATCH, (base, result)
 
 
-# Every piece here is read as an option value, so only the check on the whole
-# word list sees that the pieces may form `pr create`.
+# The parser keeps `${x# -R }` inside the word, so each of these is one brace
+# word, refused although it is read as an option value.
 @pytest.mark.parametrize(
     "command",
     [
@@ -1442,16 +1455,54 @@ def test_brace_pieces_read_as_option_values_are_refused(command):
         assert result.reason == "BRACE_EXPANSION", (base, result)
 
 
+# A word left with an unclosed brace group refuses the command when its words
+# could form `pr create`. bash keeps such a brace literal, so this refusal is
+# false; the check stays for parser cuts that are not known yet.
+def test_unclosed_brace_group_refuses_a_reachable_pr_create():
+    for base in (None, "master"):
+        result = scan_pr_create("gh -R {o/r,pr,create --fill", expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+        assert result.reason == "BRACE_EXPANSION", (base, result)
+
+
+# bash keeps `${...}` and `$[...]` in one word whatever they hold. A parser
+# that ends the word at a blank, `;`, `|` or newline inside them leaves pieces
+# that cannot spell `gh`, `pr` or `create`, or makes `echo` look like the
+# command. The function definition sends the last one to the hint judge.
 @pytest.mark.parametrize(
     "command",
     [
+        "gh p${x# }r create --fill",
+        "gh pr c${x# }reate --fill",
+        "g${x# }h pr create --fill",
+        "gh p${x#;}r create --fill",
+        "gh p${x#|}r create --fill",
+        "gh p${x#\n}r create --fill",
         "x=${y:- echo } gh {pr,create} --fill",
         "x=$[ echo ] gh {pr,create} --fill",
+        "f() { :; }; x=${y:- echo } gh pr create --fill",
     ],
 )
-def test_brace_word_after_a_cut_assignment_is_ambiguous_for_a_bound_base(command):
-    result = scan_pr_create(command, expected_base="master")
-    assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, result
+def test_words_holding_a_parameter_or_bracket_expansion_stay_whole(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+# `)` inside `${...}` does not end the command substitution around it, so the
+# parser reads these commands itself instead of leaving them to the hint judge.
+@pytest.mark.parametrize(
+    ("command", "kind"),
+    [
+        ("x=$(echo ${y:-)}) gh pr create --fill", ScanKind.AMBIGUOUS_CANDIDATE),
+        ("echo $(echo ${x:-)}) gh pr create --fill", ScanKind.NO_MATCH),
+    ],
+)
+def test_parenthesis_inside_a_parameter_stays_in_the_substitution(command, kind):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is kind, (base, result)
+        assert result.reason != "PARSE_ERROR", (base, result)
 
 
 # The cost of refusing without analysis: these cannot create a PR but are

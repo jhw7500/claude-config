@@ -349,16 +349,20 @@ class _Parser:
         pieces: list[str] = []
         word = _Word("")
         assignment_prefix_valid = True
-        groups = parameters = 0
+        groups = parameters = brackets = 0
         after_dollar = False
         while self.index < self.length:
             char = self.command[self.index]
             follows_dollar, after_dollar = after_dollar, False
-            if terminator is not None and char == terminator:
+            # bash keeps `${...}` and `$[...]` in one word whatever they hold.
+            inside = parameters > 0 or brackets > 0
+            if (
+                terminator is not None
+                and char == terminator
+                and not (inside and terminator == ")")
+            ):
                 break
-            if char in " \t\n;<>()|&":
-                break
-            if char in "<>":
+            if not inside and char in " \t\n;<>()|&":
                 break
             if char == "\\":
                 if self.index + 1 >= self.length:
@@ -438,6 +442,10 @@ class _Parser:
                     parameters -= 1
                 elif groups:
                     groups -= 1
+            elif char == "[" and follows_dollar:
+                brackets += 1
+            elif char == "]" and brackets:
+                brackets -= 1
             if (
                 char == "="
                 and not word.assignment
@@ -763,7 +771,7 @@ def _scan_simple_command(
     if not _runs_data_command(words):
         if any(_is_brace_word(word) for word in words):
             raise ScanFailure("BRACE_EXPANSION")
-        # The parser ends a word inside `${...}`, `$[...]` or `<(...)` where
+        # The parser still ends a word inside `$(case ...)` or `<(...)`, where
         # bash does not, which can cut a brace group into pieces that are not
         # brace words. Such a piece may still stand for several words.
         if any(
@@ -2197,6 +2205,7 @@ class _HintFrame:
     brace: bool = False
     groups: int = 0
     parameters: int = 0
+    brackets: int = 0
     after_dollar: bool = False
     assignment: bool = False
     assignment_prefix_valid: bool = True
@@ -2214,6 +2223,7 @@ class _HintFrame:
         self.brace = False
         self.groups = 0
         self.parameters = 0
+        self.brackets = 0
         self.after_dollar = False
         self.assignment = False
         self.assignment_prefix_valid = True
@@ -2314,6 +2324,12 @@ class _StreamingHint:
             self.index += 1
             return False
 
+        inside = frame.parameters > 0 or frame.brackets > 0
+        if inside and char not in "$`'\"\\{}[]":
+            frame.started = True
+            self._append(frame, char)
+            self.index += 1
+            return False
         if frame.terminator is not None and char == frame.terminator:
             if self._finish_word(frame):
                 return True
@@ -2440,6 +2456,10 @@ class _StreamingHint:
                 frame.parameters -= 1
             elif frame.groups:
                 frame.groups -= 1
+        elif char == "[" and follows_dollar:
+            frame.brackets += 1
+        elif char == "]" and frame.brackets:
+            frame.brackets -= 1
         if (
             char == "="
             and not frame.assignment
