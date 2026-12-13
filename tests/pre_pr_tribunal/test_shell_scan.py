@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from pre_pr_tribunal.shell_scan import (
@@ -825,15 +827,28 @@ def test_round_two_bypasses_are_rejected_under_target_binding(command):
 @pytest.mark.parametrize(
     "command",
     [
-        'gh pr create --base master --title "${VALUE@P}"',
-        'gh pr create --base master --title="${VALUE@P}"',
-        'gh pr create --base master -t"${VALUE@P}"',
         'gh pr create --base master --body "$BODY"',
     ],
 )
 def test_bound_dynamic_content_values_are_rejected(command):
     assert scan_pr_create(command, expected_base="master") == ScanResult(
         ScanKind.AMBIGUOUS_CANDIDATE, "DYNAMIC_PR_ARGUMENT"
+    )
+
+
+# `@P` runs code from the value, so the expansion refuses the command before
+# its argument is read.
+@pytest.mark.parametrize(
+    "command",
+    [
+        'gh pr create --base master --title "${VALUE@P}"',
+        'gh pr create --base master --title="${VALUE@P}"',
+        'gh pr create --base master -t"${VALUE@P}"',
+    ],
+)
+def test_prompt_expansion_in_a_bound_value_is_refused(command):
+    assert scan_pr_create(command, expected_base="master") == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "UNMODELED_EXPANSION"
     )
 
 
@@ -1099,3 +1114,608 @@ def test_comment_cannot_supply_a_redirection_operand():
 @pytest.mark.parametrize("command", [None, b"gh pr create", "gh\x00pr create"])
 def test_non_strings_and_nul_are_deterministic_no_match(command):
     assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+
+
+# Issue #287 (unit A): non-literal gh behind launchers and wrappers, the
+# `new` alias after an expansion or unknown option, glob words that cannot
+# name pr/create/new, and scan time bounded in the word count.
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rtk $GH pr create --base master",
+        "rtk /usr/bin/g[h] pr create --base master",
+        "rtk {gh,} pr create --base master",
+        "rtk $GH pr --title t create",
+        "nohup $GH pr create",
+        "sudo g? pr create",
+        "r?k $GH pr create",
+        "$L $GH pr create",
+        "nice $GH pr create",
+        "stdbuf -o0 $GH pr create",
+        "setsid g? pr create",
+        "sh -c x $GH pr create",
+        "command -x $GH pr create",
+        "env -x $GH pr create",
+        "rtk * pr create",
+        "rtk g? pr x* create",
+        pytest.param("rtk " + "$a " * 2000 + "pr create", id="rtk-2000-vars-pr-create"),
+        "$GH --repo o/r pr create",
+        "exec $GH --repo o/r pr create",
+        "rtk $GH --repo o/r pr create",
+        "rtk {f..h}{g..h} pr create",
+        "rtk {x,{z,gh}} pr create",
+        "rtk {a,b,c,d,e,f,g,h}{a,b,c,d,e,f,g,h}{a,b} pr create",
+        r"rtk \${x,/gh} pr create",
+        "rtk '$'{x,/gh} pr create",
+        r"rtk /usr/bin/[\${x,g]h} pr create",
+    ],
+)
+def test_non_literal_gh_after_launcher_or_wrapper_is_ambiguous(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh x* pr new",
+        "$GH pr new",
+        "gh pr --title t new",
+        "rtk gh pr --title t new",
+        "gh --unknown pr new",
+        "gh --unknown pr --title t create",
+        "gh $((-1)) x pr new",
+    ],
+)
+def test_pr_create_after_expansion_or_unknown_option_is_ambiguous(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh {pr,create} {--base,master}",
+        "gh {pr,create} {--fill,--draft}",
+        "rtk gh {pr,create} {--fill,--draft}",
+        "$GH {pr,create} {--fill,--draft}",
+        "gh {pr,create} --base master",
+        "rtk gh {pr,create}",
+        "rtk {gh,pr} create",
+        "{gh,pr,create}",
+    ],
+)
+def test_words_that_expand_to_several_words_can_fill_several_roles(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh -R {o/r,pr,create}",
+        "gh -R {o/r,pr} create",
+        "gh --repo {o/r,pr,create} --base master",
+        "gh pr -R {o/r,create}",
+        "gh pr --repo {o/r,new}",
+        "env -u {X,gh} pr create",
+        "nice -n {5,gh} pr create",
+        "bash -c {'gh pr create',x}",
+        "bash -c {x,'gh pr create'}",
+        "sh -c {'gh pr create',}",
+        "bash {-c,'gh pr create'}",
+        "eval {'gh pr create',x}",
+    ],
+)
+def test_brace_alternatives_can_spill_out_of_a_value_or_script(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo {gh,pr} create",
+        "printf '%s\\n' {gh,pr,create}",
+        ": {gh,pr,create}",
+        "echo {1..3}",
+        "gh api repos/{owner}/{repo}/pulls",
+        "git show HEAD@{1}",
+        "find . -exec ls {} \\;",
+        "seq 1 3 | xargs -I{} echo {}",
+        "grep -n '{a,b}' README.md",
+        "jq '{a: .x, b: .y}' f.json",
+        "awk '{print $1, $2}' f",
+        "f() { echo ${HOME}; }; f",
+        "a=(1); echo '{a,b}'",
+        "cd ${ROOT}/../${NAME}",
+        "cat ${dir}/../${file}",
+        "git diff HEAD@{1}..HEAD@{0}",
+        "git log --oneline main@{1}..main@{0}",
+    ],
+)
+def test_braces_that_only_print_or_stay_literal_are_no_match(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep -n gh docs/*.md skills/*/SKILL.md",
+        "rg -l gh *.md *.py",
+    ],
+)
+def test_globs_that_cannot_name_pr_or_create_are_not_candidates(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr x* new",
+        "gh pr *.md new",
+        "rtk gh pr x* new",
+        "gh pr x* create",
+        "gh pr n*",
+        "gh P[R] create",
+        "gh pr C*",
+        "gh ${X} create",
+        "gh $OPTS pr create --base master",
+    ],
+)
+def test_expansions_that_can_name_pr_create_stay_ambiguous(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rtk gh pr list --label new",
+        "grep -n gh README.md",
+        'grep -n "$PAT" docs/*.md skills/*/SKILL.md',
+        "rg $Q src/*.rs tests/*.rs",
+        "cat $D/a* $D/b* $D/c*",
+        "cat $(ls) $(ls) $(ls)",
+        "cat *",
+        "ls -la *",
+        "du -sh *",
+        "ls *.c *.h *.txt",
+    ],
+)
+def test_ordinary_expansion_commands_stay_no_match(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+
+
+# Bash turns a brace word into several words before the command runs, and an
+# alternative can then land in any role, an option value or a script. Modeling
+# that kept missing forms, so any brace word outside a data command is refused.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "eval gh {'pr create',--fill}",
+        'gh $""{pr,create} --base master',
+        "pxz=pr; gh $p{x,y}z create",
+        "bash -o {posix,-c} 'gh pr create'",
+        "bash --rcfile {/dev/null,-c} 'gh pr create'",
+        "{gh,} pr create --base master",
+        "rtk {gh,} pr create --base master",
+        "gh pr create --base master --title {t,--head=x}",
+        "gh pr create --base {master,x}",
+        "nice -n {5,gh} pr create",
+        "bash -c 'gh {pr,create}'",
+        "eval gh {'pr create',--fill} echo",
+        "${x}{gh,pr,create} --fill",
+        "exec {gh,pr,create} --fill",
+        "command {gh,pr,create} --fill",
+        "time {gh,pr,create} --fill",
+    ],
+)
+def test_brace_words_are_refused_without_analysis(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+        assert result.reason == "BRACE_EXPANSION", (base, result)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'bash -c "{gh,} pr create --base master $x"',
+        'bash -c "gh {pr,create} --base master $x"',
+        "bash -c $'{gh,} pr\\x20create --base master'",
+        "f() { {gh,} pr create --base master; }; f",
+        "a=(1); {gh,} pr create --base master",
+        "a=(1); {gh,pr,create}",
+        "cat <({gh,} pr create)",
+        "eval '{gh,pr} create'",
+        "sh -c \"eval 'gh {pr,create}'\"",
+        'bash -c "nice {gh,} pr create --base master $x"',
+        pytest.param(
+            "true; " * (MAX_TOKENS // 2 + 1) + "{gh,} pr create --base master",
+            id="token-limit-brace-gh",
+        ),
+        pytest.param(
+            "#" + "x" * MAX_COMMAND_BYTES + "\n{gh,} pr create --base master",
+            id="command-limit-brace-gh",
+        ),
+    ],
+)
+def test_brace_words_in_unparsed_or_dynamic_scripts_are_ambiguous(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+# A brace group that holds any of these stays ambiguous. The parser refuses a
+# `${...}` or `$[...]` that holds a blank or a shell operator outside quotes,
+# and it still ends a word inside `$(case ...)` or a process substitution, so
+# such a group is refused or reaches the scanner in pieces that are not brace
+# words.
+_WORD_CUTS = [
+    "${x# }",
+    "${x#\t}",
+    "${x#\n}",
+    "${x#;}",
+    "${x#|}",
+    "${x#&}",
+    "${x#<}",
+    "${x#>}",
+    "${x#)}",
+    "${x#(}",
+    "$[ 0 ]",
+    "$(case x in x) ;; esac)",
+    "<(:)",
+    ">(:)",
+]
+
+
+@pytest.mark.parametrize("cut", _WORD_CUTS)
+@pytest.mark.parametrize(
+    "template", ["{gh,pr,create,--fill%s}", "gh {pr%s,create} --fill"]
+)
+def test_brace_groups_cut_into_pieces_stay_ambiguous(template, cut):
+    command = template % cut
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+# A `}` closes the parameter expansion before the brace group around it, so
+# the `;` after `${x}` still ends the command and `gh pr create` runs. The
+# function definition sends the second one to the hint judge.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo {a${x}; gh pr create --fill; echo }",
+        "f() { :; }; echo {a${x}; gh pr create --fill; echo }",
+    ],
+)
+def test_brace_group_around_a_closed_parameter_stays_ambiguous(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+# `${` opens a parameter expansion only when the `$` is right before the
+# brace; after an empty quote the brace opens a group, so the `;` after it still
+# ends the command. The function definition sends the second one to the hint judge.
+@pytest.mark.parametrize(
+    "command",
+    [
+        'echo $""{x; gh pr create --fill; echo }',
+        'f() { :; }; echo $""{x; gh pr create --fill; echo }',
+    ],
+)
+def test_brace_group_after_an_empty_quote_is_ambiguous(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+# A simple `${...}` or `$[...]` ends at its first `}` or `]` in bash too, so the
+# parser keeps it inside the word, and its braces do not open a brace group.
+# Inside double quotes a blank, `;` or `|` is part of it. `$${x}` is `$$` and
+# `{x}` in bash, still one word.
+@pytest.mark.parametrize(
+    "command",
+    [
+        'first="${sh%% *}"; echo $first',
+        'b="${spec%% *}"; want="${spec#* }"',
+        "ls ${dir:-/tmp} | head",
+        "echo ${x:-}}",
+        'echo ${HOME}/x ${#arr[@]} "${arr[@]}" ${@:2} ${x//a/b} ${x:-$HOME}',
+        'echo $[1+2] "$[ 1 + 2 ]"',
+        'echo "${x:-a b; c|d}"',
+        "echo $${x}",
+        "echo ${x[0]} ${a[i+1]}",
+    ],
+)
+def test_simple_parameter_and_bracket_expansions_are_no_match(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+
+
+# The cost of refusing an expansion the parser does not model: these cannot
+# create a PR but are refused. Quoting the expansion avoids the refusal, and
+# so does moving a pattern that holds a blank into a variable:
+# `p=' *'; first=${sh%%$p}`. The function definitions send their commands to
+# the hint judge, which refuses them too.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "first=${sh%% *}; echo $first",
+        "b=${spec%% *}; want=${spec#* }",
+        "FSTAT=${META%% *}; FSHA=${META#* }",
+        "a=${pair% *}; c=${pair#* }",
+        "f() { u=${u%% *}; echo $u; }; f",
+        "x=${y:-a b} make",
+        "echo $[ 1 + 2 ]",
+        "echo ${p%%|*}",
+        'echo "${c#"$MAIN"}"',
+        "echo ${x",
+        "echo ${x/[}a]/y}",
+        "f() { :; }; echo ${x:-;} gh pr create --fill",
+        "f() { :; }; echo $[ x | 1 ] gh pr create --fill",
+    ],
+)
+def test_unmodeled_expansions_without_a_pr_command_are_refused(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+# A blank inside `${...}` refuses the first three before the brace check. With
+# a simple expansion the word is one brace word, refused although it is read as
+# an option value.
+@pytest.mark.parametrize(
+    ("command", "reason"),
+    [
+        ("gh -R {o/r,pr,create${x# -R }}", "UNMODELED_EXPANSION"),
+        ("gh -R {o/r,pr,create${x# -R }} --fill", "UNMODELED_EXPANSION"),
+        ("gh --repo {o/r,pr,create${x# --repo }}", "UNMODELED_EXPANSION"),
+        ("gh -R {o/r,pr,create${x}} --fill", "BRACE_EXPANSION"),
+    ],
+)
+def test_brace_pieces_read_as_option_values_are_refused(command, reason):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+        assert result.reason == reason, (base, result)
+
+
+# A word left with an unclosed brace group refuses the command when its words
+# could form `pr create`. bash keeps such a brace literal, so this refusal is
+# false; the check stays for parser cuts that are not known yet.
+def test_unclosed_brace_group_refuses_a_reachable_pr_create():
+    for base in (None, "master"):
+        result = scan_pr_create("gh -R {o/r,pr,create --fill", expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+        assert result.reason == "BRACE_EXPANSION", (base, result)
+
+
+# bash keeps `${...}` and `$[...]` in one word whatever they hold. A blank,
+# `;`, `|` or newline inside them outside quotes refuses the command, so the
+# pieces never reach the scanner. The function definition sends the last one
+# to the hint judge.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh p${x# }r create --fill",
+        "gh pr c${x# }reate --fill",
+        "g${x# }h pr create --fill",
+        "gh p${x#;}r create --fill",
+        "gh p${x#|}r create --fill",
+        "gh p${x#\n}r create --fill",
+        "x=${y:- echo } gh {pr,create} --fill",
+        "x=$[ echo ] gh {pr,create} --fill",
+        "f() { :; }; x=${y:- echo } gh pr create --fill",
+    ],
+)
+def test_expansions_with_blanks_inside_a_word_are_refused(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+# `)` inside `${...}` does not end the command substitution around it in
+# bash. The parser refuses it before it can end the substitution, instead of
+# leaving these commands to the hint judge.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "x=$(echo ${y:-)}) gh pr create --fill",
+        "echo $(echo ${x:-)}) gh pr create --fill",
+    ],
+)
+def test_parenthesis_inside_a_parameter_refuses_the_command(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+        assert result.reason == "UNMODELED_EXPANSION", (base, result)
+
+
+# The parser cannot match bash's extent for these expansions: `$${` is `$$`
+# and a literal brace, a line continuation joins `$` to `{` or `[`, `$[` nests
+# brackets, a leading blank or `|` makes the bash 5.3 command substitution
+# `${ command; }` or `${|command;}`, double quotes nest inside `${...}`, an
+# arithmetic context counts parentheses, a subscript `${name[` runs to its
+# matching `]` even past a `}`, and `@P` and `$(` run code from inside the
+# expansion. Each refuses the command whatever the hint judge would find.
+# bash 5.1 runs `gh pr create` in all of them except the four bash 5.3 forms
+# and the two `$((` forms, which it rejects as a bad substitution or a syntax
+# error.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo $${ ; gh pr create --fill ; echo }",
+        "echo $$[ ; gh pr create --fill ; echo ]",
+        "echo $${\ngh pr create --fill\necho }",
+        "echo $${\ngh pr create --fill\necho }\n)",
+        "x=$\\\n{y:- echo } gh pr create --fill",
+        "x=$\\\n[ echo ] gh pr create --fill",
+        "x=$[ g[0] ||echo ] gh pr create --fill",
+        "x=$[g[0] ||echo ] gh pr create --fill",
+        "echo ${x[}'$(gh pr create --fill)']}",
+        "echo ${!x[}'$(gh pr create --fill)']}",
+        "x=${x[}'$(gh pr create --fill)']}",
+        "${ gh pr create --fill; }",
+        "echo ${ gh pr create --fill }; }",
+        'echo "${ gh pr create --fill; }"',
+        'echo "${| gh pr create --fill; }"',
+        "echo \"${x#'\"'}\"; gh pr create --fill\n'",
+        "x='$(gh pr create --fill)'; echo ${x@P}",
+        "x='$(gh pr create --fill)'; echo \"${x@P}\"",
+        'echo "${x:-$(gh pr create --fill)}"',
+        'echo "${x:-`gh pr create --fill`}"',
+        "x=1; (( ${x:-(} + 1 )); gh pr create --fill",
+        "x=1; (( \"${x#'\"'}\" )); gh pr create --fill\n'",
+        "echo $(( ${x:-(} + 1 )); gh pr create --fill",
+        'echo "$(( ${x:-(} + 1 ))"; gh pr create --fill',
+    ],
+)
+def test_unmodeled_expansions_refuse_a_reachable_pr_create(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+        assert result.reason == "UNMODELED_EXPANSION", (base, result)
+
+
+# A script handed to `bash -c` or `eval` is read the same way.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash -c 'echo $${ ; gh pr create --fill ; echo }'",
+        "eval 'echo $${ ; gh pr create --fill ; echo }'",
+    ],
+)
+def test_unmodeled_expansions_in_shell_scripts_are_refused(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+# The function definition fails the parser first, so the hint judge decides.
+# It refuses the same expansions instead of reading past them. bash 5.1 runs
+# `gh pr create` in all of them except the last, a syntax error there.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "f() { :; }; echo $${ ; gh pr create --fill ; echo }",
+        "f() { :; }; x=$[ g[0] ||echo ] gh pr create --fill",
+        "f() { :; }; x=$\\\n[ echo ] gh pr create --fill",
+        "f() { :; }; echo ${x[}'$(gh pr create --fill)']}",
+        "f() { :; }; echo \"${x#'\"'}\"; gh pr create --fill\n'",
+        "f() { :; }; x='$(gh pr create --fill)'; echo ${x@P}",
+        "f() { :; }; x=1; (( ${x:-(} + 1 )); gh pr create --fill",
+        "f() { :; }; x=1; (( \"${x#'\"'}\" )); gh pr create --fill\n'",
+        'f() { :; }; echo "$(( ${x:-(} + 1 ))"; gh pr create --fill',
+    ],
+)
+def test_hint_judge_refuses_unmodeled_expansions(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+        assert result.reason == "PARSE_ERROR", (base, result)
+
+
+def test_unmodeled_expansion_is_refused_without_the_hint_judge():
+    from pre_pr_tribunal import shell_scan
+
+    assert "UNMODELED_EXPANSION" in shell_scan._ALWAYS_AMBIGUOUS_FAILURES
+
+
+# The cost of refusing without analysis: these cannot create a PR but are
+# refused, and are better written without braces.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "for i in {1..5}; do echo $i; done",
+        "mkdir -p src/{api,web}",
+        "mkdir -p {src,test}",
+        "cp file{,.bak}",
+        "touch {a,b}.txt",
+        "ls *.{py,md}",
+        "cat {a..c} {d..f} {g..i}",
+        "cat {a,b} {c,d} {e,f}",
+        r"cp \${a,b} x",
+        "rtk {x,y{z,gh}} pr create",
+        "gh pr view {1,2}",
+        "bash -c {'echo hi',x}",
+        "env -u {X,Y} make",
+        "nice -n {5,10} make",
+    ],
+)
+def test_brace_words_outside_data_commands_are_refused_even_without_gh(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+        assert result.reason == "BRACE_EXPANSION", (base, result)
+
+
+@pytest.mark.parametrize(
+    ("command", "kind"),
+    [
+        pytest.param("gh pr " + "*" * 200 + "z", ScanKind.NO_MATCH, id="gh-pr-200-stars-z"),
+        pytest.param(
+            "rtk gh pr " + "*" * 200 + "z", ScanKind.NO_MATCH, id="rtk-gh-pr-200-stars-z"
+        ),
+        pytest.param("rtk " + "gh $a " * 2000, ScanKind.NO_MATCH, id="rtk-2000-gh-var"),
+        pytest.param("rtk gh " + "-R " * 2046 + "x", ScanKind.NO_MATCH, id="rtk-gh-2046-repo-options"),
+        pytest.param("A=$x " * 4000 + "true", ScanKind.NO_MATCH, id="4000-dynamic-assignments"),
+        pytest.param(
+            "rtk " + ("x" + "*" * 4090 + "z ") * 60,
+            ScanKind.NO_MATCH,
+            id="rtk-60-long-star-runs",
+        ),
+        pytest.param(
+            "rtk " + ("{0..31}x" + "*" * 4000 + "z ") * 2,
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            id="rtk-2-braced-long-star-runs",
+        ),
+        pytest.param(
+            "rtk " + ("{0..31}x" + "*" * 4000 + "z ") * 4,
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            id="rtk-4-braced-long-star-runs-exhaust-budget",
+        ),
+        pytest.param(
+            "rtk "
+            + ("{" + ",".join(f"a{n:02d}" for n in range(64)) + "}" + "*" * 3800 + "/gh ")
+            * 60,
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            id="rtk-60-wide-braced-star-runs",
+        ),
+        # Forty star-first words spend the whole step budget, and the words left
+        # unmatched are then assumed to match anything. Twenty stay within it.
+        pytest.param(
+            "rtk " + "".join("*" * 4000 + f"{n:03d} " for n in range(20)),
+            ScanKind.NO_MATCH,
+            id="star-first-words-within-match-budget",
+        ),
+        pytest.param(
+            "rtk " + "".join("*" * 4000 + f"{n:03d} " for n in range(40)),
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            id="exhausted-match-budget-fails-safe",
+        ),
+    ],
+)
+def test_expansion_heavy_commands_finish_quickly(command, kind):
+    started = time.perf_counter()
+    result = scan_pr_create(command, expected_base="master")
+    elapsed = time.perf_counter() - started
+    assert result.kind is kind, result
+    assert elapsed < 1.0, elapsed

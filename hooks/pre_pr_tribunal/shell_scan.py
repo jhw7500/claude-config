@@ -56,6 +56,7 @@ _EXECUTION_WRAPPERS = frozenset(
 _ALWAYS_AMBIGUOUS_FAILURES = {
     "ANSI_C_QUOTE",
     "BASE_OPTION",
+    "BRACE_EXPANSION",
     "DYNAMIC_PR_ARGUMENT",
     "DYNAMIC_SHELL_SCRIPT",
     "ENV_SPLIT_STRING",
@@ -64,6 +65,7 @@ _ALWAYS_AMBIGUOUS_FAILURES = {
     "TARGET_BINDING",
     "TARGET_OVERRIDE",
     "UNKNOWN_LAUNCHER",
+    "UNMODELED_EXPANSION",
     "UNSAFE_PR_CONTEXT",
 }
 
@@ -109,6 +111,8 @@ class _Word:
     assignment: bool = False
     shell_expansion: bool = False
     nested: list["_Context"] = field(default_factory=list)
+    # An unquoted brace group opened in the word and did not close in it.
+    split_brace: bool = False
 
 
 @dataclass
@@ -243,6 +247,73 @@ def scan_pr_create(command: str, *, expected_base: str | None = None) -> ScanRes
         candidate_hint = _has_unquoted_candidate_hint(command)
         kind = ScanKind.AMBIGUOUS_CANDIDATE if candidate_hint else ScanKind.NO_MATCH
         return ScanResult(kind, code)
+    finally:
+        _clear_scan_caches()
+
+
+# A `${...}` or `$[...]` is read only when it is simple: bash then ends it at
+# its first `}` or `]` too, and it stays inside the word. Anything else refuses
+# the command instead of modeling bash's grammar for it: quotes, escapes,
+# backticks, nested braces or substitutions, `@` transforms such as `${x@P}`
+# that run code, a leading blank or `|` (a bash 5.3 command substitution), a
+# line continuation after `$`, and, outside double quotes, a blank or a shell
+# operator. Brackets must pair up inside `${...}`: bash runs a subscript
+# `${name[` to its matching `]`, past a `}`. Field splitting of the expanded
+# value is a separate gap (#294).
+_NAME_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
+)
+_SIMPLE_PARAMETER_CHARS = _NAME_CHARS | frozenset(":#%/=+-.,*?!^~[]@")
+_SIMPLE_ARITHMETIC_CHARS = _NAME_CHARS | frozenset("+-*/%<>=!&|^~,.")
+_DOUBLE_QUOTED_EXTRA_CHARS = frozenset(" \t;|&<>()")
+
+
+def _is_simple_region(content: str, opening: str, quoted: bool) -> bool:
+    if opening == "{" and content[:1] in {" ", "\t", "|"}:
+        return False
+    allowed = _SIMPLE_PARAMETER_CHARS if opening == "{" else _SIMPLE_ARITHMETIC_CHARS
+    if quoted:
+        allowed = allowed | _DOUBLE_QUOTED_EXTRA_CHARS
+    depth = 0
+    for position, char in enumerate(content):
+        if char == "$":
+            if content[position + 1 : position + 2] not in _NAME_CHARS:
+                return False
+        elif char == "@":
+            subscript = (
+                content[position - 1 : position] == "["
+                and content[position + 1 : position + 2] == "]"
+            )
+            if not subscript and content[:position] not in {"", "#", "!"}:
+                return False
+        elif char not in allowed:
+            return False
+        elif char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
+def _dollar_region_end(command: str, index: int, *, quoted: bool) -> int | None:
+    """Return the end of a simple region opened by the `$` at ``index``.
+
+    ``None`` means the `$` opens no `${...}` or `$[...]`. An unmodeled region
+    raises ``UNMODELED_EXPANSION``.
+    """
+    following = command[index + 1 : index + 2]
+    if following == "\\" and command[index + 2 : index + 3] == "\n":
+        raise ScanFailure("UNMODELED_EXPANSION")
+    if following not in {"{", "["}:
+        return None
+    closing = command.find("}" if following == "{" else "]", index + 2)
+    if closing < 0 or not _is_simple_region(
+        command[index + 2 : closing], following, quoted
+    ):
+        raise ScanFailure("UNMODELED_EXPANSION")
+    return closing + 1
 
 
 class _Parser:
@@ -344,13 +415,12 @@ class _Parser:
         pieces: list[str] = []
         word = _Word("")
         assignment_prefix_valid = True
+        groups = 0
         while self.index < self.length:
             char = self.command[self.index]
             if terminator is not None and char == terminator:
                 break
             if char in " \t\n;<>()|&":
-                break
-            if char in "<>":
                 break
             if char == "\\":
                 if self.index + 1 >= self.length:
@@ -417,8 +487,18 @@ class _Parser:
                 if not word.assignment:
                     assignment_prefix_valid = False
                 word.dynamic = True
+                end = _dollar_region_end(self.command, self.index, quoted=False)
+                if end is not None:
+                    word.shell_expansion = True
+                    pieces.append(self.command[self.index : end])
+                    self.index = end
+                    continue
             if char in "*?[{}":
                 word.shell_expansion = True
+            if char == "{":
+                groups += 1
+            elif char == "}" and groups:
+                groups -= 1
             if (
                 char == "="
                 and not word.assignment
@@ -431,6 +511,8 @@ class _Parser:
             pieces.append(char)
             self.index += 1
         word.text = "".join(pieces)
+        # A lone `{` is a reserved word.
+        word.split_brace = groups > 0 and word.text != "{"
         return word, start, self.index
 
     def _parse_ansi_c_quoted(self, word: _Word, pieces: list[str]) -> None:
@@ -533,6 +615,11 @@ class _Parser:
                 continue
             if char == "$":
                 word.dynamic = True
+                end = _dollar_region_end(self.command, self.index, quoted=True)
+                if end is not None:
+                    pieces.append(self.command[self.index : end])
+                    self.index = end
+                    continue
             pieces.append(char)
             self.index += 1
         if not self.tolerant:
@@ -573,6 +660,11 @@ class _Parser:
                 self.index += 1
                 nested.append(self.parse(depth + 1, "`"))
                 continue
+            if char == "$":
+                end = _dollar_region_end(self.command, self.index, quoted=False)
+                if end is not None:
+                    self.index = end
+                    continue
             if char == "(":
                 parentheses += 1
             elif char == ")":
@@ -735,6 +827,20 @@ def _scan_simple_command(
     ]
     if not words:
         return False
+    # Bash turns a brace word into one word per alternative before the command
+    # runs, so an alternative can land in any role, an option's value or a
+    # script. Modeling that kept missing forms, so a command with a brace word
+    # is refused without analysis. Data commands only print their words.
+    if not _runs_data_command(words):
+        if any(_is_brace_word(word) for word in words):
+            raise ScanFailure("BRACE_EXPANSION")
+        # The parser still ends a word inside `$(case ...)` or `<(...)`, where
+        # bash does not, which can cut a brace group into pieces that are not
+        # brace words. Such a piece may still stand for several words.
+        if any(
+            _may_become_several_words(word) for word in words
+        ) and _could_contain_gh_pr_create(words):
+            raise ScanFailure("BRACE_EXPANSION")
 
     index = 0
     target_assignment = False
@@ -773,7 +879,7 @@ def _scan_simple_command(
         executable = words[index]
         if executable.dynamic or executable.shell_expansion:
             if _could_form_pr_create(words[index + 1 :]) or _could_contain_gh_pr_create(
-                words[index + 1 :]
+                words[index:]
             ):
                 code = "ANSI_C_QUOTE" if executable.ansi_c else "DYNAMIC_PR_ARGUMENT"
                 raise ScanFailure(code)
@@ -837,7 +943,9 @@ def _scan_simple_command(
     executable = words[index]
     arguments = words[index + 1 :]
     if executable.dynamic or executable.shell_expansion:
-        if _could_form_pr_create(arguments) or _could_contain_gh_pr_create(arguments):
+        if _could_form_pr_create(arguments) or _could_contain_gh_pr_create(
+            words[index:]
+        ):
             code = "ANSI_C_QUOTE" if executable.ansi_c else "DYNAMIC_PR_ARGUMENT"
             raise ScanFailure(code)
         return False
@@ -937,7 +1045,9 @@ def _shell_command_string(arguments: list[_Word]) -> _Word | None:
     while index < len(arguments):
         word = arguments[index]
         if word.dynamic or word.shell_expansion:
-            if any(
+            if (
+                word.shell_expansion and _has_unquoted_candidate_hint(word.text)
+            ) or any(
                 _has_unquoted_candidate_hint(candidate.text)
                 for candidate in arguments[index + 1 :]
             ):
@@ -984,7 +1094,7 @@ def _skip_command(words: list[_Word], index: int) -> int:
         if word.dynamic or word.shell_expansion:
             if _could_form_pr_create(
                 words[index + 1 :]
-            ) or _could_contain_gh_pr_create(words[index + 1 :]):
+            ) or _could_contain_gh_pr_create(words[index:]):
                 code = "ANSI_C_QUOTE" if word.ansi_c else "DYNAMIC_PR_ARGUMENT"
                 raise ScanFailure(code)
             return len(words)
@@ -997,6 +1107,7 @@ def _skip_command(words: list[_Word], index: int) -> int:
         if value.startswith("-"):
             if _has_remaining_gh(words, index + 1):
                 raise ScanFailure("UNKNOWN_COMMAND_OPTION")
+            _reject_launched_pr_create(words[index + 1 :])
             return len(words)
         return index
     return index
@@ -1008,7 +1119,7 @@ def _skip_exec(words: list[_Word], index: int) -> int:
         if word.dynamic or word.shell_expansion:
             if _could_form_pr_create(
                 words[index + 1 :]
-            ) or _could_contain_gh_pr_create(words[index + 1 :]):
+            ) or _could_contain_gh_pr_create(words[index:]):
                 code = "ANSI_C_QUOTE" if word.ansi_c else "DYNAMIC_PR_ARGUMENT"
                 raise ScanFailure(code)
             return len(words)
@@ -1042,7 +1153,7 @@ def _skip_time(words: list[_Word], index: int) -> int:
         if word.dynamic or word.shell_expansion:
             if _could_form_pr_create(
                 words[index + 1 :]
-            ) or _could_contain_gh_pr_create(words[index + 1 :]):
+            ) or _could_contain_gh_pr_create(words[index:]):
                 code = "ANSI_C_QUOTE" if word.ansi_c else "DYNAMIC_PR_ARGUMENT"
                 raise ScanFailure(code)
             return len(words)
@@ -1112,7 +1223,7 @@ def _skip_execution_wrapper(
     while index < len(words):
         word = words[index]
         if word.dynamic or word.shell_expansion:
-            if _could_contain_gh_pr_create(words[index + 1 :]):
+            if _could_contain_gh_pr_create(words[index:]):
                 code = "ANSI_C_QUOTE" if word.ansi_c else "DYNAMIC_PR_ARGUMENT"
                 raise ScanFailure(code)
             return len(words)
@@ -1365,6 +1476,7 @@ def _skip_env(
         if value.startswith("-"):
             if _has_remaining_gh(words, index + 1):
                 raise ScanFailure("UNKNOWN_ENV_OPTION")
+            _reject_launched_pr_create(words[index + 1 :])
             return len(words)
         return index
     return index
@@ -1433,7 +1545,7 @@ def _scan_gh(arguments: list[_Word], expected_base: str | None = None) -> bool:
     while index < len(arguments):
         word = arguments[index]
         if word.dynamic or word.shell_expansion:
-            if _could_contain_pr_create(arguments[index:]):
+            if _suffix_summary(arguments[index:]) & (_PAIR | _REACH_G):
                 code = "ANSI_C_QUOTE" if word.ansi_c else "DYNAMIC_PR_ARGUMENT"
                 raise ScanFailure(code)
             return False
@@ -1444,7 +1556,9 @@ def _scan_gh(arguments: list[_Word], expected_base: str | None = None) -> bool:
             continue
         value = word.text
         if value.startswith("-"):
-            if _contains_pr_create(arguments[index + 1 :]):
+            if _suffix_summary(arguments[index + 1 :]) & (
+                _LITERAL_PAIR | _REACH_G | _REACH_GV
+            ):
                 raise ScanFailure("UNKNOWN_GH_OPTION")
             return False
         break
@@ -1458,9 +1572,7 @@ def _scan_gh(arguments: list[_Word], expected_base: str | None = None) -> bool:
     while index < len(arguments):
         word = arguments[index]
         if word.dynamic or word.shell_expansion:
-            if any(
-                _could_equal(candidate, "create") for candidate in arguments[index:]
-            ):
+            if _suffix_summary(arguments[index:]) & (_ANY_CREATE | _REACH_R):
                 code = "ANSI_C_QUOTE" if word.ansi_c else "DYNAMIC_PR_ARGUMENT"
                 raise ScanFailure(code)
             return False
@@ -1470,9 +1582,8 @@ def _scan_gh(arguments: list[_Word], expected_base: str | None = None) -> bool:
             target_override = target_override or overrides_target
             continue
         if word.text.startswith("-"):
-            if any(
-                _could_equal(candidate, "create")
-                for candidate in arguments[index + 1 :]
+            if _suffix_summary(arguments[index + 1 :]) & (
+                _ANY_CREATE | _REACH_R | _REACH_RV
             ):
                 raise ScanFailure("UNKNOWN_GH_OPTION")
             return False
@@ -1628,6 +1739,396 @@ def _scan_pr_short_options(arguments: list[_Word], index: int, bases: list[str])
     return index + 1
 
 
+# Issue #287: reachability of a gh pr create invocation across words that are
+# not literal. A word that is a glob, a brace expansion or a parameter
+# expansion is matched as a pattern against what each role needs, assuming the
+# shell options that widen globbing (nocaseglob, globstar, nullglob) are on.
+# The scan of a word list runs right to left once per suffix and is cached for
+# the duration of one scan_pr_create call.
+
+_MATCH_TEXT_LIMIT = 4096
+# Matcher loop steps, including star-run tables, one scan may spend; past it a
+# word is assumed to match anything.
+_MATCH_STEP_BUDGET = 1 << 20
+_OTHER_CHAR = "\x00"
+_PARAMETER_SPECIALS = "?$!#*@-"
+
+_TRAIT_GH = 1
+_TRAIT_OPTION = 2
+_TRAIT_PR = 4
+_TRAIT_CREATE = 8
+_TRAIT_NEW = 16
+# The word can become several words: a brace word, or a piece of one.
+_TRAIT_SEVERAL = 32
+_ROLE_TRAITS = _TRAIT_PR | _TRAIT_CREATE | _TRAIT_NEW
+_VALUE_TRAITS = {"pr": _TRAIT_PR, "create": _TRAIT_CREATE, "new": _TRAIT_NEW}
+
+# Parse states of `[launcher args] gh [options] pr [options] create|new`.
+_REACH_P = 1
+_REACH_G = 2
+_REACH_GV = 4
+_REACH_R = 8
+_REACH_RV = 16
+_REACH_A = 32
+# Summaries the earlier pair scans used, kept so no verdict loosens beyond the
+# glob matcher.
+_FIRST_CREATE = 64
+_ANY_CREATE = 128
+_PAIR = 256
+_FIRST_LITERAL_CREATE = 512
+_LITERAL_PAIR = 1024
+_LAUNCHED_GH = 2048
+
+# A suffix is keyed by its first and last word and its length. That identifies
+# it because every word list the scanner builds keeps the parser's word order
+# and is contiguous: lists that share a first and a last word at the same length
+# hold the same words. Entries hold the words, so their ids are not reused
+# while cached. A change that reorders or filters words into a new list breaks
+# this key.
+_suffix_cache: dict[tuple[int, int, int], tuple[_Word, _Word, int]] = {}
+_trait_cache: dict[int, tuple[_Word, int]] = {}
+_match_steps = [0]
+
+
+def _clear_scan_caches() -> None:
+    _suffix_cache.clear()
+    _trait_cache.clear()
+    _match_steps[0] = 0
+
+
+@dataclass(frozen=True)
+class _Automaton:
+    table: dict[str, tuple[int, ...]]
+    one: tuple[int, ...]
+    star: tuple[int, ...]
+    anything: tuple[int, ...]
+    start: int
+    accept: int
+
+
+def _build_automaton(
+    state_count: int,
+    step,
+    alphabet: str,
+    accepting: int,
+) -> _Automaton:
+    size = 1 << state_count
+    chars = tuple(dict.fromkeys(alphabet + "/" + _OTHER_CHAR))
+
+    def apply(mask: int, char: str) -> int:
+        result = 0
+        for state in range(state_count):
+            if mask >> state & 1:
+                target = step(state, char)
+                if target is not None:
+                    result |= 1 << target
+        return result
+
+    table = {char: tuple(apply(mask, char) for mask in range(size)) for char in chars}
+    nonslash = tuple(char for char in chars if char != "/")
+
+    def closure(mask: int, allowed: tuple[str, ...]) -> int:
+        while True:
+            grown = mask
+            for char in allowed:
+                grown |= table[char][mask]
+            if grown == mask:
+                return mask
+            mask = grown
+
+    one = []
+    for mask in range(size):
+        result = 0
+        for char in nonslash:
+            result |= table[char][mask]
+        one.append(result)
+    return _Automaton(
+        table=table,
+        one=tuple(one),
+        star=tuple(closure(mask, nonslash) for mask in range(size)),
+        anything=tuple(closure(mask, chars) for mask in range(size)),
+        start=1,
+        accept=1 << accepting,
+    )
+
+
+def _literal_automaton(value: str) -> _Automaton:
+    def step(state: int, char: str) -> int | None:
+        if state < len(value) and char == value[state]:
+            return state + 1
+        return None
+
+    return _build_automaton(len(value) + 1, step, value, len(value))
+
+
+def _gh_step(state: int, char: str) -> int | None:
+    # 0: component start, 1: "g", 2: "gh" (accepting), 3: other component text
+    if char == "/":
+        return 0
+    if state == 0 and char == "g":
+        return 1
+    if state == 1 and char == "h":
+        return 2
+    return 3
+
+
+def _option_step(state: int, char: str) -> int | None:
+    if state == 0:
+        return 1 if char == "-" else None
+    return 1
+
+
+_GH_AUTOMATON = _build_automaton(4, _gh_step, "gh", 2)
+_OPTION_AUTOMATON = _build_automaton(2, _option_step, "-", 1)
+_ROLE_AUTOMATA = (
+    (_TRAIT_PR, _literal_automaton("pr")),
+    (_TRAIT_CREATE, _literal_automaton("create")),
+    (_TRAIT_NEW, _literal_automaton("new")),
+)
+
+
+def _text_could_match(
+    text: str, automaton: _Automaton, *, glob: bool, dynamic: bool
+) -> bool:
+    length = len(text)
+    allowance = _MATCH_STEP_BUDGET - _match_steps[0]
+    if length > _MATCH_TEXT_LIMIT or allowance <= 0:
+        return True
+    table = automaton.table
+    other = table[_OTHER_CHAR]
+    states = [0] * (length + 2)
+    states[0] = automaton.start
+    # End of each star run, built the first time a live state reaches a star.
+    # Its cost counts against the budget like the scan itself.
+    run_end: list[int] = []
+    spent = 0
+    bracket_open = 0
+    parameter_open = 0
+    furthest = 0
+    position = 0
+    while position < length:
+        if position + spent >= allowance:
+            _match_steps[0] += position + spent
+            return True
+        char = text[position]
+        if glob and char == "]" and bracket_open:
+            states[position + 1] |= bracket_open
+            furthest = max(furthest, position + 1)
+        if dynamic and char == "}" and parameter_open:
+            states[position + 1] |= parameter_open
+            furthest = max(furthest, position + 1)
+        mask = states[position]
+        if not mask:
+            if position >= furthest and not bracket_open and not parameter_open:
+                break
+            position += 1
+            continue
+        if glob and char == "*":
+            if not run_end:
+                spent += length
+                if position + spent >= allowance:
+                    _match_steps[0] += position + spent
+                    return True
+                run_end = [length] * (length + 1)
+                for index in range(length - 1, -1, -1):
+                    run_end[index] = (
+                        run_end[index + 1] if text[index] == "*" else index
+                    )
+            end = run_end[position]
+            if end - position > 1 or position > 0 and text[position - 1] == "*":
+                spread = automaton.anything[mask]
+                states[end] |= spread
+                furthest = max(furthest, end)
+                if end < length and text[end] == "/":
+                    states[end + 1] |= spread
+                    furthest = max(furthest, end + 1)
+            else:
+                states[end] |= automaton.star[mask]
+                furthest = max(furthest, end)
+        elif glob and char == "?":
+            states[position + 1] |= automaton.one[mask]
+            furthest = max(furthest, position + 1)
+        else:
+            literal = char.lower() if glob else char
+            stepped = table.get(literal, other)[mask]
+            if stepped:
+                states[position + 1] |= stepped
+                furthest = max(furthest, position + 1)
+            if glob and char == "[":
+                bracket_open |= automaton.one[mask]
+            elif glob and char == "\\":
+                states[position + 1] |= mask
+                furthest = max(furthest, position + 1)
+        if dynamic and char == "$" and position + 1 < length:
+            following = text[position + 1]
+            if following == "{":
+                parameter_open |= automaton.anything[mask]
+            elif following == "_" or following.isascii() and following.isalpha():
+                end = position + 2
+                while end < length and (
+                    text[end] == "_" or text[end].isascii() and text[end].isalnum()
+                ):
+                    end += 1
+                states[end] |= automaton.anything[mask]
+                furthest = max(furthest, end)
+            elif following.isascii() and following.isdigit() or (
+                following in _PARAMETER_SPECIALS
+            ):
+                states[position + 2] |= automaton.anything[mask]
+                furthest = max(furthest, position + 2)
+        position += 1
+    _match_steps[0] += position + spent
+    return bool(states[length] & automaton.accept)
+
+
+def _word_traits(word: _Word) -> int:
+    cached = _trait_cache.get(id(word))
+    if cached is not None and cached[0] is word:
+        return cached[1]
+    traits = _compute_word_traits(word)
+    _trait_cache[id(word)] = (word, traits)
+    return traits
+
+
+def _compute_word_traits(word: _Word) -> int:
+    text = word.text
+    if not word.dynamic and not word.shell_expansion:
+        traits = _VALUE_TRAITS.get(text, 0)
+        if _basename(text) == "gh":
+            traits |= _TRAIT_GH
+        if text.startswith("-"):
+            traits |= _TRAIT_OPTION
+        return traits
+    # A dynamic word that is not a glob cannot name pr, create or new; ANSI-C
+    # text the parser could not decode can name anything. Arithmetic expansion
+    # leaves no trace in the text and can print a negative number, so a
+    # dynamic word may always be an option.
+    # A brace word, or a piece of one, may become any words.
+    role_traits = _ROLE_TRAITS if word.shell_expansion else 0
+    several = 0
+    if word.split_brace or word.shell_expansion and _is_brace_text(word.text):
+        several = _TRAIT_SEVERAL
+    if word.ansi_c and word.dynamic:
+        return _TRAIT_GH | _TRAIT_OPTION | _ROLE_TRAITS | several
+    if word.nested or several:
+        return _TRAIT_GH | _TRAIT_OPTION | role_traits | several
+    candidates = [(_TRAIT_GH, _GH_AUTOMATON)]
+    if not word.dynamic:
+        candidates.append((_TRAIT_OPTION, _OPTION_AUTOMATON))
+    if word.shell_expansion:
+        candidates.extend(_ROLE_AUTOMATA)
+    traits = _TRAIT_OPTION if word.dynamic else 0
+    for trait, automaton in candidates:
+        if _text_could_match(
+            text, automaton, glob=word.shell_expansion, dynamic=word.dynamic
+        ):
+            traits |= trait
+    return traits
+
+
+def _literal_gh_option_states(value: str) -> tuple[int, int] | None:
+    """Return the states after a literal gh option word, before and after pr."""
+    if value in _GH_VALUE_OPTIONS:
+        return _REACH_GV, _REACH_RV
+    if (
+        value.startswith(("--repo=", "--hostname=", "--config="))
+        or value.startswith("-R")
+        and value != "-R"
+        or value in _GH_FLAG_OPTIONS
+    ):
+        return _REACH_G, _REACH_R
+    if value.startswith("-"):
+        return _REACH_G | _REACH_GV, _REACH_R | _REACH_RV
+    return None
+
+
+def _summary_step(word: _Word, after: int) -> int:
+    if not _word_traits(word) & _TRAIT_SEVERAL:
+        return _one_word_summary_step(word, after)
+    # The word may stand for any run of words that each have its traits,
+    # including none. The step only adds states as its input grows, so this
+    # stops within one pass per state bit.
+    summary = after
+    while True:
+        grown = after | _one_word_summary_step(word, summary)
+        if grown == summary:
+            return summary
+        summary = grown
+
+
+def _one_word_summary_step(word: _Word, after: int) -> int:
+    traits = _word_traits(word)
+    summary = _REACH_A
+    if after & _REACH_P or traits & _TRAIT_GH and after & _REACH_G:
+        summary |= _REACH_P
+    if word.dynamic or word.shell_expansion:
+        # The word may vanish, may be an option that takes a value, or may name
+        # the role itself.
+        before_pr = _REACH_G
+        after_pr = _REACH_R
+        if traits & _TRAIT_OPTION:
+            before_pr |= _REACH_GV
+            after_pr |= _REACH_RV
+        if traits & _TRAIT_PR:
+            before_pr |= _REACH_R
+        if traits & (_TRAIT_CREATE | _TRAIT_NEW):
+            after_pr |= _REACH_A
+        value_before_pr = _REACH_G | _REACH_GV
+        value_after_pr = _REACH_R | _REACH_RV
+    else:
+        option_states = _literal_gh_option_states(word.text)
+        if option_states is not None:
+            before_pr, after_pr = option_states
+        else:
+            before_pr = _REACH_R if word.text == "pr" else 0
+            after_pr = _REACH_A if word.text in {"create", "new"} else 0
+        value_before_pr = _REACH_G
+        value_after_pr = _REACH_R
+    if before_pr & after:
+        summary |= _REACH_G
+    if value_before_pr & after:
+        summary |= _REACH_GV
+    if after_pr & after:
+        summary |= _REACH_R
+    if value_after_pr & after:
+        summary |= _REACH_RV
+
+    summary |= after & (_ANY_CREATE | _PAIR | _LITERAL_PAIR | _LAUNCHED_GH)
+    if traits & _TRAIT_CREATE:
+        summary |= _FIRST_CREATE | _ANY_CREATE
+    if traits & _TRAIT_PR and after & _FIRST_CREATE:
+        summary |= _PAIR
+    if not word.dynamic:
+        if word.text == "create":
+            summary |= _FIRST_LITERAL_CREATE
+        if word.text == "pr" and after & _FIRST_LITERAL_CREATE:
+            summary |= _LITERAL_PAIR
+        if _basename(word.text) == "gh":
+            summary |= _LAUNCHED_GH
+    return summary
+
+
+def _suffix_summary(words: list[_Word]) -> int:
+    if not words:
+        return _REACH_A
+    last = words[-1]
+    count = len(words)
+    cached = _suffix_cache.get((id(words[0]), id(last), count))
+    if cached is not None and cached[0] is words[0] and cached[1] is last:
+        return cached[2]
+    summary = _REACH_A
+    for index in range(count - 1, -1, -1):
+        word = words[index]
+        key = (id(word), id(last), count - index)
+        cached = _suffix_cache.get(key)
+        if cached is not None and cached[0] is word and cached[1] is last:
+            summary = cached[2]
+            continue
+        summary = _summary_step(word, summary)
+        _suffix_cache[key] = (word, last, summary)
+    return summary
+
+
 def _could_form_pr_create(words: list[_Word]) -> bool:
     return (
         len(words) >= 2
@@ -1637,31 +2138,63 @@ def _could_form_pr_create(words: list[_Word]) -> bool:
 
 
 def _could_equal(word: _Word, value: str) -> bool:
-    return (
-        word.shell_expansion
-        or word.ansi_c
-        and word.dynamic
-        or not word.dynamic
-        and word.text == value
-    )
-
-
-def _could_contain_pr_create(words: list[_Word]) -> bool:
-    return any(_could_form_pr_create(words[index:]) for index in range(len(words) - 1))
+    return bool(_word_traits(word) & _VALUE_TRAITS[value])
 
 
 def _could_contain_gh_pr_create(words: list[_Word]) -> bool:
-    return any(
+    summary = _suffix_summary(words)
+    if summary & _LAUNCHED_GH and any(
         not word.dynamic
         and _basename(word.text) == "gh"
         and _scan_gh(words[index + 1 :])
         for index, word in enumerate(words)
-    )
+    ):
+        return True
+    return bool(summary & _REACH_P)
 
 
 def _reject_launched_pr_create(words: list[_Word]) -> None:
     if _could_contain_gh_pr_create(words):
         raise ScanFailure("UNKNOWN_LAUNCHER")
+
+
+# A bash sequence expression: integers or single characters, optional step.
+_BRACE_SEQUENCE = re.compile(
+    r"\{(?:[+-]?\d+\.\.[+-]?\d+|[^{}]\.\.[^{}])(?:\.\.[+-]?\d+)?\}"
+)
+
+
+def _is_brace_text(text: str) -> bool:
+    """Whether bash may brace-expand text whose `{` was unquoted.
+
+    A brace group needs a `,` between `{` and `}`, or is a sequence
+    expression. Quotes are already removed from the text, so a quoted `,` or
+    `}` also counts; that only refuses more."""
+    opening = text.find("{")
+    closing = text.rfind("}")
+    if 0 <= opening < closing and "," in text[opening:closing]:
+        return True
+    return _BRACE_SEQUENCE.search(text) is not None
+
+
+def _is_brace_word(word: _Word) -> bool:
+    return word.shell_expansion and _is_brace_text(word.text)
+
+
+def _may_become_several_words(word: _Word) -> bool:
+    return bool(_word_traits(word) & _TRAIT_SEVERAL)
+
+
+def _runs_data_command(words: list[_Word]) -> bool:
+    for word in words:
+        if _is_assignment(word):
+            continue
+        return (
+            not word.dynamic
+            and not word.shell_expansion
+            and _basename(word.text) in _DATA_COMMANDS
+        )
+    return False
 
 
 def _shell_positional_arguments(
@@ -1673,16 +2206,6 @@ def _shell_positional_arguments(
         if word is script:
             return arguments[index + 1 :]
     return arguments
-
-
-def _contains_pr_create(words: list[_Word]) -> bool:
-    return any(
-        not left.dynamic
-        and not right.dynamic
-        and left.text == "pr"
-        and right.text == "create"
-        for left, right in zip(words, words[1:])
-    )
 
 
 def _has_remaining_gh(words: list[_Word], index: int) -> bool:
@@ -1742,6 +2265,8 @@ class _HintFrame:
     started: bool = False
     quoted: bool = False
     dynamic: bool = False
+    brace: bool = False
+    groups: int = 0
     assignment: bool = False
     assignment_prefix_valid: bool = True
     truncated: bool = False
@@ -1755,6 +2280,8 @@ class _HintFrame:
         self.started = False
         self.quoted = False
         self.dynamic = False
+        self.brace = False
+        self.groups = 0
         self.assignment = False
         self.assignment_prefix_valid = True
         self.truncated = False
@@ -1849,6 +2376,15 @@ class _StreamingHint:
                 return False
             if char == "$":
                 frame.dynamic = True
+                try:
+                    end = _dollar_region_end(self.command, self.index, quoted=True)
+                except ScanFailure:
+                    return True
+                if end is not None:
+                    for piece in self.command[self.index : end]:
+                        self._append(frame, piece)
+                    self.index = end
+                    return False
             self._append(frame, char)
             self.index += 1
             return False
@@ -1966,6 +2502,24 @@ class _StreamingHint:
             frame.dynamic = True
             if not frame.assignment:
                 frame.assignment_prefix_valid = False
+            try:
+                end = _dollar_region_end(self.command, self.index, quoted=False)
+            except ScanFailure:
+                return True
+            if end is not None:
+                if self.command[self.index + 1] == "{":
+                    frame.brace = True
+                frame.started = True
+                for piece in self.command[self.index : end]:
+                    self._append(frame, piece)
+                self.index = end
+                return False
+        if char in "{}":
+            frame.brace = True
+        if char == "{":
+            frame.groups += 1
+        elif char == "}" and frame.groups:
+            frame.groups -= 1
         if (
             char == "="
             and not frame.assignment
@@ -1998,6 +2552,14 @@ class _StreamingHint:
                 self.index += 1
                 self._push_command("`")
                 return False
+            if frame.quote == '"' and char == "$":
+                try:
+                    end = _dollar_region_end(self.command, self.index, quoted=True)
+                except ScanFailure:
+                    return True
+                if end is not None:
+                    self.index = end
+                    return False
             self.index += 1
             return False
         if char in {"'", '"'}:
@@ -2019,6 +2581,14 @@ class _StreamingHint:
             self.index += 1
             self._push_command("`")
             return False
+        if char == "$":
+            try:
+                end = _dollar_region_end(self.command, self.index, quoted=False)
+            except ScanFailure:
+                return True
+            if end is not None:
+                self.index = end
+                return False
         if char == "(":
             frame.arithmetic_depth += 1
         elif char == ")":
@@ -2044,6 +2614,12 @@ class _StreamingHint:
             frame.reset_word()
             return False
 
+        # The same rule as the parser's: a brace word may become any words, so
+        # it is a candidate wherever it stands.
+        if frame.brace and (
+            _is_brace_text(text) or frame.groups > 0 and text != "{"
+        ):
+            return True
         static = not frame.dynamic and not frame.truncated
         name = _basename(text) if static else ""
         executable_gh = static and name == "gh"
