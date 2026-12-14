@@ -2437,3 +2437,55 @@ def test_nested_heredocs_are_judged_in_bounded_time():
     result = scan_pr_create(text + "\n")
     assert time.monotonic() - started < 2.0
     assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE
+
+
+# bash keeps a heredoc pending across a `( )` subshell and reads its body at
+# the next line break, inside or after the subshell. It also ends a backtick
+# substitution at its first backtick, even one inside a heredoc body. The
+# scanner reads each group on its own, so these shapes, which bash runs, are
+# refused.
+_HEREDOC_NESTING_REFUSALS = [
+    # A subshell closes before the line break that starts the body.
+    "(cat <<'EOF')\nit's\nEOF\ngh pr create --fill\necho '\n",
+    "(cat <<EOF)\nit's $(gh pr create --fill)\nEOF\necho '\n",
+    # A line break inside a subshell while an outer heredoc is pending.
+    "cat <<'EOF'; (echo a\nit's\nEOF\ngh pr create --fill)\necho '\n",
+    "cat <<EOF; (echo a\nit's $(gh pr create --fill)\nEOF\n)\necho '\n",
+    "cat <<EOF; (echo a\nEOF\n)\ngh pr create --fill\nEOF\n",
+    # A heredoc inside backticks.
+    "x=`cat <<'EOF'\n`; gh pr create --fill; y=`\nEOF\n`\n",
+    "x=`cat <<EOF\n$(echo '`; gh pr create --fill; y=`')\nEOF\n`\n",
+    "x=`echo $(cat <<'EOF'\n`; gh pr create --fill; y=`\nEOF\n)`\n",
+]
+
+# The same boundaries in `$( )` and backticks, which bash 5.1 ends with a
+# syntax error, are refused rather than modeled.
+_HEREDOC_NESTING_UNMODELED = [
+    "x=$(cat <<EOF)\nit's $(gh pr create --fill)\nEOF\necho '\n",
+    "cat <<'EOF'; x=$(echo a\nit's\nEOF\ngh pr create --fill)\necho '\n",
+    "cat <<'EOF'; x=`echo a\nit's\nEOF\ngh pr create --fill`\necho '\n",
+]
+
+
+@pytest.mark.parametrize(
+    "command", _HEREDOC_NESTING_REFUSALS + _HEREDOC_NESTING_UNMODELED
+)
+def test_heredocs_across_group_boundaries_are_refused(command):
+    result = scan_pr_create(command)
+    assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, result
+    assert shell_scan._has_unquoted_candidate_hint(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git commit -m \"$(cat <<'EOF'\nfix: subject\n\nmentions gh pr create --fill\nEOF\n)\"",
+        "x=$(cat <<EOF\nhello $(date)\nEOF\n)\necho \"$x\"",
+        "(cat <<'EOF'\nbody\nEOF\n)",
+        "cat <<EOF; (echo a)\nbody\nEOF",
+        "x=`date`; cat <<'EOF'\n`\nEOF",
+    ],
+)
+def test_heredocs_read_within_one_group_stay_no_match(command):
+    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+    assert not shell_scan._has_unquoted_candidate_hint(command)

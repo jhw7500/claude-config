@@ -408,16 +408,36 @@ class _Parser:
         self.index = 0
         self.budget = budget
         self.tolerant = tolerant
+        # The terminator and pending heredocs of every group being parsed,
+        # outermost first. bash keeps a heredoc pending across a `( )`
+        # subshell, while this parser reads each group on its own, so a body
+        # read across a group boundary is refused.
+        self.groups: list[tuple[str | None, list[tuple[str, bool, _Word | None]]]] = []
 
     def parse(self, depth: int, terminator: str | None = None) -> _Context:
+        heredocs: list[tuple[str, bool, _Word | None]] = []
+        self.groups.append((terminator, heredocs))
+        try:
+            return self._parse_group(depth, terminator, heredocs)
+        finally:
+            self.groups.pop()
+
+    def _parse_group(
+        self,
+        depth: int,
+        terminator: str | None,
+        heredocs: list[tuple[str, bool, _Word | None]],
+    ) -> _Context:
         if not self.tolerant and depth > MAX_RECURSION:
             raise ScanFailure("RECURSION_LIMIT")
         context = _Context(depth)
-        heredocs: list[tuple[str, bool, _Word | None]] = []
 
         while self.index < self.length:
             char = self.command[self.index]
             if terminator is not None and char == terminator:
+                # bash would read the body after the group closes.
+                if heredocs:
+                    raise ScanFailure("UNMODELED_EXPANSION")
                 self.index += 1
                 return context
             if char in " \t":
@@ -431,6 +451,9 @@ class _Parser:
                 self.index = self.length if newline < 0 else newline
                 continue
             if char == "\n":
+                # bash would read an outer group's pending body here.
+                if any(pending for _, pending in self.groups[:-1]):
+                    raise ScanFailure("UNMODELED_EXPANSION")
                 self._add(context, _Token("OP", self.index, self.index + 1, "\n"))
                 self.index += 1
                 if heredocs:
@@ -780,6 +803,12 @@ class _Parser:
             context.tokens.pop()
             self.budget.refund()
         self.index += len(operator)
+        # bash ends a backtick substitution at its first backtick, even one
+        # inside a heredoc body, so a heredoc inside backticks is refused.
+        if operator in {"<<", "<<-"} and any(
+            group_terminator == "`" for group_terminator, _ in self.groups
+        ):
+            raise ScanFailure("UNMODELED_EXPANSION")
         self._add(context, _Token("REDIR", start, self.index, operator))
         while self.index < self.length and self.command[self.index] in " \t":
             self.index += 1
@@ -2737,7 +2766,9 @@ class _StreamingHint:
             return False
 
         if frame.terminator is not None and char == frame.terminator:
-            if self._end_command(frame):
+            # The group boundaries the parser refuses (see _Parser._parse_group);
+            # ending the command first records a delimiter word it finishes.
+            if self._end_command(frame) or frame.heredocs:
                 return True
             self.index += 1
             self._pop_frame()
@@ -2755,6 +2786,9 @@ class _StreamingHint:
             self.index = self.length if newline < 0 else newline
             return False
         if char == "\n":
+            ancestors = self.frames if self.overflow_depth else self.frames[:-1]
+            if any(ancestor.heredocs for ancestor in ancestors):
+                return True
             if frame.after_pipe and not frame.started:
                 # A line break right after `|` continues the pipeline.
                 self.index += 1
@@ -3004,6 +3038,11 @@ class _StreamingHint:
                     or (strip_tabs and text.startswith("\t"))
                 ):
                     # A delimiter the parser refuses (see _parse_redirection).
+                    return True
+                if self.overflow_depth or any(
+                    ancestor.terminator == "`" for ancestor in self.frames
+                ):
+                    # A heredoc inside backticks, or nested too deep to tell.
                     return True
                 if len(frame.heredocs) < MAX_TOKENS:
                     frame.heredocs.append((text, strip_tabs, not frame.quoted))
