@@ -115,6 +115,9 @@ class _Word:
     assignment: bool = False
     shell_expansion: bool = False
     nested: list["_Context"] = field(default_factory=list)
+    # What the body of a heredoc with this unquoted delimiter runs: bash
+    # expands that body before the command reads it.
+    heredoc_body: list["_Context"] = field(default_factory=list)
     # An unquoted brace group opened in the word and did not close in it.
     split_brace: bool = False
 
@@ -386,6 +389,12 @@ def _dollar_region_end(command: str, index: int, *, quoted: bool) -> int | None:
     return closing + 1
 
 
+def _ends_with_line_continuation(line: str) -> bool:
+    """Whether an odd run of backslashes ends the line, joining it with the
+    next one."""
+    return (len(line) - len(line.rstrip("\\"))) % 2 == 1
+
+
 class _Parser:
     def __init__(
         self,
@@ -404,7 +413,7 @@ class _Parser:
         if not self.tolerant and depth > MAX_RECURSION:
             raise ScanFailure("RECURSION_LIMIT")
         context = _Context(depth)
-        heredocs: list[tuple[str, bool]] = []
+        heredocs: list[tuple[str, bool, _Word | None]] = []
 
         while self.index < self.length:
             char = self.command[self.index]
@@ -425,7 +434,7 @@ class _Parser:
                 self._add(context, _Token("OP", self.index, self.index + 1, "\n"))
                 self.index += 1
                 if heredocs:
-                    self._consume_heredocs(heredocs)
+                    self._consume_heredocs(heredocs, depth, terminator)
                     heredocs.clear()
                 continue
             if char == ")":
@@ -650,15 +659,17 @@ class _Parser:
         if not self.tolerant:
             raise ScanFailure("PARSE_ERROR")
 
-    def _parse_double_quoted(self, word: _Word, pieces: list[str], depth: int) -> None:
+    def _parse_double_quoted(
+        self, word: _Word, pieces: list[str], depth: int, *, heredoc: bool = False
+    ) -> None:
         while self.index < self.length:
             char = self.command[self.index]
-            if char == '"':
+            if char == '"' and not heredoc:
                 self.index += 1
                 return
             if char == "\\":
                 following = self._peek(1)
-                if following in {"$", "`", '"', "\\"}:
+                if following in {"$", "`", "\\"} or (following == '"' and not heredoc):
                     pieces.append(following)
                     self.index += 2
                     continue
@@ -692,6 +703,8 @@ class _Parser:
                     continue
             pieces.append(char)
             self.index += 1
+        if heredoc:
+            return
         if not self.tolerant:
             raise ScanFailure("PARSE_ERROR")
 
@@ -750,7 +763,7 @@ class _Parser:
     def _parse_redirection(
         self,
         context: _Context,
-        heredocs: list[tuple[str, bool]],
+        heredocs: list[tuple[str, bool, _Word | None]],
         operator: str,
         depth: int,
         terminator: str | None,
@@ -785,10 +798,30 @@ class _Parser:
             _Token("WORD", word_start, word_end, word=word, role=role),
         )
         if role == "HEREDOC":
-            heredocs.append((word.text, operator == "<<-"))
+            # Any quoting of the delimiter, a backslash included, keeps bash
+            # from expanding the body.
+            raw = self.command[word_start:word_end]
+            # bash does not expand the delimiter, and with a leading tab `<<-`
+            # compares lines before and after stripping; such a delimiter is
+            # refused rather than modeled.
+            if (
+                "$" in raw
+                or "`" in raw
+                or "\n" in word.text
+                or (operator == "<<-" and word.text.startswith("\t"))
+            ):
+                raise ScanFailure("UNMODELED_EXPANSION")
+            expands = not any(char in raw for char in "'\"\\")
+            heredocs.append((word.text, operator == "<<-", word if expands else None))
 
-    def _consume_heredocs(self, heredocs: list[tuple[str, bool]]) -> None:
-        for delimiter, strip_tabs in heredocs:
+    def _consume_heredocs(
+        self,
+        heredocs: list[tuple[str, bool, _Word | None]],
+        depth: int,
+        terminator: str | None,
+    ) -> None:
+        for delimiter, strip_tabs, body_word in heredocs:
+            body: list[str] = []
             while self.index <= self.length:
                 newline = self.command.find("\n", self.index)
                 end = self.length if newline < 0 else newline
@@ -797,12 +830,33 @@ class _Parser:
                 if compared == delimiter:
                     self.index = end if newline < 0 else end + 1
                     break
+                # Inside a substitution bash also ends the body at the delimiter
+                # followed by the closing character; with an unquoted delimiter
+                # it joins a line ending in a backslash with the next before
+                # comparing. Both are refused rather than modeled.
+                if terminator is not None and compared.startswith(delimiter):
+                    raise ScanFailure("UNMODELED_EXPANSION")
+                if body_word is not None and _ends_with_line_continuation(line):
+                    raise ScanFailure("UNMODELED_EXPANSION")
+                body.append(compared + "\n")
                 if newline < 0:
                     self.index = self.length
                     if not self.tolerant:
                         raise ScanFailure("PARSE_ERROR")
                     break
                 self.index = newline + 1
+            if body_word is not None:
+                body_word.heredoc_body.extend(
+                    self._parse_heredoc_body("".join(body), depth)
+                )
+
+    def _parse_heredoc_body(self, body: str, depth: int) -> list[_Context]:
+        # bash reads the body up to its delimiter line first, then expands it
+        # as it would a double-quoted word in which `"` is an ordinary character.
+        parser = _Parser(body, self.budget, tolerant=self.tolerant)
+        word = _Word("")
+        parser._parse_double_quoted(word, [], depth, heredoc=True)
+        return word.nested
 
     def _operator(self) -> str | None:
         for operator in _SHELL_OPERATORS:
@@ -848,6 +902,11 @@ def _scan_parsed_context(
             if token.word.nested:
                 has_nested_execution = True
             for nested in token.word.nested:
+                if _scan_parsed_context(nested, budget, expected_base):
+                    raise ScanFailure("UNSAFE_PR_CONTEXT")
+        if token.kind == "WORD" and token.word is not None and token.word.heredoc_body:
+            has_nested_execution = True
+            for nested in token.word.heredoc_body:
                 if _scan_parsed_context(nested, budget, expected_base):
                     raise ScanFailure("UNSAFE_PR_CONTEXT")
 
@@ -2529,7 +2588,8 @@ class _HintFrame:
     truncated: bool = False
     skip_operand: str | None = None
     saved_phase: str = "EXEC"
-    heredocs: list[tuple[str, bool]] = field(default_factory=list)
+    # Delimiter, whether `<<-` strips tabs, whether bash expands the body.
+    heredocs: list[tuple[str, bool, bool]] = field(default_factory=list)
     arithmetic_depth: int = 0
     # The current command's stdin is visibly fed, and a shell or `source` in it
     # was given a word of unknown value.
@@ -2577,15 +2637,17 @@ class _HintWork:
     pending: list[str] = field(default_factory=list)
     queued_bytes: int = 0
 
-    def add(self, script: str) -> None:
+    def add(self, script: str) -> bool:
+        """Queue a script; False when the queue is full and drops it."""
         encoded = len(script.encode("utf-8", "surrogatepass"))
         if (
             len(self.pending) >= MAX_TOKENS
             or self.queued_bytes + encoded > _HINT_CAPTURE_LIMIT
         ):
-            return
+            return False
         self.pending.append(script)
         self.queued_bytes += encoded
+        return True
 
     def pop(self) -> str:
         script = self.pending.pop()
@@ -2696,14 +2758,14 @@ class _StreamingHint:
             if frame.after_pipe and not frame.started:
                 # A line break right after `|` continues the pipeline.
                 self.index += 1
-                if frame.heredocs:
-                    self._consume_heredocs(frame)
+                if frame.heredocs and self._consume_heredocs(frame):
+                    return True
                 return False
             if self._end_command(frame):
                 return True
             self.index += 1
-            if frame.heredocs:
-                self._consume_heredocs(frame)
+            if frame.heredocs and self._consume_heredocs(frame):
+                return True
             frame.phase = "EXEC"
             frame.skip_operand = None
             return False
@@ -2936,8 +2998,15 @@ class _StreamingHint:
         if frame.skip_operand is not None:
             if frame.skip_operand == "HEREDOC" and not frame.truncated:
                 strip_tabs = frame.saved_phase.endswith("\t")
+                if (
+                    frame.dynamic
+                    or "\n" in text
+                    or (strip_tabs and text.startswith("\t"))
+                ):
+                    # A delimiter the parser refuses (see _parse_redirection).
+                    return True
                 if len(frame.heredocs) < MAX_TOKENS:
-                    frame.heredocs.append((text, strip_tabs))
+                    frame.heredocs.append((text, strip_tabs, not frame.quoted))
             frame.phase = frame.saved_phase.rstrip("\t")
             frame.skip_operand = None
             frame.reset_word()
@@ -3327,8 +3396,12 @@ class _StreamingHint:
             and all(char.isascii() and char.isdigit() for char in frame.chars)
         )
 
-    def _consume_heredocs(self, frame: _HintFrame) -> None:
-        for delimiter, strip_tabs in frame.heredocs:
+    def _consume_heredocs(self, frame: _HintFrame) -> bool:
+        """Skip the bodies and queue what an unquoted one runs; True when
+        the queue cannot take it."""
+        dropped = False
+        for delimiter, strip_tabs, expands in frame.heredocs:
+            body: list[str] = []
             while self.index <= self.length:
                 newline = self.command.find("\n", self.index)
                 end = self.length if newline < 0 else newline
@@ -3337,11 +3410,22 @@ class _StreamingHint:
                 if compared == delimiter:
                     self.index = end if newline < 0 else end + 1
                     break
+                # The boundaries the parser refuses (see _Parser._consume_heredocs).
+                if frame.terminator is not None and compared.startswith(delimiter):
+                    return True
+                if expands and _ends_with_line_continuation(line):
+                    return True
+                body.append(compared + "\n")
                 if newline < 0:
                     self.index = self.length
                     break
                 self.index = newline + 1
+            if expands:
+                for script in _heredoc_substitutions("".join(body)):
+                    if not self.work.add(script):
+                        dropped = True
         frame.heredocs.clear()
+        return dropped
 
     def _append(self, frame: _HintFrame, value: str) -> None:
         if len(frame.chars) < _HINT_CAPTURE_LIMIT:
@@ -3366,10 +3450,34 @@ class _StreamingHint:
         return "" if index >= self.length else self.command[index]
 
 
+def _heredoc_substitutions(body: str) -> list[str]:
+    """What the hint reads as commands in an unquoted heredoc body: all of
+    it from the first `$(` or backtick on. Finding where each substitution
+    ends needs a parse, so the rest of the body is read instead."""
+    index = 0
+    while index < len(body):
+        if body[index] == "\\":
+            index += 2
+            continue
+        if body[index] == "`" or body.startswith("$(", index):
+            return [body[index:]]
+        index += 1
+    return []
+
+
+# Scripts queued from scripts can hold the same text again (a heredoc body
+# inside another one), so the hint stops and refuses past this much reading.
+_HINT_TOTAL_LIMIT = 4 * MAX_COMMAND_BYTES
+
+
 def _has_unquoted_candidate_hint(command: str) -> bool:
     work = _HintWork()
     script = command
+    scanned = 0
     while True:
+        scanned += len(script)
+        if scanned > _HINT_TOTAL_LIMIT:
+            return True
         scanner = _StreamingHint(script, work)
         if scanner.run():
             return True

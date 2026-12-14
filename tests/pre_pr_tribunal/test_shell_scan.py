@@ -2314,3 +2314,126 @@ def test_a_floor_error_keeps_the_own_verdict(monkeypatch):
 
     monkeypatch.setattr(shell_scan_floor, "_scan_context", fail)
     assert scan_pr_create("gh pr create --fill") == ScanResult(ScanKind.PR_CREATE)
+
+
+# An unquoted heredoc delimiter makes bash expand the body before the command
+# runs, so a substitution there runs a command just as one in a word does.
+_HEREDOC_BODY_SUBSTITUTIONS = [
+    "cat <<EOF\n$(gh pr create --fill)\nEOF",
+    "cat <<-EOF\n\t$(gh pr create --fill)\n\tEOF",
+    "cat <<EOF\n`gh pr create --fill`\nEOF",
+    "cat <<EOF\n${x:-$(gh pr create --fill)}\nEOF",
+    "cat <<EOF\n$(( $(gh pr create --fill) ))\nEOF",
+    "cat <<A <<B\na\nA\n$(gh pr create --fill)\nB",
+    "x=$(cat <<EOF\n$(gh pr create --fill)\nEOF\n)",
+    "cat <<EOF\nhello $(gh pr create --fill) bye\nEOF",
+    "cat <<EOF; echo done\n$(gh pr create --fill)\nEOF",
+    "cat <<EOF\n$(\ngh pr create --fill\n)\nEOF",
+    "cat <<EOF\n$(bash)\nEOF",
+    # bash expands a body that reaches the end of the input without its
+    # delimiter, too.
+    "cat <<EOF\n$(gh pr create --fill)",
+]
+
+
+@pytest.mark.parametrize("command", _HEREDOC_BODY_SUBSTITUTIONS)
+def test_unquoted_heredoc_body_substitutions_are_scanned(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+@pytest.mark.parametrize("command", _HEREDOC_BODY_SUBSTITUTIONS)
+def test_hint_judge_scans_unquoted_heredoc_body_substitutions(command):
+    result = scan_pr_create(command + "\necho x)")
+    assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, result
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Any quoting of the delimiter, a backslash included, keeps the body
+        # unexpanded, and so does a backslash before `$`.
+        "cat <<'EOF'\n$(gh pr create --fill)\nEOF",
+        'cat <<"EOF"\n$(gh pr create --fill)\nEOF',
+        "cat <<E\\OF\n$(gh pr create --fill)\nEOF",
+        "cat <<EOF\n\\$(gh pr create --fill)\nEOF",
+        "cat <<EOF\ngh pr create --fill\nEOF",
+        "cat <<EOF\nbuilt on $(date) by ${USER}\nEOF",
+        "cat <<EOF\n\"quoted $(date)\" and 'single'\nEOF",
+    ],
+)
+def test_heredoc_bodies_that_run_no_pr_command_stay_no_match(command):
+    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+    assert scan_pr_create(command + "\necho x)").kind is ScanKind.NO_MATCH
+
+
+def test_hint_judge_refuses_a_heredoc_body_it_cannot_queue():
+    # A body the hint cannot queue would go unread, so it refuses.
+    oversized = "cat <<EOF\n$(:)" + "x" * (shell_scan.MAX_COMMAND_BYTES + 10) + "\nEOF"
+    assert shell_scan._has_unquoted_candidate_hint(oversized)
+    assert not shell_scan._has_unquoted_candidate_hint("cat <<EOF\n$(:)xx\nEOF")
+
+
+# Where bash and the scanner could end a heredoc body at different lines, or
+# where the fallback cannot find a substitution's end, the command is refused
+# rather than modeled.
+_HEREDOC_BOUNDARY_REFUSALS = [
+    # A delimiter holding an expansion.
+    'cat <<$(echo "x")\n$(gh pr create --fill)\n$(echo "x")\n\n',
+    'cat <<$"EOF"\nEOF\ngh pr create --fill\n$EOF\n',
+    "cat <<$'EOF'\nEOF\ngh pr create --fill\n$EOF",
+    'cat <<"$(x)"\n$(x)\ngh pr create --fill\n\n',
+    "cat <<$((1))\n$((1))\ngh pr create --fill\n\n",
+    "cat <<`x`\n`x`\ngh pr create --fill\n\n",
+    # `<<-` with a delimiter that starts with a tab.
+    "cat <<-'\tEOF'\n\tEOF\ngh pr create --fill\nEOF\n",
+    # A body line that a backslash joins with the next one.
+    "cat <<EOF\nEO\\\nF\ngh pr create --fill\nEOF\n",
+    "cat <<EOF\nEOF\\\n\ngh pr create --fill\nEOF\n",
+    "cat <<-EOF\n\tEO\\\nF\ngh pr create --fill\nEOF\n",
+    # Inside a substitution, bash also ends the body at the delimiter followed
+    # by the closing character.
+    "x=$(cat <<'EOF'\nbody\nEOF)\ngh pr create --fill\n",
+    "x=$(cat <<EOF\nbody\nEOF)\ngh pr create --fill\n",
+    "x=`cat <<'EOF'\nbody\nEOF`\ngh pr create --fill\n",
+    # Substitutions whose end a scan without a parse misplaces.
+    "cat <<EOF\n$(: # )\ngh pr create --fill\n)\nEOF",
+    "cat <<EOF\n$(cat <<X\n)\nX\ngh pr create --fill\n)\nEOF",
+    'cat <<EOF\n$(echo "$(echo ")")"; gh pr create --fill)\nEOF',
+]
+
+
+@pytest.mark.parametrize("command", _HEREDOC_BOUNDARY_REFUSALS)
+def test_heredoc_boundaries_bash_may_read_differently_are_refused(command):
+    for text in (command, command + "\necho x)"):
+        result = scan_pr_create(text)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (text, result)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "x=$(cat <<'EOF'\nfix: subject\n\nbody text\nEOF\n)\necho \"$x\"",
+        "cat <<EOF\npath C:\\\\\nEOF",
+        "cat <<'EOF'\nfoo \\\nbar\nEOF",
+        "cat <<EOF\nsee `ls` and $(date)\nEOF",
+    ],
+)
+def test_ordinary_heredoc_bodies_stay_no_match(command):
+    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+    assert scan_pr_create(command + "\necho x)").kind is ScanKind.NO_MATCH
+
+
+def test_nested_heredocs_are_judged_in_bounded_time():
+    # Each level's body holds the next level, so a scan that re-reads every
+    # body would take time quadratic in the length. The fixed-width delimiters
+    # keep any delimiter from starting another level's delimiter line, which
+    # the parser would refuse on its own.
+    depth = 2000
+    text = "".join("cat <<D%05d\n$(" % level for level in range(depth))
+    text += "true" + "".join("\n)\nD%05d" % level for level in reversed(range(depth)))
+    started = time.monotonic()
+    result = scan_pr_create(text + "\n")
+    assert time.monotonic() - started < 2.0
+    assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE
