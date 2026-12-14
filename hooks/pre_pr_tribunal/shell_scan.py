@@ -479,6 +479,13 @@ class _Parser:
                     continue
                 if context.tokens and context.tokens[-1].kind not in {"OP", "NESTED"}:
                     if not self.tolerant:
+                        # A `(` after a word (a function definition, an extglob,
+                        # an array assignment) inside a group. `<(` and `>(`
+                        # stay parse errors that the hint reads.
+                        if self.command[self.index - 1] not in "<>" and any(
+                            group == ")" for group, _ in self.groups
+                        ):
+                            raise ScanFailure("UNMODELED_EXPANSION")
                         raise ScanFailure("PARSE_ERROR")
                 start = self.index
                 self.index += 1
@@ -502,6 +509,15 @@ class _Parser:
                 continue
 
             word, start, end = self._parse_word(depth, terminator)
+            if (
+                not self.tolerant
+                and word.text == "case"
+                and not word.quoted
+                and not word.dynamic
+                and any(group == ")" for group, _ in self.groups)
+            ):
+                # A case pattern's `)` would end the group here, not in bash.
+                raise ScanFailure("UNMODELED_EXPANSION")
             self._add(context, _Token("WORD", start, end, word=word))
 
         if heredocs and not self.tolerant:
@@ -734,6 +750,9 @@ class _Parser:
     def _parse_arithmetic(self, depth: int) -> list[_Context]:
         nested: list[_Context] = []
         parentheses = 2
+        # The count before each `((` opened. bash reads a `((` whose inner `)`
+        # is not followed by `)` as a subshell or a command substitution.
+        opens = [0]
         while self.index < self.length:
             char = self.command[self.index]
             if char == "\\":
@@ -755,6 +774,7 @@ class _Parser:
                 nested.extend(quoted.nested)
                 continue
             if char == "$" and self.command.startswith("$((", self.index):
+                opens.append(parentheses)
                 parentheses += 2
                 self.index += 3
                 continue
@@ -775,6 +795,14 @@ class _Parser:
                 parentheses += 1
             elif char == ")":
                 parentheses -= 1
+                if (
+                    not self.tolerant
+                    and parentheses == opens[-1] + 1
+                    and self._peek(1) != ")"
+                ):
+                    raise ScanFailure("UNMODELED_EXPANSION")
+                if parentheses == opens[-1]:
+                    opens.pop()
                 if parentheses == 0:
                     self.index += 1
                     return nested
@@ -2620,6 +2648,8 @@ class _HintFrame:
     # Delimiter, whether `<<-` strips tabs, whether bash expands the body.
     heredocs: list[tuple[str, bool, bool]] = field(default_factory=list)
     arithmetic_depth: int = 0
+    # The depth before each `$((` opened (see _Parser._parse_arithmetic).
+    arithmetic_opens: list[int] = field(default_factory=lambda: [0])
     # The current command's stdin is visibly fed, and a shell or `source` in it
     # was given a word of unknown value.
     fed: bool = False
@@ -2866,6 +2896,11 @@ class _StreamingHint:
             self.index += 2
             self._push_arithmetic()
             return False
+        # The parser's rule for a `(` after a word inside a `)` group.
+        if char == "(" and frame.started and (
+            self.overflow_depth or any(f.terminator == ")" for f in self.frames)
+        ):
+            return True
         if char == "(" and not frame.started:
             self.index += 1
             self._push_command(")")
@@ -2984,6 +3019,7 @@ class _StreamingHint:
             self.index += min(2, self.length - self.index)
             return False
         if self.command.startswith("$((", self.index):
+            frame.arithmetic_opens.append(frame.arithmetic_depth)
             frame.arithmetic_depth += 2
             self.index += 3
             return False
@@ -3007,6 +3043,13 @@ class _StreamingHint:
             frame.arithmetic_depth += 1
         elif char == ")":
             frame.arithmetic_depth -= 1
+            if (
+                frame.arithmetic_depth == frame.arithmetic_opens[-1] + 1
+                and self._peek(1) != ")"
+            ):
+                return True
+            if frame.arithmetic_depth == frame.arithmetic_opens[-1]:
+                frame.arithmetic_opens.pop()
             if frame.arithmetic_depth == 0:
                 self.index += 1
                 self._pop_frame()
@@ -3051,6 +3094,15 @@ class _StreamingHint:
             frame.reset_word()
             return False
 
+        # The parser's rule for a `case` word inside a `)` group (see
+        # _Parser._parse_group).
+        if (
+            text == "case"
+            and not frame.quoted
+            and not frame.dynamic
+            and (self.overflow_depth or any(f.terminator == ")" for f in self.frames))
+        ):
+            return True
         # The same rule as the parser's: a brace word may become any words, so
         # it is a candidate wherever it stands.
         if frame.brace and (

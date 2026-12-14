@@ -2489,3 +2489,80 @@ def test_heredocs_across_group_boundaries_are_refused(command):
 def test_heredocs_read_within_one_group_stay_no_match(command):
     assert scan_pr_create(command).kind is ScanKind.NO_MATCH
     assert not shell_scan._has_unquoted_candidate_hint(command)
+
+
+# bash ends a `$( )`, `( )`, `<( )` or `>( )` group at the `)` that pairs with
+# its `(`. A case pattern's `)` pairs with none, and the hint does not pair a
+# `(` that follows a word (a function definition, an extglob, an array
+# assignment). A `((` or `$((` whose inner `)` is not followed by `)` is a
+# subshell or a command substitution to bash, not arithmetic. The scanner
+# refuses these instead of modeling them, so these shapes, which bash runs, are
+# refused.
+_GROUP_PAREN_REFUSALS = [
+    # A case pattern inside a group.
+    'echo "$(case a in a) gh pr create --fill ;; esac)"\n',
+    "cat <<EOF\n$(case a in a) gh pr create --fill ;; esac)\nEOF\n",
+    "cat <<'EOF'; x=$(case a in a) echo\ngh pr create --fill\nEOF\n;; esac)\n",
+    "cat <<'EOF'; cat <(case a in a) echo\ngh pr create --fill\nEOF\n;; esac)\n",
+    # A `(` after a word inside a group.
+    'echo "$(f() { :; }; gh pr create --fill)"\n',
+    "echo $(( $(f() { :; }; gh pr create --fill >&2; echo 1) + 1 ))\n",
+    "cat <<'EOF'; x=$(f() { :; }\ngh pr create --fill\nEOF\n)\n",
+    "x=$(f() { cat <<'EOF'; }; f)\ngh pr create --fill\nEOF\n",
+    'echo "$(a=(1 2); gh pr create --fill)"\n',
+    # bash runs this one with extglob on.
+    'echo "$(echo @(a|b); gh pr create --fill)"\n',
+    # A `((` or `$((` that bash reads as a subshell or command substitution.
+    "((gh pr create --fill) )\n",
+    "x=$((echo a); gh pr create --fill)\n",
+    "echo $(( $((echo a); gh pr create --fill) ))\n",
+]
+
+
+@pytest.mark.parametrize(
+    "command",
+    _GROUP_PAREN_REFUSALS
+    + [
+        # The refusal does not depend on what the group runs.
+        "x=$(case a in a) echo hi;; esac)\n",
+        "x=$(f() { echo hi; }; f)\n",
+        "x=$((echo a); echo b)\n",
+    ],
+)
+def test_parens_bash_pairs_differently_are_refused(command):
+    result = scan_pr_create(command)
+    assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, result
+    assert shell_scan._has_unquoted_candidate_hint(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["x=$(f() { echo hi; }; f)\n", "x=$(f () { echo hi; }; f)\n"],
+)
+def test_parser_refuses_a_paren_after_a_word_in_a_group(command):
+    # The parser refuses it itself rather than leaving it to the hint.
+    result = scan_pr_create(command)
+    assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, result
+    assert result.reason == "UNMODELED_EXPANSION", result
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "x=$(cat <(echo a))\n",
+        'echo "$(cmp -s <(echo a) <(echo b))"\n',
+        "(diff <(echo a) <(echo b))\n",
+        "case a in a) echo hi;; esac\n",
+        "f() { echo hi; }; f\n",
+        "x=$(echo 'case')\n",
+        "echo $((1+2))\n",
+        "x=$(( (a+b) * 2 ))\n",
+        "echo $(( $((1)) + 1 ))\n",
+        "for ((i=0;i<3;i++)); do echo $i; done\n",
+        "(( (1) )) && echo ok\n",
+        "n=$((n + $(echo 2)))\n",
+    ],
+)
+def test_parens_bash_pairs_the_same_way_stay_no_match(command):
+    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+    assert not shell_scan._has_unquoted_candidate_hint(command)
