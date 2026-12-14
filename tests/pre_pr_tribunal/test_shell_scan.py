@@ -1,7 +1,10 @@
+from pathlib import Path
+import hashlib
 import time
 
 import pytest
 
+from pre_pr_tribunal import shell_scan
 from pre_pr_tribunal.shell_scan import (
     MAX_COMMAND_BYTES,
     MAX_RECURSION,
@@ -139,23 +142,21 @@ def test_eval_constructed_candidates_are_ambiguous(command):
 
 
 def test_eval_unrelated_argument_data_is_not_a_candidate():
-    assert scan_pr_create("eval printf '%s' /usr/bin/gh pr create") == ScanResult(
+    assert scan_pr_create("eval printf '%s' \"'gh pr create'\"") == ScanResult(
         ScanKind.NO_MATCH
     )
 
 
 @pytest.mark.parametrize(
-    "command",
-    [
-        "nohup printf /usr/bin/gh pr create --base master",
-        "nice -n 1 printf /usr/bin/gh pr create --base master",
-        "stdbuf -oL printf /usr/bin/gh pr create --base master",
-        "setsid --fork printf /usr/bin/gh pr create --base master",
-        "sudo -n printf /usr/bin/gh pr create --base master",
-    ],
+    "wrapper", ["nohup", "nice -n 1", "stdbuf -oL", "setsid --fork", "sudo -n"]
 )
-def test_known_execution_wrapper_argument_data_remains_unrelated(command):
-    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+def test_known_execution_wrapper_argument_data_remains_unrelated(wrapper):
+    # The wrapped command is judged as the command: a shell it runs reads stdin.
+    assert scan_pr_create(f"{wrapper} bash") == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "SHELL_STDIN_SCRIPT"
+    )
+    data = f"{wrapper} printf '%s' '/usr/bin/gh pr create --base master'"
+    assert scan_pr_create(data).kind is ScanKind.NO_MATCH
 
 
 @pytest.mark.parametrize(
@@ -179,17 +180,23 @@ def test_transparent_execution_launcher_candidates_are_ambiguous(command):
 
 
 @pytest.mark.parametrize(
-    "command",
+    ("launcher", "shell"),
     [
-        "timeout 2 printf /usr/bin/gh pr create --base master",
-        "taskset 0x1 printf /usr/bin/gh pr create --base master",
-        "chrt --idle 0 printf /usr/bin/gh pr create --base master",
-        "ionice --class 3 printf /usr/bin/gh pr create --base master",
-        "builtin printf /usr/bin/gh pr create --base master",
+        ("timeout 2", "bash"),
+        ("taskset 0x1", "bash"),
+        ("chrt --idle 0", "bash"),
+        ("ionice --class 3", "bash"),
+        ("builtin", "source /dev/stdin"),
     ],
 )
-def test_transparent_execution_launcher_argument_data_remains_unrelated(command):
-    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+def test_transparent_execution_launcher_argument_data_remains_unrelated(
+    launcher, shell
+):
+    assert scan_pr_create(f"{launcher} {shell}") == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "SHELL_STDIN_SCRIPT"
+    )
+    data = f"{launcher} printf '%s' '/usr/bin/gh pr create --base master'"
+    assert scan_pr_create(data).kind is ScanKind.NO_MATCH
 
 
 @pytest.mark.parametrize(
@@ -204,7 +211,6 @@ def test_transparent_execution_launcher_argument_data_remains_unrelated(command)
         "nohup rtk gh pr create --base master",
         '"FOO=1" gh pr create',
         "bash script.sh gh pr create",
-        "bash -s gh pr create < run.sh",
         "bash -c '\"$@\"' _ gh pr create",
         "sh -c 'exec \"$@\"' sh gh pr create",
     ],
@@ -243,13 +249,8 @@ def test_unknown_launcher_candidate_beyond_the_size_limit_is_ambiguous():
 @pytest.mark.parametrize(
     "command",
     [
-        ": gh pr create",
-        "true gh pr create",
-        "false gh pr create",
-        "echo gh pr create --base master",
         "bash -c 'echo ok' _ pr create",
         "rtk gh pr view 1",
-        "case x in *) printf gh pr create ;; esac",
     ],
 )
 def test_argument_only_commands_with_pr_create_words_remain_unrelated(command):
@@ -271,9 +272,13 @@ def test_nested_builtin_launchers_are_ambiguous(command):
 
 
 def test_nested_builtin_argument_data_remains_unrelated():
-    command = "builtin -- builtin -- printf /usr/bin/gh pr create --base master"
+    command = "builtin -- builtin -- source /dev/stdin"
+    data = "builtin -- builtin -- printf '%s' '/usr/bin/gh pr create --base master'"
 
-    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+    assert scan_pr_create(command) == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "SHELL_STDIN_SCRIPT"
+    )
+    assert scan_pr_create(data).kind is ScanKind.NO_MATCH
 
 
 @pytest.mark.parametrize(
@@ -291,16 +296,13 @@ def test_taskset_short_option_clusters_are_ambiguous(command):
     )
 
 
-@pytest.mark.parametrize(
-    "command",
-    [
-        "taskset -ca 0 printf /usr/bin/gh pr create --base master",
-        "taskset -ac 0 printf /usr/bin/gh pr create --base master",
-        "taskset -c -a 0 printf /usr/bin/gh pr create --base master",
-    ],
-)
-def test_taskset_short_option_cluster_argument_data_remains_unrelated(command):
-    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+@pytest.mark.parametrize("launcher", ["taskset -ca 0", "taskset -ac 0", "taskset -c -a 0"])
+def test_taskset_short_option_cluster_argument_data_remains_unrelated(launcher):
+    assert scan_pr_create(f"{launcher} bash") == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "SHELL_STDIN_SCRIPT"
+    )
+    data = f"{launcher} printf '%s' '/usr/bin/gh pr create --base master'"
+    assert scan_pr_create(data).kind is ScanKind.NO_MATCH
 
 
 @pytest.mark.parametrize(
@@ -422,7 +424,10 @@ def test_bash_coproc_candidates_are_not_ignored(command):
 
 
 def test_bash_coproc_argument_data_remains_unrelated():
-    assert scan_pr_create("coproc printf gh pr create --base master").kind is (
+    assert scan_pr_create("coproc bash") == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "SHELL_STDIN_SCRIPT"
+    )
+    assert scan_pr_create("coproc printf '%s' 'gh pr create --base master'").kind is (
         ScanKind.NO_MATCH
     )
 
@@ -527,6 +532,8 @@ def test_dynamic_wrapper_boundary_survives_token_limit_fallback(tail):
         r"env --split-string='gh\_pr\_create\_--base\_master'",
         r"env -S 'gh\cignored' pr create --base master",
         r"env --split-string='gh\cignored' pr create --base master",
+        # The split command's arguments; no command is exempt as data any more.
+        r"env --split-string='printf' gh pr create --base master",
     ],
 )
 def test_env_split_candidate_survives_token_limit_fallback(tail):
@@ -544,7 +551,6 @@ def test_env_split_candidate_survives_token_limit_fallback(tail):
         "/usr/bin/time -f gh printf pr create --base master",
         "/usr/bin/time --format 'gh pr create' printf done",
         r"env -S 'printf\_%s\_okay'",
-        r"env --split-string='printf' gh pr create --base master",
     ],
 )
 def test_wrapper_option_data_stays_ignored_at_token_limit(tail):
@@ -565,11 +571,9 @@ def test_wrapper_option_data_stays_ignored_at_token_limit(tail):
         "rg 'gh pr create' docs",
         "gh pr view",
         "gh issue create",
-        "printf gh pr create",
         "echo gh > 'pr create'",
         "echo > gh pr create",
         "echo '$(gh pr create)'",
-        "printf /usr/bin/gh pr create",
         "gh\npr create",
         "X=gh pr create",
         "bash -c gh pr create",
@@ -581,10 +585,8 @@ def test_wrapper_option_data_stays_ignored_at_token_limit(tail):
         "touch $'file\\ngh pr create'",
         "printf $'gh pr create'",
         "exec -a gh printf pr create",
-        "time printf gh pr create",
         "/usr/bin/time -f gh printf pr create",
         "/usr/bin/time --format 'gh pr create' printf done",
-        "if true; then printf gh pr create; fi",
         "gh --repo owner/repo issue create",
         "env -u",
     ],
@@ -729,7 +731,6 @@ def test_gnu_env_split_string_transformations_are_ambiguous(command):
         r"env --unset OLD --debug --s='printf\_%s\_okay'",
         r"env --s='printf\_%s\_okay'",
         r"env --split-str='printf\_%s\_okay'",
-        r"env -S 'printf' gh pr create",
     ],
 )
 def test_unrelated_literal_env_split_string_remains_no_match(command):
@@ -903,7 +904,7 @@ def test_malformed_executable_substitution_with_candidate_is_ambiguous(command):
     "command",
     [
         "echo $('gh pr create'",
-        "echo `printf gh pr create",
+        "echo `printf '%s' 'gh pr create'",
         "cat <<EOF\ngh pr create",
     ],
 )
@@ -940,7 +941,9 @@ def test_token_limit_is_exact():
     at_limit = "gh pr create " + " ".join(["arg"] * (MAX_TOKENS - 3))
     over_limit = at_limit + " extra"
     unrelated = "printf " + " ".join(["arg"] * MAX_TOKENS)
-    data_candidate = unrelated + " gh pr create"
+    # printf may run its words once redefined, so only a quoted string is data.
+    argument_candidate = unrelated + " gh pr create"
+    quoted_data = unrelated + " 'gh pr create'"
     late_candidate = "printf " + " ".join(["arg"] * MAX_TOKENS) + "; gh pr create"
 
     assert scan_pr_create(at_limit).kind is ScanKind.PR_CREATE
@@ -950,7 +953,10 @@ def test_token_limit_is_exact():
     result = scan_pr_create(unrelated)
     assert result.kind is ScanKind.NO_MATCH
     assert result.reason == "TOKEN_LIMIT"
-    result = scan_pr_create(data_candidate)
+    result = scan_pr_create(argument_candidate)
+    assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE
+    assert result.reason == "TOKEN_LIMIT"
+    result = scan_pr_create(quoted_data)
     assert result.kind is ScanKind.NO_MATCH
     assert result.reason == "TOKEN_LIMIT"
     result = scan_pr_create(late_candidate)
@@ -985,7 +991,7 @@ def test_candidate_hint_is_bounded_for_extreme_depth_and_token_volume():
     deep_candidate = "$(" * extreme_depth + "gh pr create" + ")" * extreme_depth
     deep_data = "$(" * extreme_depth + "printf x" + ")" * extreme_depth
     token_heavy_candidate = "x;" * 20_000 + "gh pr create"
-    token_heavy_data = "x;" * 20_000 + "printf gh pr create"
+    token_heavy_data = "x;" * 20_000 + "printf '%s' 'gh pr create'"
 
     result = scan_pr_create(deep_candidate)
     assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE
@@ -1007,7 +1013,7 @@ def test_deep_hint_preserves_parent_state_after_quoted_substitution():
     suffix = ")" * nesting
     candidate = prefix + 'FOO="$(printf x)" gh pr create' + suffix
     quoted_data = prefix + 'echo "$(printf x) gh pr create"' + suffix
-    argument_data = prefix + 'FOO="$(printf x)" printf gh pr create' + suffix
+    command_shell = prefix + 'FOO="$(printf x)" bash' + suffix
 
     result = scan_pr_create(candidate)
     assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE
@@ -1015,8 +1021,9 @@ def test_deep_hint_preserves_parent_state_after_quoted_substitution():
     result = scan_pr_create(quoted_data)
     assert result.kind is ScanKind.NO_MATCH
     assert result.reason == "RECURSION_LIMIT"
-    result = scan_pr_create(argument_data)
-    assert result.kind is ScanKind.NO_MATCH
+    # Read after the assignment, bash is the command and reads stdin.
+    result = scan_pr_create(command_shell)
+    assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE
     assert result.reason == "RECURSION_LIMIT"
 
 
@@ -1024,13 +1031,14 @@ def test_deep_hint_preserves_parent_state_after_quoted_substitution():
 def test_token_limited_hint_skips_numeric_fd_redirection(redirection):
     exhausted = "x;" * MAX_TOKENS
     candidate = f"{exhausted}{redirection} gh pr create"
-    argument_data = f"{exhausted}{redirection} printf gh pr create"
+    command_shell = f"{exhausted}{redirection} bash"
 
     result = scan_pr_create(candidate)
     assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE
     assert result.reason == "TOKEN_LIMIT"
-    result = scan_pr_create(argument_data)
-    assert result.kind is ScanKind.NO_MATCH
+    # Read after the redirection, bash is the command and reads stdin.
+    result = scan_pr_create(command_shell)
+    assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE
     assert result.reason == "TOKEN_LIMIT"
 
 
@@ -1040,9 +1048,10 @@ def test_deep_backtick_child_preserves_outer_argument_context():
         + "$(" * (MAX_RECURSION + 1)
         + "`$(printf x)`"
         + ")" * (MAX_RECURSION + 1)
-        + " gh pr create"
+        + " bash"
     )
 
+    # An argument `bash` is data; read in command position it would read stdin.
     assert scan_pr_create(command) == ScanResult(ScanKind.NO_MATCH, "RECURSION_LIMIT")
 
 
@@ -1061,14 +1070,21 @@ def test_escaped_digit_is_not_a_numeric_fd_hint():
 @pytest.mark.parametrize(
     "command",
     [
-        "echo &>out gh pr create",
-        "echo &>>out gh pr create",
         "echo &>gh pr create",
         "echo &>>'gh pr create'",
     ],
 )
 def test_bash_compound_redirection_operand_and_following_words_are_data(command):
     assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+
+
+@pytest.mark.parametrize("command", ["echo &>out gh pr create", "echo &>>out gh pr create"])
+def test_words_after_a_bash_compound_redirection_operand_are_arguments(command):
+    # They are echo's arguments, which a redefined echo may run. Read as `&` then
+    # `>out`, they would form a candidate with a redirection instead.
+    assert scan_pr_create(command) == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "UNKNOWN_LAUNCHER"
+    )
 
 
 def test_command_after_bash_compound_redirection_is_unsafe_context():
@@ -1221,10 +1237,6 @@ def test_brace_alternatives_can_spill_out_of_a_value_or_script(command):
 @pytest.mark.parametrize(
     "command",
     [
-        "echo {gh,pr} create",
-        "printf '%s\\n' {gh,pr,create}",
-        ": {gh,pr,create}",
-        "echo {1..3}",
         "gh api repos/{owner}/{repo}/pulls",
         "git show HEAD@{1}",
         "find . -exec ls {} \\;",
@@ -1437,7 +1449,8 @@ def test_brace_group_after_an_empty_quote_is_ambiguous(command):
         'b="${spec%% *}"; want="${spec#* }"',
         "ls ${dir:-/tmp} | head",
         "echo ${x:-}}",
-        'echo ${HOME}/x ${#arr[@]} "${arr[@]}" ${@:2} ${x//a/b} ${x:-$HOME}',
+        'echo ${HOME}/x; echo ${#arr[@]}; echo "${arr[@]}"; echo ${@:2}; '
+        "echo ${x//a/b}; echo ${x:-$HOME}",
         'echo $[1+2] "$[ 1 + 2 ]"',
         'echo "${x:-a b; c|d}"',
         "echo $${x}",
@@ -1719,3 +1732,585 @@ def test_expansion_heavy_commands_finish_quickly(command, kind):
     elapsed = time.perf_counter() - started
     assert result.kind is kind, result
     assert elapsed < 1.0, elapsed
+
+
+# #294: a shell that reads its commands from stdin runs text the scanner never
+# reads as commands, fed or inherited, so it is refused whatever that text is.
+_STDIN_SHELLS = [
+    "echo 'gh pr create --fill' | bash",
+    "bash <<< 'gh pr create --fill'",
+    "bash <<'EOF'\ngh pr create --fill\nEOF",
+    "printf 'gh pr create --fill' | sh",
+    "echo 'hg rp etaerc' | rev | bash",
+    "cat <<'EOF' | bash\ngh pr create --fill\nEOF",
+    "<<< 'gh pr create --fill' bash",
+    "sh -s <<< 'gh pr create --fill'",
+    "bash -s -- arg <<< 'gh pr create --fill'",
+    "bash -xs <<< 'gh pr create --fill'",
+    "bash -x <<< 'gh pr create --fill'",
+    "bash -- <<< 'gh pr create --fill'",
+    "bash /dev/stdin <<< 'gh pr create --fill'",
+    "bash -- /dev/stdin <<< 'gh pr create --fill'",
+    "bash //dev//stdin <<< 'gh pr create --fill'",
+    "bash /tmp/../dev/fd/0 <<< 'gh pr create --fill'",
+    "bash /proc/self/fd/0 <<< 'gh pr create --fill'",
+    "bash /dev/std* <<< 'gh pr create --fill'",
+    "f=/dev/stdin; bash \"$f\" <<< 'gh pr create --fill'",
+    "zsh <<< 'gh pr create --fill'",
+    "ksh <<< 'gh pr create --fill'",
+    "mksh <<< 'gh pr create --fill'",
+    "source /dev/stdin <<< 'gh pr create --fill'",
+    ". /dev/stdin <<< 'gh pr create --fill'",
+    "builtin source /dev/stdin <<< 'gh pr create --fill'",
+    "exec bash <<< 'gh pr create --fill'",
+    "env bash <<< 'gh pr create --fill'",
+    "nohup bash <<< 'gh pr create --fill'",
+    "timeout 5 bash <<< 'gh pr create --fill'",
+    "coproc bash",
+    "{ bash; } <<< 'gh pr create --fill'",
+    "(bash) <<< 'gh pr create --fill'",
+    "f() { bash; }; f <<< 'gh pr create --fill'",
+    "bash -c 'bash' <<< 'gh pr create --fill'",
+    "echo 'gh pr create --fill' | echo $(bash)",
+    "bash -s gh pr create < run.sh",
+    "x=-s; bash \"$x\" <<< 'gh pr create --fill'",
+    "echo 'gh pr create --fill' | bash \"$x\"",
+    "cat <<'EOF' | source \"$f\"\ngh pr create --fill\nEOF",
+]
+
+
+@pytest.mark.parametrize("command", _STDIN_SHELLS)
+def test_shells_reading_stdin_are_refused(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+@pytest.mark.parametrize("command", _STDIN_SHELLS)
+def test_hint_judge_refuses_shells_reading_stdin(command):
+    # A stray `)` makes the parser fail, so the hint judge decides alone.
+    result = scan_pr_create(command + "\necho x)")
+    assert result == ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo 'ls' | bash",
+        "bash <<< 'ls'",
+        "bash <<'EOF'\nls\nEOF",
+        "bash",
+        "sh -i",
+        "bash < ./run.sh",
+    ],
+)
+def test_shells_reading_stdin_are_refused_even_without_gh(command):
+    assert scan_pr_create(command) == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "SHELL_STDIN_SCRIPT"
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash -c 'ls'",
+        "bash ./run.sh",
+        'bash "$A/x.sh" arg',
+        'bash "$x" | cat',
+        "bash --version",
+        "source /dev/null",
+        "bash -c 'source /dev/null'",
+        'case "$c" in node|bash) echo hi ;; esac',
+        "bash -euo pipefail ./run.sh arg",
+        "bash -O extglob --norc run.sh",
+        "echo 'gh pr create --fill' | cat",
+        "cat <<'EOF'\ngh pr create --fill\nEOF",
+        "python3 - <<'EOF'\nprint(1)\nEOF",
+        "source ./env.sh",
+        ". .venv/bin/activate",
+        '. "$T/state.env"',
+    ],
+)
+def test_shells_with_a_script_stay_no_match(command):
+    for text in (command, command + "\necho x)"):
+        assert scan_pr_create(text).kind is ScanKind.NO_MATCH, text
+
+
+@pytest.mark.parametrize("shell", ["zsh", "ksh", "mksh"])
+def test_more_shells_have_their_scripts_scanned(shell):
+    command = f"{shell} -c 'gh pr create --fill'"
+    # The floor (the scanner before #294) reads these as no_match, so the two
+    # verdicts disagree and the command is refused rather than judged pr_create.
+    assert scan_pr_create(command).kind is not ScanKind.NO_MATCH
+    assert scan_pr_create(command, expected_base="master").kind is not ScanKind.NO_MATCH
+    assert scan_pr_create(command + "\necho x)") == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR"
+    )
+
+
+# #294: echo, printf, :, true and false print their words only while the command
+# leaves them alone. A function, an alias, a definition imported from the
+# environment or sourced, or `enable` can make them run those words, so they may
+# no longer carry an unquoted `gh ... pr create`. A path, or a launcher such as
+# env or nohup, runs a program the gate cannot read either.
+_DATA_COMMANDS_CARRYING_PR_CREATE = [
+    "echo gh pr create --fill",
+    "echo gh pr create --base master",
+    ": gh pr create",
+    "false gh pr create",
+    "printf /usr/bin/gh pr create",
+    "time printf gh pr create",
+    "if true; then printf gh pr create; fi",
+    "case x in *) printf gh pr create ;; esac",
+    "env -S 'printf' gh pr create",
+    "nohup printf /usr/bin/gh pr create --base master",
+    "builtin printf /usr/bin/gh pr create --base master",
+    "coproc printf gh pr create --base master",
+    'function builtin { "${@:2}"; }; builtin echo gh pr create --fill',
+    "printf '%s\\n' gh pr create",
+    "true gh pr create --fill",
+    "echo {gh,} pr create --fill",
+    "./launch/echo gh pr create --fill",
+    "/bin/echo gh pr create --fill",
+    "/tmp/x/printf gh pr create --fill",
+    "../bin/: gh pr create --fill",
+    'echo() { "$@"; }; echo gh pr create --fill',
+    'function true { "$@"; }; true gh pr create --fill',
+    'function printf() { "$@"; }; printf gh pr create --fill',
+    ':() { "$@"; }; : gh pr create --fill',
+    "alias echo=eval\necho gh pr create --fill",
+    "enable -n echo; echo gh pr create --fill",
+    'eval "$(printf \'\\x65cho() { "$@"; }\')"; echo gh pr create --fill',
+    "shopt -s expand_aliases; BASH_ALIASES[echo]=eval\necho gh pr create --fill",
+    "$(echo gh pr create) --fill",
+    "BASH_ENV=./defs.sh bash -c 'echo gh pr create --fill'",
+]
+
+
+@pytest.mark.parametrize("command", _DATA_COMMANDS_CARRYING_PR_CREATE)
+def test_data_commands_may_not_carry_pr_create_words(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+@pytest.mark.parametrize("command", _DATA_COMMANDS_CARRYING_PR_CREATE)
+def test_hint_judge_refuses_data_commands_carrying_pr_create_words(command):
+    result = scan_pr_create(command + "\necho x)")
+    assert result == ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR")
+
+
+# Review fix (A-R1-001): bash expands an alias on a lone `{` before it reads the
+# word as a reserved word, so `{` may stand for gh. Treating it as a group must
+# not let the words after it form `pr create` unrefused.
+_ALIASED_BRACE_RUNS_PR_CREATE = [
+    "shopt -s expand_aliases; alias '{=gh'\n{ pr create --fill",
+    'shopt -s expand_aliases; alias "{=gh"\n{ pr create --base master',
+]
+
+
+@pytest.mark.parametrize("command", _ALIASED_BRACE_RUNS_PR_CREATE)
+def test_lone_brace_that_may_stand_for_gh_is_refused(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result == ScanResult(
+            ScanKind.AMBIGUOUS_CANDIDATE, "DYNAMIC_PR_ARGUMENT"
+        ), (base, result)
+
+
+@pytest.mark.parametrize("command", ["{ echo hi; }", "{ gh pr list; }", "{ pr list; }"])
+def test_lone_brace_groups_without_pr_create_stay_no_match(command):
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base).kind is ScanKind.NO_MATCH
+
+
+# Review fix (A-R2-001): the lone `{` branch kept only half of the condition the
+# group was refused with before. A `{` aliased to a launcher (`alias '{=env -u'`)
+# runs the word after it, so `gh ... pr create` anywhere in the group refuses it.
+_BRACE_GROUPS_THAT_MAY_HOLD_PR_CREATE = [
+    "shopt -s expand_aliases; alias '{=env -u'\n{ gh gh pr create --fill",
+    "{ gh gh pr create --base master; }",
+    "{ gh pr list gh pr create --fill; }",
+    "! { gh gh pr create --fill",
+    "{ { gh gh pr create --fill; }; }",
+    "{ exec -a x gh gh pr create --fill; }",
+]
+
+
+@pytest.mark.parametrize("command", _BRACE_GROUPS_THAT_MAY_HOLD_PR_CREATE)
+def test_lone_brace_group_that_may_hold_pr_create_is_refused(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result == ScanResult(
+            ScanKind.AMBIGUOUS_CANDIDATE, "DYNAMIC_PR_ARGUMENT"
+        ), (base, result)
+
+
+# Only sh, bash and dash named directly have their options modeled. The words of
+# any other shell, or of a shell busybox runs, are still judged as a launcher's
+# words, as they were before the shell branch handled them.
+_SHELL_WORDS_THAT_MAY_RUN_PR_CREATE = [
+    "zsh -c gh pr create",
+    "busybox sh -c gh pr create",
+    "busybox bash -c gh pr create",
+    "toybox sh -c gh pr new",
+]
+
+
+@pytest.mark.parametrize("command", _SHELL_WORDS_THAT_MAY_RUN_PR_CREATE)
+def test_shell_words_that_may_run_pr_create_are_refused(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+# The hint judge follows the parser, which refuses a word that may be gh as a
+# shell option's value or as a source operand.
+_HINT_GH_AS_SHELL_VALUE_OR_SOURCE_OPERAND = [
+    "source gh pr create",
+    ". gh pr create --fill",
+    "builtin source gh pr create",
+    "nohup sh --rcfile gh pr create",
+    "busybox sh --rcfile gh pr create",
+    "zsh --init-file gh pr create",
+    "nohup sh -o gh pr create",
+    "sh --rcfile gh pr create",
+]
+
+
+@pytest.mark.parametrize("command", _HINT_GH_AS_SHELL_VALUE_OR_SOURCE_OPERAND)
+def test_hint_judge_refuses_gh_as_shell_value_or_source_operand(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command + "\necho x)", expected_base=base)
+        assert result == ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR"), (
+            base,
+            result,
+        )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sh -c 'gh pr list'",
+        "zsh -c 'echo hi'",
+        "busybox sh -c 'echo hi'",
+        "bash --rcfile rc x",
+        "source ./x.sh",
+        "sh --rcfile rc x\necho x)",
+        "source ./x.sh\necho x)",
+        "nohup sh -o vi x\necho x)",
+    ],
+)
+def test_shell_and_source_forms_without_gh_stay_no_match(command):
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base).kind is ScanKind.NO_MATCH
+
+
+def test_quoted_shell_script_still_reaches_the_pr_create_judgment():
+    assert scan_pr_create("bash -c 'gh pr create --base master'") == ScanResult(
+        ScanKind.PR_CREATE, None
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo hello",
+        'echo "gh pr create --fill"',
+        "printf '%s\\n' done",
+        "true",
+        "/bin/echo hello",
+        "f() { :; }; echo hello",
+        "./launch/echo hello",
+        "$(echo ls) -l",
+        "$(echo git) status",
+    ],
+)
+def test_data_commands_without_pr_create_words_stay_no_match(command):
+    for text in (command, command + "\necho x)"):
+        assert scan_pr_create(text).kind is ScanKind.NO_MATCH, text
+
+
+@pytest.mark.parametrize("command", ["echo gh pr list", "printf '%s\\n' gh pr view"])
+def test_data_command_words_that_cannot_form_pr_create_stay_no_match(command):
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base).kind is ScanKind.NO_MATCH
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo {gh,pr} create",
+        "printf '%s\\n' {gh,pr,create}",
+        ": {gh,pr,create}",
+        "echo {1..3}",
+        "printf '%s\\n' {a,b}",
+    ],
+)
+def test_brace_words_of_printing_builtins_are_refused(command):
+    # A redefined echo runs whatever its brace words become.
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result == ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "BRACE_EXPANSION")
+
+
+# #294 review round 1: more ways a shell's commands or its startup file come
+# from stdin, each refused in both parsers.
+_STDIN_SHELLS_ROUND_1 = [
+    "source <(echo 'gh pr create --fill')",
+    ". <(printf '%s\\n' 'gh pr create --fill')",
+    "bash <(echo 'gh pr create --fill')",
+    "x=-s; bash \"$x\" < <(echo 'gh pr create --fill')",
+    "x=-s; bash \"$x\" < ./input",
+    'declare -x "B""ASH_ENV=/dev/stdin"; bash -c true <<< \'gh pr create --fill\'',
+    "ENV=/dev/stdin sh -i -c true <<< 'gh pr create --fill'",
+    "bash -ic true <<< 'gh pr create --fill'",
+    "bash --rcfile /dev/stdin -i -c true <<< 'gh pr create --fill'",
+    "echo 'gh pr create --fill' | rbash",
+    "rbash <<< 'gh pr create --fill'",
+    "echo 'gh pr create --fill' | ash",
+    "echo 'gh pr create --fill' | busybox sh",
+    "busybox ash <<< 'gh pr create --fill'",
+    "x=-s; echo 'gh pr create --fill' |& bash \"$x\"",
+    "x=-s; echo 'gh pr create --fill' |\nbash \"$x\"",
+    "x=-s; echo 'gh pr create --fill' | # c\nbash \"$x\"",
+    "echo 'gh pr create --fill' |\nbash \"${x--s}\"",
+    "bash ~/../../../../../../../../../dev/stdin <<< 'gh pr create --fill'",
+    "source ~/../../../../../../../../../dev/stdin <<< 'gh pr create --fill'",
+    "PATH=/dev:$PATH . stdin <<< 'gh pr create --fill'",
+    "PATH=/dev:$PATH bash stdin <<< 'gh pr create --fill'",
+]
+
+
+@pytest.mark.parametrize("command", _STDIN_SHELLS_ROUND_1)
+def test_round_1_stdin_shells_are_refused(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+@pytest.mark.parametrize("command", _STDIN_SHELLS_ROUND_1)
+def test_hint_judge_refuses_round_1_stdin_shells(command):
+    result = scan_pr_create(command + "\necho x)")
+    assert result == ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "BASH_ENV=/dev/stdin bash -c true <<< 'gh pr create --fill'",
+        "read -r BASH_ENV <<< /dev/stdin; export BASH_ENV; bash -c true <<< 'gh pr create --fill'",
+        "env BASH_ENV=/dev/stdin bash -c true <<< 'gh pr create --fill'",
+        "echo 'gh pr create --fill' | BASH_ENV=/dev/stdin bash -c true",
+        "export BASH_ENV=/dev/stdin; bash -c true <<< 'gh pr create --fill'",
+        "BASH_ENV=<(echo 'gh pr create --fill') bash -c true",
+        "BASH_ENV=/dev/stdin bash -c true < ./input",
+    ],
+)
+def test_bash_env_with_a_fed_shell_is_refused(command):
+    # BASH_ENV names a file every non-interactive bash runs first. The ways to
+    # set it cannot all be listed, so a command that names it may not also feed
+    # a shell's stdin or hold a process substitution.
+    for text in (command, command + "\necho x)"):
+        for base in (None, "master"):
+            result = scan_pr_create(text, expected_base=base)
+            assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (text, base, result)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo 'gh pr create --fill' | bash",
+        "bash <<< 'gh pr create --fill'",
+        "bash -s gh pr create < run.sh",
+        "BASH_ENV=/dev/stdin bash -c true <<< 'gh pr create --fill'",
+        "sh -s",
+        "bash /dev/stdin",
+        "zsh",
+        "bash -ic true",
+        "echo 'gh pr create --fill' | rbash",
+        "x=-s; echo 'gh pr create --fill' |& bash \"$x\"",
+        "PATH=/dev:$PATH bash stdin <<< 'gh pr create --fill'",
+    ],
+)
+def test_stdin_shells_are_refused_by_name(command):
+    assert scan_pr_create(command) == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "SHELL_STDIN_SCRIPT"
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash ./run.sh < input.txt",
+        "cat data | bash ./process.sh",
+        "source ~/.bashrc",
+        ". ~/.nvm/nvm.sh",
+        "bash ~/bin/x.sh arg",
+        "bash run.sh",
+        "source env.sh",
+        "ENV=production node app.js",
+        "bash -lc 'echo ok'",
+        "bash --rcfile ./rc -c 'echo ok'",
+        "ls |\n  grep x",
+        "echo hi | cat\nbash ./run.sh",
+        "diff <(ls a) <(ls b)",
+        "exec -a myname sleep 1",
+        "env -u FOO ls",
+        "/usr/bin/time -o out.txt make",
+        "busybox ls",
+        "echo $a $b $c",
+        'nohup bash "$F/run.sh" > "$F/run.log" 2>&1 < /dev/null &',
+        "setsid nohup bash run-chain.sh > chain.log 2>&1 < /dev/null &",
+        'x=-s; bash "$x" < /dev/null',
+        'echo "cd=$(type -t cd) BASH_ENV=[${BASH_ENV-}] ENV=[${ENV-}]"',
+        "env | grep -c -E '^(BASH_ENV|ENV)=.+'",
+        "echo $BASH_ENV",
+        "BASH_ENV=/tmp/startup bash -c 'echo ok'",
+        "echo $BASH_ENV | cat",
+    ],
+)
+def test_round_1_scripts_and_unrelated_commands_stay_no_match(command):
+    for text in (command, command + "\necho x)"):
+        assert scan_pr_create(text).kind is ScanKind.NO_MATCH, text
+
+
+# A launcher's own option values are words a function of that name may run.
+_LAUNCHER_VALUES_CARRYING_PR_CREATE = [
+    "exec -a gh pr create --fill",
+    "env -u gh pr create --fill",
+    "env -C gh pr create --fill",
+    "time -o gh pr create --fill",
+    "/usr/bin/time -o gh pr create --fill",
+    "eval time -o gh pr create --fill",
+    "nohup time -o /usr/bin/gh pr create --base master",
+    "coproc time -o gh pr create --base master",
+    "timeout 2 time -o /usr/bin/gh pr create --base master",
+    'function -o { "$@"; }; time -o gh pr create --fill',
+    'exec() { "${@:2}"; }; exec -a gh pr create --fill',
+    'g=gh; echo "$g" pr create --fill',
+    'echo() { "$@"; }; g=gh; echo "$g" pr create --fill',
+    'env -u "$g" pr create --fill',
+]
+
+
+@pytest.mark.parametrize("command", _LAUNCHER_VALUES_CARRYING_PR_CREATE)
+def test_launcher_values_may_not_carry_pr_create_words(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+@pytest.mark.parametrize("command", _LAUNCHER_VALUES_CARRYING_PR_CREATE)
+def test_hint_judge_refuses_launcher_values_carrying_pr_create_words(command):
+    result = scan_pr_create(command + "\necho x)")
+    assert result == ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR")
+
+
+def test_braced_parameters_that_could_form_pr_create_are_refused():
+    # echo has no exemption, and three ${...} words could be gh pr create.
+    assert scan_pr_create("echo ${a} ${b} ${c}") == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "UNKNOWN_LAUNCHER"
+    )
+
+
+# A-R3-001: a function definition or a case pattern makes the parser fail, and
+# the hint judges the command. There coproc and builtin reach a launcher's value
+# slot, where a one-word gh option before pr was read as taking `pr` as its
+# value. The scanner the #294 change started from refused all of these.
+_REFUSED_BEFORE_294_ONE_WORD_GH_OPTIONS = [
+    'exec() { shift; "$@"; }; coproc exec -a gh --repo=o/r pr create',
+    "f() { :; }; builtin exec -a gh --repo=o/r pr create",
+    "f() { :; }; coproc time -o gh --hostname=github.com pr create",
+    'env() { shift; "$@"; }; coproc env -u gh -Ro/r pr create',
+    "case x in x) coproc exec -la gh --help pr create;; esac",
+    "f() { :; }; builtin builtin env --chdir gh --version pr new",
+    "f() { :; }; builtin time --output gh --config=c pr create",
+    "f() { :; }; coproc env --unset gh -x pr create",
+]
+
+
+@pytest.mark.parametrize("command", _REFUSED_BEFORE_294_ONE_WORD_GH_OPTIONS)
+def test_commands_refused_before_294_stay_refused(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result == ScanResult(
+            ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR"
+        ), (base, result)
+
+
+# The floor is shell_scan.py of d12f61d, the base the #294 change started from,
+# byte for byte. It changes only by copying a merged revision of shell_scan.py
+# byte for byte; the digest is then
+# `git show <rev>:hooks/pre_pr_tribunal/shell_scan.py | sha256sum`.
+_FLOOR_SHA256 = "2609333552998ac024ce62afa694f9ebd445766e53aad54ec887ff220f4f4363"
+
+
+def test_floor_is_a_byte_copy_of_a_merged_scanner():
+    floor = Path(shell_scan.__file__).with_name("shell_scan_floor.py")
+    assert hashlib.sha256(floor.read_bytes()).hexdigest() == _FLOOR_SHA256
+
+
+def _set_own_verdict(monkeypatch, outcome):
+    def judge(*args, **kwargs):
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(shell_scan, "_scan_context", judge)
+
+
+_REFUSED_BY_THE_FLOOR = "f() { :; }; coproc exec -a gh -R o/r pr create"
+
+
+def test_an_unexpected_scan_error_falls_back_to_the_floor(monkeypatch):
+    # The gate lets a command through when the scan raises.
+    _set_own_verdict(monkeypatch, ValueError("unexpected"))
+    assert scan_pr_create(_REFUSED_BY_THE_FLOOR) == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR"
+    )
+    assert scan_pr_create("{ echo hi; }") == ScanResult(ScanKind.NO_MATCH)
+
+
+@pytest.mark.parametrize(
+    ("own", "command"),
+    [
+        (ScanResult(ScanKind.PR_CREATE), "echo hi"),
+        (ScanResult(ScanKind.NO_MATCH), "gh pr create --fill"),
+    ],
+)
+def test_verdicts_that_disagree_are_refused(monkeypatch, own, command):
+    # One gate call site lets no_match through, another lets only pr_create.
+    _set_own_verdict(monkeypatch, own)
+    assert scan_pr_create(command) == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "SCAN_DISAGREEMENT"
+    )
+
+
+def test_a_stricter_refusal_outranks_the_cd_split_reason(monkeypatch):
+    # The gate retries the rest of a command after `cd <abs> &&` only for
+    # UNSAFE_PR_CONTEXT, so any other refusal reason wins.
+    _set_own_verdict(
+        monkeypatch, ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "UNSAFE_PR_CONTEXT")
+    )
+    assert scan_pr_create(_REFUSED_BY_THE_FLOOR) == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR"
+    )
+
+
+def test_verdicts_that_agree_pass_through():
+    assert scan_pr_create("gh pr create --fill") == ScanResult(ScanKind.PR_CREATE)
+    cd = "cd /tmp/x && PATH=/usr/bin:/bin /usr/bin/gh pr create --base master"
+    assert scan_pr_create(cd, expected_base="master") == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "UNSAFE_PR_CONTEXT"
+    )
+
+
+def test_a_floor_error_keeps_the_own_verdict(monkeypatch):
+    from pre_pr_tribunal import shell_scan_floor
+
+    def fail(*args, **kwargs):
+        raise ValueError("unexpected")
+
+    monkeypatch.setattr(shell_scan_floor, "_scan_context", fail)
+    assert scan_pr_create("gh pr create --fill") == ScanResult(ScanKind.PR_CREATE)

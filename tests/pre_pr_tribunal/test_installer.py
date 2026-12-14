@@ -52,6 +52,7 @@ PACKAGE_NAMES = (
     "review_store.py",
     "round_grant.py",
     "shell_scan.py",
+    "shell_scan_floor.py",
     "telemetry.py",
     "verdict_store.py",
 )
