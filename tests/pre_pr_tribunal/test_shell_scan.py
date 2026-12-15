@@ -5,6 +5,7 @@ import time
 import pytest
 
 from pre_pr_tribunal import shell_scan
+from pre_pr_tribunal.gate import GateCode, evaluate_gate
 from pre_pr_tribunal.shell_scan import (
     MAX_COMMAND_BYTES,
     MAX_RECURSION,
@@ -2566,3 +2567,354 @@ def test_parser_refuses_a_paren_after_a_word_in_a_group(command):
 def test_parens_bash_pairs_the_same_way_stay_no_match(command):
     assert scan_pr_create(command).kind is ScanKind.NO_MATCH
     assert not shell_scan._has_unquoted_candidate_hint(command)
+
+
+@pytest.mark.parametrize(
+    "operand",
+    [
+        ">{} value",
+        "<<<{} value",
+        "<<{}\nvalue\n{}\n",
+    ],
+)
+def test_case_redirect_operand_in_a_group_is_conservatively_refused(
+    operand, tmp_path
+):
+    keyword = "case"
+    command = "x=$(printf " + operand.format(keyword, keyword) + ")\n"
+
+    assert shell_scan._scan_own(command) == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "UNMODELED_EXPANSION"
+    )
+    assert shell_scan._has_unquoted_candidate_hint(command)
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base).kind is (
+            ScanKind.AMBIGUOUS_CANDIDATE
+        )
+    decision = evaluate_gate(tmp_path, command)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+
+
+@pytest.mark.parametrize(
+    "operand",
+    [
+        ">'{}' value",
+        "<<<'{}' value",
+        "<<'{}'\nvalue\n{}\n",
+    ],
+)
+def test_quoted_case_redirect_operand_in_a_group_stays_data(operand, tmp_path):
+    keyword = "case"
+    command = "x=$(printf " + operand.format(keyword, keyword) + ")\n"
+
+    assert shell_scan._scan_own(command).kind is ScanKind.NO_MATCH
+    assert not shell_scan._has_unquoted_candidate_hint(command)
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base).kind is ScanKind.NO_MATCH
+    decision = evaluate_gate(tmp_path, command)
+    assert not decision.block
+    assert decision.code is GateCode.NOT_PR_CREATE
+
+
+def test_backquote_boundary_precedes_inner_single_quote_state(tmp_path):
+    command = "x=`printf '`' rest`\n"
+
+    assert shell_scan._scan_own(command) == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "UNMODELED_EXPANSION"
+    )
+    assert shell_scan._has_unquoted_candidate_hint(command)
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base).kind is (
+            ScanKind.AMBIGUOUS_CANDIDATE
+        )
+    decision = evaluate_gate(tmp_path, command)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+
+
+def test_heredoc_hint_visits_each_active_substitution(monkeypatch, tmp_path):
+    command = "cat <<EOF\n$(:) ordinary's text\n# narrative marker\n`:`\nEOF\n"
+    visited = []
+    original = shell_scan._scan_parsed_context
+
+    def record_context(context, *args, **kwargs):
+        words = [
+            token.word.text
+            for token in context.tokens
+            if token.kind == "WORD" and token.word is not None
+        ]
+        visited.append(words)
+        return original(context, *args, **kwargs)
+
+    monkeypatch.setattr(shell_scan, "_scan_parsed_context", record_context)
+
+    assert not shell_scan._has_unquoted_candidate_hint(command)
+    assert visited == [[":"], [":"]]
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base).kind is ScanKind.NO_MATCH
+    decision = evaluate_gate(tmp_path, command)
+    assert not decision.block
+    assert decision.code is GateCode.NOT_PR_CREATE
+
+
+def test_prior_trace_prompt_export_reaches_later_nested_data(monkeypatch):
+    command = "export PS4=trace; value=$(printf notes)"
+    budget = shell_scan._Budget()
+    context = shell_scan._Parser(command, budget).parse(depth=0)
+    nested_environments = []
+    original = shell_scan._scan_simple_command
+
+    def record_environment(tokens, depth, current_budget, *args, **kwargs):
+        words = [
+            token.word.text
+            for token in tokens
+            if token.kind == "WORD"
+            and token.role == "NORMAL"
+            and token.word is not None
+        ]
+        if words == ["printf", "notes"]:
+            nested_environments.append(current_budget.environment.trace_prompt_set)
+        return original(tokens, depth, current_budget, *args, **kwargs)
+
+    monkeypatch.setattr(shell_scan, "_scan_simple_command", record_environment)
+
+    assert not shell_scan._scan_parsed_context(
+        context, budget, inherited_stdin=False
+    )
+    assert nested_environments == [True]
+
+
+def test_hint_heredoc_child_receives_inherited_pipeline_input(monkeypatch):
+    inherited_input = []
+    original = shell_scan._scan_parsed_context
+
+    def record_input(context, *args, **kwargs):
+        inherited_input.append(kwargs["inherited_stdin"])
+        return original(context, *args, **kwargs)
+
+    monkeypatch.setattr(shell_scan, "_scan_parsed_context", record_input)
+
+    assert not shell_scan._hint_heredoc_has_candidate(
+        "$(:)\n",
+        inherited_stdin=True,
+        environment=shell_scan._ShellEnvironment(),
+    )
+    assert inherited_input == [True]
+
+
+def test_public_hint_preserves_input_for_each_pending_heredoc(monkeypatch):
+    command = (
+        "cat <<LEFT\n$(: left)\nLEFT\n"
+        "printf notes | cat <<RIGHT\n$(: right)\nRIGHT\n"
+    )
+    visited = []
+    original = shell_scan._scan_parsed_context
+
+    def record_input(context, *args, **kwargs):
+        words = [
+            token.word.text
+            for token in context.tokens
+            if token.kind == "WORD" and token.word is not None
+        ]
+        if words and words[0] == ":":
+            visited.append((words[1], kwargs["inherited_stdin"]))
+        return original(context, *args, **kwargs)
+
+    monkeypatch.setattr(shell_scan, "_scan_parsed_context", record_input)
+
+    assert not shell_scan._has_unquoted_candidate_hint(command)
+    assert visited == [("left", False), ("right", True)]
+
+
+def test_env_split_child_receives_inherited_input(monkeypatch):
+    inherited_input = []
+    original = shell_scan._scan_parsed_context
+
+    def record_input(context, *args, **kwargs):
+        inherited_input.append(kwargs["inherited_stdin"])
+        return original(context, *args, **kwargs)
+
+    monkeypatch.setattr(shell_scan, "_scan_parsed_context", record_input)
+    budget = shell_scan._Budget()
+
+    shell_scan._scan_env_split_string(
+        shell_scan._Word("printf\\_notes"),
+        [],
+        0,
+        budget,
+        None,
+        inherited_stdin=True,
+    )
+    assert inherited_input == [True]
+
+
+def test_hint_env_split_queues_trailing_file_input():
+    work = shell_scan._HintWork()
+    scanner = shell_scan._StreamingHint(
+        "env -S 'printf\\_notes' < ./input.txt",
+        work,
+        inherited_stdin=False,
+    )
+
+    assert not scanner.run()
+    script, inherited_stdin, environment = work.pop()
+    assert script == "printf notes"
+    assert inherited_stdin
+    assert environment == shell_scan._ShellEnvironment()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("$formatter ./notes", id="unbraced-parameter"),
+        pytest.param("${formatter} ./notes", id="braced-parameter"),
+        pytest.param("value=$(( '1)' + 1 ))", id="arithmetic-quote"),
+        pytest.param('value=$(( items["key"] + 1 ))', id="array-index"),
+        pytest.param('display() { "$1"; }; display notes', id="function-parameter"),
+        pytest.param('function display { "$formatter"; }; display', id="function-body"),
+        pytest.param('display() { :; }; "$formatter"', id="function-then-dynamic-command"),
+        pytest.param('"$formatter" <<< "notes"', id="here-string"),
+        pytest.param('printf notes | "$formatter"', id="piped-command"),
+        pytest.param('env -- "$formatter" < ./notes', id="wrapped-input"),
+        pytest.param("bash --rcfile /dev/fd/6 ./script", id="startup-file-option"),
+        pytest.param("source ../dev/fd/6 < ./notes", id="relative-input-descriptor"),
+        pytest.param('printf notes | ("$formatter")', id="piped-group"),
+        pytest.param("PS4=trace bash -x -c ':'", id="trace-prompt"),
+        pytest.param("env 'BASH_FUNC_display%%=' true", id="imported-function"),
+        pytest.param('export "$setting"; bash -c "printf notes" < ./notes', id="dynamic-export"),
+    ],
+)
+def test_unresolved_execution_context_is_refused_by_the_gate(command, tmp_path):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE
+    assert shell_scan._has_unquoted_candidate_hint(command)
+    decision = evaluate_gate(tmp_path, command)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'printf "%s" "$formatter"',
+        "value=$((items[0] + 1))",
+        "display() { printf notes; }; display",
+        "printf notes | (cat)",
+        "bash -x -c ':'",
+        "bash ./dev/setup.sh < ./notes",
+        "source proc/settings < ./notes",
+        "printf '%s' 'PS4=trace'; bash -x -c ':'",
+    ],
+    ids=[
+        "quoted-argument", "literal-index", "static-function", "piped-data", "default-trace",
+        "local-device-like-path", "local-process-like-path", "quoted-trace-prompt-text",
+    ],
+)
+def test_resolved_data_execution_context_stays_no_match(command):
+    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+    assert not shell_scan._has_unquoted_candidate_hint(command)
+
+
+@pytest.mark.parametrize(
+    ("descriptor", "supplies_stdin"), [("0", True), ("1", False), ("2", False)]
+)
+def test_descriptor_duplication_records_the_input_side(descriptor, supplies_stdin):
+    command = f"printf notes {descriptor}>&9"
+    context = shell_scan._Parser(command, shell_scan._Budget()).parse(depth=0)
+
+    assert shell_scan._redirects_stdin(context.tokens) is supplies_stdin
+
+
+def test_hint_passes_inherited_input_to_queued_shell_script():
+    work = shell_scan._HintWork()
+    scanner = shell_scan._StreamingHint(
+        "bash -c 'printf notes' < ./notes.txt", work, inherited_stdin=False
+    )
+
+    assert not scanner.run()
+    assert work.pop() == ("printf notes", True, shell_scan._ShellEnvironment())
+
+
+@pytest.mark.parametrize(
+    ("option", "operand", "fed", "reads_descriptor"),
+    [
+        ("--rcfile", "../dev/fd/6", True, True),
+        ("--rcfile", "../dev/fd/6", False, False),
+        ("--init-file=/proc/self/fd/5", "", False, True),
+        ("--rcfile", "dev/fd/6", True, False),
+        ("--rcfile", "./settings", True, False),
+        ("--rcfile", "/dev/null", False, False),
+    ],
+)
+def test_shell_startup_file_option_recognizes_descriptor_paths(option, operand, fed, reads_descriptor):
+    assert shell_scan._shell_option_reads_descriptor(option, operand, fed=fed) is reads_descriptor
+
+
+def test_environment_scan_recognizes_dynamic_startup_settings():
+    assert shell_scan._shell_environment('export "$setting"').startup_file_unknown
+    assert shell_scan._is_exported_function_assignment("BASH_FUNC_display%%=")
+    assert not shell_scan._shell_environment("export THEME=light").startup_file_unknown
+    assert not shell_scan._is_exported_function_assignment("BASH_FUNCTION_THEME=light")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        """env -- 'PS4=trace' bash -x -c ':'""",
+        """PS4=trace bash -o "$mode" -c ':'""",
+    ],
+    ids=["env-option-terminator", "unknown-shell-option"],
+)
+def test_explicit_trace_prompt_resolves_shell_options_conservatively(command):
+    assert scan_pr_create(command).kind is ScanKind.AMBIGUOUS_CANDIDATE
+    assert shell_scan._has_unquoted_candidate_hint(command)
+
+
+def test_piped_arithmetic_command_stays_data():
+    command = "printf notes | ((1 + 1))"
+
+    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+    assert not shell_scan._has_unquoted_candidate_hint(command)
+
+
+@pytest.mark.parametrize("force_hint", [False, True], ids=["regular", "byte-limit"])
+def test_prior_trace_prompt_is_checked_in_later_nested_shell(force_hint, monkeypatch, tmp_path):
+    command = "export PS4=trace; (bash -x -c ':')"
+    if force_hint:
+        monkeypatch.setattr(shell_scan, "MAX_COMMAND_BYTES", len(command.encode()) - 1)
+    reason = "COMMAND_LIMIT" if force_hint else "UNMODELED_EXPANSION"
+
+    for base in (None, "master"):
+        own = shell_scan._scan_own(command, expected_base=base)
+        assert own == ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, reason)
+        assert scan_pr_create(command, expected_base=base).kind is ScanKind.AMBIGUOUS_CANDIDATE
+    assert shell_scan._has_unquoted_candidate_hint(command)
+    decision = evaluate_gate(tmp_path, command)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+
+
+def test_trace_prompt_export_in_nested_group_stays_scoped():
+    command = "(export PS4=trace; printf notes); bash -x -c ':'"
+
+    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+    assert not shell_scan._has_unquoted_candidate_hint(command)
+
+
+@pytest.mark.parametrize("parent_exports", [False, True], ids=["compacted", "checkpointed"])
+def test_overflow_restores_parent_environment(monkeypatch, parent_exports):
+    monkeypatch.setattr(shell_scan, "_HINT_FRAME_LIMIT", 1)
+    scanner = shell_scan._StreamingHint("", shell_scan._HintWork(), inherited_stdin=False)
+    trace_environment = shell_scan._ShellEnvironment(trace_prompt_set=True)
+
+    scanner._push_command(")")
+    if parent_exports:
+        scanner.overflow.environment = trace_environment
+    scanner._push_command(")")
+    scanner.overflow.environment = trace_environment
+    scanner._pop_frame()
+
+    assert scanner.overflow.environment.trace_prompt_set is parent_exports
+    assert not scanner.overflow.entry_environment.trace_prompt_set

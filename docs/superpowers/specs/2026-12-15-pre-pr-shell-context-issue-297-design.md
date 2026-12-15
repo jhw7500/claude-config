@@ -1,0 +1,176 @@
+# #297 PR 생성 게이트의 셸 문맥 설계
+
+2026-12-15 · 기준 커밋 `eef9c4a`
+
+PR 생성 후보를 찾는 두 경로가 같은 셸 구문을 다르게 읽으면,
+한 경로에서 검사한 실행 영역을 다른 경로가 데이터로 넘길 수 있다.
+#297 본문의 경계 문제 두 부류, 힌트 경로의 heredoc 문제, #294에서 옮긴 16개 사례를
+공통 판정 기준으로 다룬다. 16개 사례는 후속 댓글이 확장한 범위를 따른다.
+[#297 본문](https://github.com/jhw7500/claude-config/issues/297),
+[heredoc 후속 사례](https://github.com/jhw7500/claude-config/issues/297#issuecomment-7697998906),
+[이관된 16개 사례](https://github.com/jhw7500/claude-config/issues/297#issuecomment-7699531164)
+
+## 기준 커밋의 판정 경로
+
+1. `_Parser._parse_group`은 일반 단어를 읽은 뒤 괄호 문맥의 `case`를 거부한다.
+   `_parse_redirection`은 피연산자와 heredoc 구분자를 별도로 읽는다.
+   `_parse_heredoc_body`는 본문을 큰따옴표와 유사한 확장 문맥으로 읽고,
+   `_scan_parsed_context`가 발견한 중첩 실행을 검사한다.
+   [정규 파서](https://github.com/jhw7500/claude-config/blob/eef9c4a6af322e6ced248514854f63b93f555e9e/hooks/pre_pr_tribunal/shell_scan.py#L405),
+   [리다이렉션 읽기](https://github.com/jhw7500/claude-config/blob/eef9c4a6af322e6ced248514854f63b93f555e9e/hooks/pre_pr_tribunal/shell_scan.py#L814),
+   [본문 및 중첩 검사](https://github.com/jhw7500/claude-config/blob/eef9c4a6af322e6ced248514854f63b93f555e9e/hooks/pre_pr_tribunal/shell_scan.py#L910)
+2. 일부 파싱 실패나 크기 제한 초과 시 `_has_unquoted_candidate_hint`가
+   `_StreamingHint`를 사용한다. `_finish_word`에서 리다이렉션 피연산자를 처리하는
+   분기가 `case` 검사보다 먼저 끝난다. heredoc 힌트는 첫 치환 이후 본문을 일반
+   명령처럼 다시 읽는다. 이때 본문 문맥이 사라진다는 문제가 #297 댓글에 기록됐다.
+   [실패 분기](https://github.com/jhw7500/claude-config/blob/eef9c4a6af322e6ced248514854f63b93f555e9e/hooks/pre_pr_tribunal/shell_scan.py#L302),
+   [힌트 단어 처리](https://github.com/jhw7500/claude-config/blob/eef9c4a6af322e6ced248514854f63b93f555e9e/hooks/pre_pr_tribunal/shell_scan.py#L3070),
+   [힌트 본문 처리](https://github.com/jhw7500/claude-config/blob/eef9c4a6af322e6ced248514854f63b93f555e9e/hooks/pre_pr_tribunal/shell_scan.py#L3490)
+3. `scan_pr_create`는 현재 스캐너와 고정된 `shell_scan_floor.py`의 결과를 합친다.
+   두 판정이 모두 돌아온 경우 일치하는 `NO_MATCH`와 `PR_CREATE`만 유지하고,
+   불일치나 불확실한 후보를 거부한다. 스캐너 한쪽의 예외에는 다른 쪽 결과를 사용한다.
+   최초 탐지까지 예외가 전파되면 현재 게이트는 `NOT_PR_CREATE`를 반환한다.
+   게이트는 후보 탐지 뒤 승인 증거의 base를 넣어 다시 검사한다. `UNSAFE_PR_CONTEXT`의 제한된 `cd` 재검사도 이 계약에 포함된다.
+   [floor 합성](https://github.com/jhw7500/claude-config/blob/eef9c4a6af322e6ced248514854f63b93f555e9e/hooks/pre_pr_tribunal/shell_scan.py#L269),
+   [base 결합](https://github.com/jhw7500/claude-config/blob/eef9c4a6af322e6ced248514854f63b93f555e9e/hooks/pre_pr_tribunal/gate.py#L256),
+   [게이트 진입점](https://github.com/jhw7500/claude-config/blob/eef9c4a6af322e6ced248514854f63b93f555e9e/hooks/pre_pr_tribunal/gate.py#L363)
+
+## 구문과 문맥별 판정
+
+`Data`는 해당 구간이 데이터를 전달한다는 판정이다. 입력 전체를 `NO_MATCH`로
+판정하려면 관련 실행 영역의 검사도 끝나야 한다. `Scan`은 그 영역을 검사한다는 뜻이다.
+경계나 실행 여부가 확인되지 않으면 `Deny`를 적용한다. 직접 후보는 대상과 승인
+증거를 검증하는 기존 게이트를 통과해야 한다.
+
+| Syntax | Context | Main scanner | Limit or hint path |
+| --- | --- | --- | --- |
+| Direct PR creation | One supported top-level command | Existing gate checks | Deny if not fully parsed |
+| Unquoted literal `case` | Command word or argument inside an ancestor closed by `)` | Deny | Deny, including overflow |
+| Unquoted literal `case` | Redirect operand, here-string word or heredoc delimiter in the same group | Deny before consuming the operand | Deny before skipping the operand |
+| Quoted or escaped `case` | Proven data word, including a redirect operand | Data, scan embedded expansion | Same if the role is proven |
+| Top-level `case` | No ancestor with an uncertain group boundary | Keep prior command and data handling | Keep prior handling if fully inspected |
+| Command or process substitution | Word, redirect operand or group | Scan each child in its own context | Scan each child, deny on lost context |
+| Legacy backquote substitution | Command, quoted word or arithmetic context | Resolve the outer boundary before scanning the child | Apply the same boundary rule |
+| Here-string or pipe | Data consumer or interpreter input | Scan expansions and classify the consumer | Deny if interpreter input is unresolved |
+| Quoted heredoc delimiter | Body supplied to a data consumer | Data with no shell expansion | Data after delimiter and consumer checks |
+| Unquoted heredoc delimiter | Body that Bash expands before redirecting | Scan every active substitution | Scan every active substitution in body context |
+| Heredoc in compound input | Delimiter, pending body or group boundary is uncertain | Deny | Deny |
+| Dynamic expansion | Command or launcher argument affects execution | Scan, deny on unresolved executable | Same with bounded inspection |
+| Arithmetic expansion | Nested command-bearing expansion | Scan, deny on unknown boundaries | Preserve nested command context or deny |
+| Shell function | Command or interpreter resolution can change | Deny on unresolved resolution | Deny on unresolved resolution |
+| File descriptor | Connected input may be interpreted as code | Resolve consumer and input source, or deny | Same with bounded inspection |
+| Execution environment | Startup, command resolution or input can change | Deny on unresolved execution state | Deny on unresolved execution state |
+
+`case`는 역할을 소비하기 전에 검사할 대상으로 둔다. GNU 문서는 예약어 인식을
+인용 여부와 구문 위치에 연결한다. #297은 Bash가 리다이렉션 근처에서 경계를 다르게
+읽는 사례를 기록했다. 따라서 스캐너가 붙인 피연산자 역할만으로 괄호 안의
+인용되지 않은 `case`를 안전하다고 판단할 수 없다. 그룹 밖 `case`, 인용된
+단어, 정상적인 리다이렉션은 기존 대조 동작을 기준으로 삼는다. 괄호 안에서
+일반 파일 이름으로 `case`를 쓰는 명령도 새 규칙에 걸릴 수 있으므로 차단 변화를
+말뭉치에서 확인한다.
+[GNU Bash 예약어](https://www.gnu.org/software/bash/manual/bash.pdf#page=15),
+[#297의 경계 기록](https://github.com/jhw7500/claude-config/issues/297)
+
+백틱 치환은 외부 경계를 먼저 확정해야 한다. Bash의 백틱 이스케이프 규칙을
+적용할 때는 내부 명령의 인용 상태보다 외부 종료자 검사를 먼저 한다.
+외부 경계를 확정한 뒤 내부 명령의 따옴표와 단어 역할을 해석한다. 두 계층의
+경계가 확정되지 않으면 거부한다. 일반 백틱 치환은 경계를 확정한 뒤 기존 기준으로 검사한다.
+[GNU Bash 명령 치환](https://www.gnu.org/software/bash/manual/bash.pdf#page=42)
+
+heredoc은 구분자 인용과 본문 입력 소비자를 함께 기록한다. 인용된 구분자는
+셸의 본문 확장을 막는다. 인용되지 않은 본문에서는 일반 작은따옴표와 주석처럼
+보이는 텍스트가 본문 데이터다. 이 문자들 앞뒤의 활성 치환을 모두 검사한다.
+셸이나 `source`가 입력을
+코드로 읽을 수 있는 경우에는 별도로 입력 흐름을 확인한다. 보류된 구분자나
+치환을 끝까지 확인할 수 없으면 불확실한 입력으로 거부한다.
+[GNU Bash heredoc](https://www.gnu.org/software/bash/manual/bash.pdf#page=50),
+[힌트 경로 보고](https://github.com/jhw7500/claude-config/issues/297#issuecomment-7697998906)
+
+### 이관된 16개 사례의 적용 문맥
+
+행 번호는 이관 댓글 표의 사례 순서다. 각 행은 회귀 검증에서 확인할 실행 문맥을
+가리킨다.
+
+| Comment row | Family | Context to decide |
+| ---: | --- | --- |
+| 1 | Word splitting | Parameter expansion and field separators in word formation |
+| 2 | Word splitting | Variable expansion and field separators at command selection |
+| 3 | Arithmetic substitution | Active command substitution in an arithmetic expression |
+| 4 | Arithmetic substitution | Active command substitution in an array subscript |
+| 5 | Function and command resolution | Function definition and command name from parameter expansion |
+| 6 | Function and command resolution | Function definition and dynamically produced command words |
+| 7 | Function and command resolution | Function definition, variable command name and fallback |
+| 8 | Shell input | Here-string feeding an interpreter whose name is dynamic |
+| 9 | Shell input | Output of a data-producing command piped to a shell |
+| 10 | Shell input | Here-string and a wrapper that changes interpreter resolution |
+| 11 | Shell input | Shell option and an explicit descriptor-backed script operand |
+| 12 | Shell input | Sourced input from a descriptor-backed operand |
+| 13 | Shell input | Pipeline source and consumer after command normalization |
+| 14 | Execution environment | Prompt expansion under shell startup options |
+| 15 | Execution environment | Imported function and command resolution |
+| 16 | Execution environment | Dynamic startup environment and descriptor-backed input |
+
+셸 입력 분류는 파일 디스크립터, 명령 인자, 파이프의 실제 소비 경로에 연결한다.
+환경과 입력이 함께 관여하는 16번은 두 문맥을 함께 판정한다. 위 판정은 구현 목표다.
+[이관 댓글](https://github.com/jhw7500/claude-config/issues/297#issuecomment-7699531164)
+
+## 구현 방향
+
+문맥에 따라 적용되는 판정 규칙을 공통으로 둔다. 정규 파서는 단어와 중첩 노드를
+기존 방식으로 만든다. 힌트는 제한된 상태만 유지하되 같은 규칙을 단어를 소비하거나
+프레임을 닫기 전에 호출한다. 판정에 필요한 단어 역할과 경계가 공통화 범위다.
+공통 규칙의 호출 지점과 판정 결과를 문맥별로 검증한다.
+
+- `case` 규칙은 정규 파서의 일반 단어와 리다이렉션 단어, 힌트의 일반 단어와
+  피연산자 분기에서 적용한다. 인용 상태, 단어 역할, 상위 그룹 경계를 보존한다.
+  힌트에서 프레임 한도를 넘으면 경계를 잃은 상태를 명시한다.
+- 백틱 경계 규칙은 일반 단어, 큰따옴표, 산술 안에서 치환을 열 때 적용한다.
+  백틱 프레임을 읽는 중에는 외부 종료자를 내부 인용 상태보다 먼저 처리한다.
+  heredoc 힌트는 구분자까지 본문을 읽는 동안 확장 문맥을 유지하고, 각 치환의
+  실행 영역만 자식 문맥에서 검사한다.
+- 이번 범위의 문맥 손실은 `UNMODELED_EXPANSION` 사유의 `AMBIGUOUS_CANDIDATE`로
+  전달한다. 예산 고갈로 실행 영역을 끝까지 확인하지 못하면 해당 제한 사유로
+  거부한다. `cd` 재검사는 기존 `UNSAFE_PR_CONTEXT`에서만 허용한다. 기존 거부 사유와
+  우선순위, floor 고정본과 예외 시 처리, 직접 후보의 base·대상 검증을 유지한다.
+  크기, 토큰, 깊이, 대기 본문 한도도 검증 범위에 둔다.
+- 실행 환경이나 입력 소비자를 정적으로 확인할 수 없는 이관 사례에는
+  문맥을 알 수 없다는 판정을 사용한다. 엄밀한 판단에 Bash 옵션이나 세션 상태가
+  필요한 곳도 같은 기준을 적용한다. 예외를 좁히려면 해당 문맥의 판정 근거를 갖춘다.
+
+## 검증 기준
+
+1. 쉘 실행이 없는 구문 검사에서 정규 경로와 제한에 따른 힌트 경로를 각각 확인한다.
+   각 문맥의 판정은 base 미지정, base 지정, 게이트 진입점에 걸쳐 대조한다.
+   분류 단위에서는 불필요한 실행문 없이 역할, 인용 상태, 중첩 구조를 검사할 수 있다.
+2. 제한의 바로 아래와 경계, 초과 입력 및 큐 포화에서 검사 완결 여부를 확인한다.
+   여러 활성 치환 사이에 일반 작은따옴표나 주석처럼 보이는 본문이 있는 경우,
+   인용 구분자, 탭 제거, 줄 연속, 그룹 경계에서 본문 해석과 순서를 확인한다.
+   백틱에서는 내부 인용과 외부 종료자 판정 순서를 확인한다.
+3. 그룹 밖 `case`, 인용된 `case`, 데이터 소비자의 heredoc, 일반 백틱 치환,
+   기존의 정상적인 단일 입력을 대조군으로 사용한다. 기준 커밋과 바뀐 판정을 비교해
+   새로 차단되는 정상 명령 수와 대표 문맥을 기록한다. 호스트에서 확인한 Bash는
+   5.1.16이며, 배포 검증에서는 각 어댑터의 실제 Bash와 옵션을 확인한다.
+4. 구문 수용 여부는 정책이나 실행 효과와 별개로 검증한다.
+   `bash -n` 결과는 구문 점검에만 사용하고, 게이트의 허용 근거는 정적 판정과
+   대상 결합 검사에서 얻는다.
+   [GNU Bash 셸 처리 순서](https://www.gnu.org/software/bash/manual/bash.pdf#page=11),
+   [GNU Bash의 `-n` 옵션](https://www.gnu.org/software/bash/manual/bash.pdf#page=81)
+
+## 구현 검증
+
+시작 환경의 trace prompt는 명령 위치의 대입과 환경 변경 명령에서 추적한다.
+명령을 읽은 순서대로 환경을 갱신해 뒤에 나오는 중첩 문맥에 전달하고, 중첩
+문맥이 끝나면 부모의 환경을 복원한다. heredoc 본문은 구분자를 읽은 시점의
+파이프 입력과 환경을 상속한다. 힌트에서 `env`의 분할 문자열은 명령 끝까지
+리다이렉션을 읽은 뒤 입력과 환경을 대기열에 함께 넘긴다.
+상대 `dev`·`proc` 경로는 로컬 경로로 취급한다. 상위 디렉터리 이동을 거쳐
+장치 경로에 닿을 수 있는 상대 경로는 입력 공급이 확인된 경우에 보수적으로 판정한다.
+
+구문·문맥 회귀 테스트는 정규 검사, 제한 시 힌트 검사, 공개 게이트의 결과를
+대조한다. 이관된 다섯 부류의 16개 행은 구문 역할을 나타내는 무해한 입력으로
+검사한다. 정적 분석으로 base 미지정과 base 지정 결과를 모두 확인한다.
+[스캐너 회귀 테스트](../../../tests/pre_pr_tribunal/test_shell_scan.py)
+
+`eef9c4a`의 기존 정상 입력 87개를 두 base 모드에서 비교했다.
+174개 판정에서 새 차단이나 판정 변화가 없었다. 이 비교는 기존 테스트에서
+고른 정상 입력을 대상으로 한다.

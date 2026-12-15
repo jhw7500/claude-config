@@ -1,6 +1,6 @@
 """Bounded, non-executing recognition of direct ``gh pr create`` commands."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 import posixpath
 import re
@@ -92,10 +92,18 @@ class ScanFailure(Exception):
         self.code = code
 
 
+@dataclass(frozen=True)
+class _ShellEnvironment:
+    startup_file_unknown: bool = False
+    trace_prompt_set: bool = False
+
+
 @dataclass
 class _Budget:
     count: int = 0
     limited: bool = True
+    has_function_definition: bool = False
+    environment: _ShellEnvironment = _ShellEnvironment()
 
     def take(self) -> None:
         self.count += 1
@@ -120,6 +128,7 @@ class _Word:
     heredoc_body: list["_Context"] = field(default_factory=list)
     # An unquoted brace group opened in the word and did not close in it.
     split_brace: bool = False
+    unquoted_parameter: bool = False
 
 
 @dataclass
@@ -131,6 +140,7 @@ class _Token:
     word: _Word | None = None
     role: str = "NORMAL"
     nested: "_Context | None" = None
+    descriptor: str | None = None
 
 
 @dataclass
@@ -306,12 +316,11 @@ def _scan_own(command: str, *, expected_base: str | None = None) -> ScanResult:
         not isinstance(expected_base, str) or not expected_base
     ):
         return ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "TARGET_BINDING")
-    _bash_env_named[0] = _names_bash_env(command)
-    if len(command.encode("utf-8", "surrogatepass")) > MAX_COMMAND_BYTES:
-        candidate_hint = _has_unquoted_candidate_hint(command)
-        kind = ScanKind.AMBIGUOUS_CANDIDATE if candidate_hint else ScanKind.NO_MATCH
-        return ScanResult(kind, "COMMAND_LIMIT")
     try:
+        if len(command.encode("utf-8", "surrogatepass")) > MAX_COMMAND_BYTES:
+            candidate_hint = _has_unquoted_candidate_hint(command)
+            kind = ScanKind.AMBIGUOUS_CANDIDATE if candidate_hint else ScanKind.NO_MATCH
+            return ScanResult(kind, "COMMAND_LIMIT")
         return _scan_context(command, depth=0, expected_base=expected_base)
     except (RecursionError, ScanFailure) as error:
         code = "RECURSION_LIMIT" if isinstance(error, RecursionError) else error.code
@@ -387,6 +396,35 @@ def _dollar_region_end(command: str, index: int, *, quoted: bool) -> int | None:
     ):
         raise ScanFailure("UNMODELED_EXPANSION")
     return closing + 1
+
+
+_BACKQUOTE_BOUNDARY = re.compile(r"\\[\\$`]|`")
+_FUNCTION_HEADER = re.compile(
+    r"(?:[A-Za-z_][\w.-]*[ \t]*\([ \t]*\)|"
+    r"function[ \t]+[A-Za-z_][\w.-]*(?:[ \t]*\([ \t]*\))?)(?=[ \t\n]*[({])",
+    re.ASCII,
+)
+_ARITHMETIC_LITERAL = re.compile(r"\[[0-9]+\]")
+_ARITHMETIC_BOUNDARY = re.compile(r"""[()[\]$`\\]""")
+
+
+def _arithmetic_literal_end(command: str, start: int) -> int:
+    char = command[start]
+    if char == "[":
+        match = _ARITHMETIC_LITERAL.match(command, start)
+        if match is not None:
+            return match.end()
+    else:
+        end = command.find(char, start + 1)
+        if end >= 0 and _ARITHMETIC_BOUNDARY.search(command, start + 1, end) is None:
+            return end + 1
+    # Arithmetic expansion can evaluate array subscripts and expand tokens
+    # within quotes. Treat those boundaries as unknown when we cannot model them.
+    raise ScanFailure("UNMODELED_EXPANSION")
+
+
+def _unquoted_case(text: str, *, quoted: bool, dynamic: bool) -> bool:
+    return text == "case" and not quoted and not dynamic
 
 
 def _ends_with_line_continuation(line: str) -> bool:
@@ -474,7 +512,7 @@ class _Parser:
                     word.nested.extend(self._parse_arithmetic(depth))
                     self._add(
                         context,
-                        _Token("WORD", start, self.index, word=word),
+                        _Token("WORD", start, self.index, word=word, role="ARITHMETIC"),
                     )
                     continue
                 if context.tokens and context.tokens[-1].kind not in {"OP", "NESTED"}:
@@ -508,16 +546,12 @@ class _Parser:
                 self._add(context, _Token("OP", start, self.index, operator))
                 continue
 
-            word, start, end = self._parse_word(depth, terminator)
             if (
-                not self.tolerant
-                and word.text == "case"
-                and not word.quoted
-                and not word.dynamic
-                and any(group == ")" for group, _ in self.groups)
+                (not context.tokens or context.tokens[-1].kind == "OP")
+                and _FUNCTION_HEADER.match(self.command, self.index) is not None
             ):
-                # A case pattern's `)` would end the group here, not in bash.
-                raise ScanFailure("UNMODELED_EXPANSION")
+                self.budget.has_function_definition = True
+            word, start, end = self._parse_word(depth, terminator)
             self._add(context, _Token("WORD", start, end, word=word))
 
         if heredocs and not self.tolerant:
@@ -533,6 +567,7 @@ class _Parser:
         pieces: list[str] = []
         word = _Word("")
         assignment_prefix_valid = True
+        literal_escape = False
         groups = 0
         while self.index < self.length:
             char = self.command[self.index]
@@ -549,6 +584,7 @@ class _Parser:
                 escaped = self.command[self.index + 1]
                 self.index += 2
                 if escaped != "\n":
+                    literal_escape = True
                     if not word.assignment:
                         assignment_prefix_valid = False
                     pieces.append(escaped)
@@ -598,13 +634,13 @@ class _Parser:
                 if not word.assignment:
                     assignment_prefix_valid = False
                 word.dynamic = True
-                self.index += 1
-                word.nested.append(self.parse(depth + 1, "`"))
+                word.nested.append(self._parse_backquote(depth))
                 continue
             if char == "$":
                 if not word.assignment:
                     assignment_prefix_valid = False
                 word.dynamic = True
+                word.unquoted_parameter = True
                 end = _dollar_region_end(self.command, self.index, quoted=False)
                 if end is not None:
                     word.shell_expansion = True
@@ -629,9 +665,43 @@ class _Parser:
             pieces.append(char)
             self.index += 1
         word.text = "".join(pieces)
+        if (
+            not self.tolerant
+            and _unquoted_case(
+                word.text, quoted=word.quoted or literal_escape, dynamic=word.dynamic
+            )
+            and any(group == ")" for group, _ in self.groups)
+        ):
+            # A case pattern can change which parenthesis closes the group.
+            raise ScanFailure("UNMODELED_EXPANSION")
         # A lone `{` is a reserved word.
         word.split_brace = groups > 0 and word.text != "{"
         return word, start, self.index
+
+    def _parse_backquote(self, depth: int, *, allow_unclosed: bool = False) -> _Context:
+        start = self.index + 1
+        boundary = _BACKQUOTE_BOUNDARY.search(self.command, start)
+        if boundary is None:
+            if not allow_unclosed:
+                raise ScanFailure("PARSE_ERROR")
+            end = self.length
+            next_index = end
+        elif boundary[0] != "`":
+            # Legacy escapes can alter the command before its own lexer sees it.
+            raise ScanFailure("UNMODELED_EXPANSION")
+        else:
+            end = boundary.start()
+            next_index = boundary.end()
+        parser = _Parser(self.command[start:end], self.budget, tolerant=self.tolerant)
+        parser.groups = [*self.groups, ("`", [])]
+        self.index = next_index
+        # The outer delimiter applies even if it cuts off an inner quoted word.
+        try:
+            return parser.parse(depth + 1)
+        except ScanFailure as error:
+            if error.code == "PARSE_ERROR":
+                raise ScanFailure("UNMODELED_EXPANSION") from error
+            raise
 
     def _parse_ansi_c_quoted(self, word: _Word, pieces: list[str]) -> None:
         self.index += 2
@@ -730,8 +800,7 @@ class _Parser:
                 continue
             if char == "`":
                 word.dynamic = True
-                self.index += 1
-                word.nested.append(self.parse(depth + 1, "`"))
+                word.nested.append(self._parse_backquote(depth))
                 continue
             if char == "$":
                 word.dynamic = True
@@ -758,20 +827,8 @@ class _Parser:
             if char == "\\":
                 self.index += min(2, self.length - self.index)
                 continue
-            if char == "'":
-                closing = self.command.find("'", self.index + 1)
-                if closing < 0:
-                    self.index = self.length
-                    if not self.tolerant:
-                        raise ScanFailure("PARSE_ERROR")
-                    return nested
-                self.index = closing + 1
-                continue
-            if char == '"':
-                self.index += 1
-                quoted = _Word("")
-                self._parse_double_quoted(quoted, [], depth)
-                nested.extend(quoted.nested)
+            if char in {"'", '"', "["}:
+                self.index = _arithmetic_literal_end(self.command, self.index)
                 continue
             if char == "$" and self.command.startswith("$((", self.index):
                 opens.append(parentheses)
@@ -783,8 +840,7 @@ class _Parser:
                 nested.append(self.parse(depth + 1, ")"))
                 continue
             if char == "`":
-                self.index += 1
-                nested.append(self.parse(depth + 1, "`"))
+                nested.append(self._parse_backquote(depth))
                 continue
             if char == "$":
                 end = _dollar_region_end(self.command, self.index, quoted=False)
@@ -820,16 +876,19 @@ class _Parser:
         terminator: str | None,
     ) -> None:
         start = self.index
+        descriptor = None
         if (
             context.tokens
             and context.tokens[-1].kind == "WORD"
             and context.tokens[-1].end == start
             and context.tokens[-1].word is not None
-            and not context.tokens[-1].word.quoted
-            and context.tokens[-1].word.text.isdigit()
+            and context.tokens[-1].role == "NORMAL"
         ):
-            context.tokens.pop()
-            self.budget.refund()
+            spelling = self.command[context.tokens[-1].start:start].replace("\\\n", "")
+            if spelling.isascii() and spelling.isdigit():
+                descriptor = spelling.lstrip("0") or "0"
+                context.tokens.pop()
+                self.budget.refund()
         self.index += len(operator)
         # bash ends a backtick substitution at its first backtick, even one
         # inside a heredoc body, so a heredoc inside backticks is refused.
@@ -837,7 +896,9 @@ class _Parser:
             group_terminator == "`" for group_terminator, _ in self.groups
         ):
             raise ScanFailure("UNMODELED_EXPANSION")
-        self._add(context, _Token("REDIR", start, self.index, operator))
+        self._add(
+            context, _Token("REDIR", start, self.index, operator, descriptor=descriptor)
+        )
         while self.index < self.length and self.command[self.index] in " \t":
             self.index += 1
         if (
@@ -903,16 +964,14 @@ class _Parser:
                     break
                 self.index = newline + 1
             if body_word is not None:
-                body_word.heredoc_body.extend(
-                    self._parse_heredoc_body("".join(body), depth)
-                )
+                parser = _Parser("".join(body), self.budget, tolerant=self.tolerant)
+                body_word.heredoc_body.extend(parser._parse_heredoc_body(depth))
 
-    def _parse_heredoc_body(self, body: str, depth: int) -> list[_Context]:
+    def _parse_heredoc_body(self, depth: int) -> list[_Context]:
         # bash reads the body up to its delimiter line first, then expands it
         # as it would a double-quoted word in which `"` is an ordinary character.
-        parser = _Parser(body, self.budget, tolerant=self.tolerant)
         word = _Word("")
-        parser._parse_double_quoted(word, [], depth, heredoc=True)
+        self._parse_double_quoted(word, [], depth, heredoc=True)
         return word.nested
 
     def _operator(self) -> str | None:
@@ -939,63 +998,76 @@ class _Parser:
 def _scan_context(
     command: str, depth: int, expected_base: str | None = None
 ) -> ScanResult:
-    budget = _Budget()
+    budget = _Budget(environment=_shell_environment(command))
     context = _Parser(command, budget).parse(depth)
-    if _scan_parsed_context(context, budget, expected_base):
+    if _scan_parsed_context(context, budget, expected_base, inherited_stdin=False):
         return ScanResult(ScanKind.PR_CREATE)
+    if budget.has_function_definition and _has_unquoted_candidate_hint(command):
+        raise ScanFailure("UNMODELED_EXPANSION")
     return ScanResult(ScanKind.NO_MATCH)
 
 
 def _scan_parsed_context(
-    context: _Context, budget: _Budget, expected_base: str | None = None
+    context: _Context,
+    budget: _Budget,
+    expected_base: str | None = None,
+    *,
+    inherited_stdin: bool,
 ) -> bool:
     has_nested_execution = False
-    for token in context.tokens:
-        if token.kind == "NESTED" and token.nested is not None:
-            has_nested_execution = True
-            if _scan_parsed_context(token.nested, budget, expected_base):
-                raise ScanFailure("UNSAFE_PR_CONTEXT")
-        if token.kind == "WORD" and token.word is not None and token.role != "HEREDOC":
-            if token.word.nested:
-                has_nested_execution = True
-            for nested in token.word.nested:
-                if _scan_parsed_context(nested, budget, expected_base):
-                    raise ScanFailure("UNSAFE_PR_CONTEXT")
-        if token.kind == "WORD" and token.word is not None and token.word.heredoc_body:
-            has_nested_execution = True
-            for nested in token.word.heredoc_body:
-                if _scan_parsed_context(nested, budget, expected_base):
-                    raise ScanFailure("UNSAFE_PR_CONTEXT")
-
-    segments: list[list[_Token]] = []
-    piped_segments: list[bool] = []
+    segment_count = 0
     segment: list[_Token] = []
     piped = False
-    for token in context.tokens + [_Token("OP", -1, -1, ";")]:
-        if token.kind in {"OP", "NESTED"}:
+    candidate: list[_Token] | None = None
+    first_segment_error: RecursionError | ScanFailure | None = None
+    environment = budget.environment
+    try:
+        for token in context.tokens + [_Token("OP", -1, -1, ";")]:
+            fed = inherited_stdin or piped
+            if token.kind == "NESTED" and token.nested is not None:
+                children = (token.nested,)
+            elif token.kind == "WORD" and token.word is not None:
+                children = (
+                    token.word.heredoc_body if token.role == "HEREDOC" else token.word.nested
+                )
+            else:
+                children = ()
+            for child in children:
+                has_nested_execution = True
+                if _scan_parsed_context(child, budget, expected_base, inherited_stdin=fed):
+                    raise ScanFailure("UNSAFE_PR_CONTEXT")
+
+            if token.kind not in {"OP", "NESTED"}:
+                segment.append(token)
+                continue
             if segment:
-                segments.append(segment)
-                piped_segments.append(piped)
+                # Inspect completed commands in order so later children see their
+                # environment. Preserve the earlier priority of nested refusals.
+                segment_count += 1
+                try:
+                    if _scan_simple_command(
+                        segment, context.depth, budget, expected_base, piped=fed
+                    ):
+                        if candidate is not None:
+                            raise ScanFailure("UNSAFE_PR_CONTEXT")
+                        candidate = segment
+                except (RecursionError, ScanFailure) as error:
+                    if first_segment_error is None:
+                        first_segment_error = error
+                segment = []
                 piped = token.kind == "OP" and token.value == "|"
             elif not (piped and token.kind == "OP" and token.value in {"&", "\n"}):
-                # `|&` and a line break right after `|` keep the pipe open.
+                # A pipe survives the stderr operator and a following line break.
                 piped = token.kind == "OP" and token.value == "|"
-            segment = []
-        else:
-            segment.append(token)
+    finally:
+        budget.environment = environment
 
-    candidate: list[_Token] | None = None
-    for segment, piped in zip(segments, piped_segments):
-        if _scan_simple_command(
-            segment, context.depth, budget, expected_base, piped=piped
-        ):
-            if candidate is not None:
-                raise ScanFailure("UNSAFE_PR_CONTEXT")
-            candidate = segment
+    if first_segment_error is not None:
+        raise first_segment_error
     if candidate is not None:
         if (
             has_nested_execution
-            or len(segments) != 1
+            or segment_count != 1
             or any(token.kind == "REDIR" for token in candidate)
             or any(
                 token.kind == "WORD"
@@ -1024,6 +1096,8 @@ def _scan_simple_command(
     ]
     if not words:
         return False
+    fed = piped or _redirects_stdin(tokens)
+    trace_prompt_set = budget.environment.trace_prompt_set
     # Bash turns a brace word into one word per alternative before the command
     # runs, so an alternative can land in any role, an option's value or a
     # script. Modeling that kept missing forms, so a command with a brace word
@@ -1053,6 +1127,7 @@ def _scan_simple_command(
         while index < len(words) and _is_assignment(words[index]):
             assignment = words[index]
             assignment_count += 1
+            trace_prompt_set = trace_prompt_set or _sets_trace_prompt(assignment.text)
             trusted_git_path = _is_trusted_git_path_assignment(assignment)
             if trusted_git_path:
                 trusted_git_path_assignments += 1
@@ -1098,6 +1173,10 @@ def _scan_simple_command(
             ):
                 code = "ANSI_C_QUOTE" if executable.ansi_c else "DYNAMIC_PR_ARGUMENT"
                 raise ScanFailure(code)
+            if executable.unquoted_parameter:
+                raise ScanFailure("DYNAMIC_PR_ARGUMENT")
+            if fed:
+                raise ScanFailure("SHELL_STDIN_SCRIPT")
             return False
         name = _basename(executable.text)
         if not executable.quoted and name in _SHELL_CONTROL_PREFIXES:
@@ -1142,13 +1221,22 @@ def _scan_simple_command(
             continue
         if name == "env":
             execution_wrapper = True
-            index = _skip_env(
-                words,
-                start,
-                depth=depth,
-                budget=budget,
-                expected_base=expected_base,
-                enforce_target_binding=expected_base is not None,
+            environment = budget.environment
+            try:
+                budget.environment = replace(environment, trace_prompt_set=trace_prompt_set)
+                index = _skip_env(
+                    words,
+                    start,
+                    depth=depth,
+                    budget=budget,
+                    inherited_stdin=fed,
+                    expected_base=expected_base,
+                    enforce_target_binding=expected_base is not None,
+                )
+            finally:
+                budget.environment = environment
+            trace_prompt_set = trace_prompt_set or any(
+                _sets_trace_prompt(word.text) for word in words[start:index]
             )
             consumed.append((start, index))
             continue
@@ -1162,6 +1250,10 @@ def _scan_simple_command(
 
     _reject_launcher_values(words, consumed)
     if index >= len(words):
+        if fed and execution_wrapper and any(
+            word.dynamic or word.shell_expansion for word in words
+        ):
+            raise ScanFailure("SHELL_STDIN_SCRIPT")
         return False
     executable = words[index]
     arguments = words[index + 1 :]
@@ -1171,10 +1263,14 @@ def _scan_simple_command(
         ):
             code = "ANSI_C_QUOTE" if executable.ansi_c else "DYNAMIC_PR_ARGUMENT"
             raise ScanFailure(code)
+        if executable.unquoted_parameter:
+            raise ScanFailure("DYNAMIC_PR_ARGUMENT")
+        if fed:
+            raise ScanFailure("SHELL_STDIN_SCRIPT")
         return False
     name = _basename(executable.text)
     if name == "gh":
-        matched = _scan_gh(arguments, expected_base=expected_base)
+        matched = _scan_gh(arguments, expected_base=expected_base, resolved=True)
         if matched and (
             coproc_context or control_context or unsafe_wrapper_context
         ):
@@ -1195,13 +1291,13 @@ def _scan_simple_command(
         ):
             raise ScanFailure("EXECUTABLE_UNTRUSTED")
         return matched
+    if name in _ENVIRONMENT_WRITERS and any(
+        word.text == "PS4" or _sets_trace_prompt(word.text) for word in arguments
+    ):
+        budget.environment = replace(budget.environment, trace_prompt_set=True)
     if name == "eval":
-        _scan_eval(arguments, depth, budget)
+        _scan_eval(arguments, depth, budget, inherited_stdin=fed)
         return False
-    # The command visibly feeds this command's stdin: a pipe, a here-string, a
-    # heredoc or any input redirection but one from /dev/null (the parser drops
-    # fd numbers).
-    fed = piped or _redirects_stdin(tokens)
     modeled_shell = name in _MODELED_SHELLS
     if name in _MULTI_CALL_BINARIES and arguments:
         applet = arguments[0]
@@ -1214,9 +1310,9 @@ def _scan_simple_command(
     if name in _SOURCE_COMMANDS and _source_reads_stdin(arguments, fed):
         raise ScanFailure("SHELL_STDIN_SCRIPT")
     if name in _SHELLS:
-        if fed and _bash_env_named[0]:
+        if fed and budget.environment.startup_file_unknown:
             raise ScanFailure("SHELL_STDIN_SCRIPT")
-        if _shell_reads_stdin(arguments, fed):
+        if _shell_reads_stdin(arguments, fed, trace_prompt_set=trace_prompt_set):
             raise ScanFailure("SHELL_STDIN_SCRIPT")
         if not modeled_shell:
             # Its options are not modeled here, so its words are judged as any
@@ -1233,11 +1329,21 @@ def _scan_simple_command(
             if not script.ansi_c and _has_unquoted_candidate_hint(script.text):
                 raise ScanFailure("DYNAMIC_SHELL_SCRIPT")
             _reject_launched_pr_create(positional)
+            if fed:
+                raise ScanFailure("SHELL_STDIN_SCRIPT")
             return False
         if not script.dynamic and not script.nested:
             parser = _Parser(script.text, budget)
             nested = parser.parse(depth + 1)
-            matched = _scan_parsed_context(nested, budget, None)
+            descriptor_argument = any(_is_device_path(word.text) for word in positional)
+            environment = budget.environment
+            budget.environment = replace(environment, trace_prompt_set=trace_prompt_set)
+            try:
+                matched = _scan_parsed_context(
+                    nested, budget, inherited_stdin=fed or descriptor_argument
+                )
+            finally:
+                budget.environment = environment
             if matched and coproc_context:
                 raise ScanFailure("UNSAFE_PR_CONTEXT")
             if matched and expected_base is not None:
@@ -1254,7 +1360,9 @@ def _scan_simple_command(
     return False
 
 
-def _scan_eval(arguments: list[_Word], depth: int, budget: _Budget) -> None:
+def _scan_eval(
+    arguments: list[_Word], depth: int, budget: _Budget, *, inherited_stdin: bool
+) -> None:
     index = 0
     if (
         arguments
@@ -1276,7 +1384,7 @@ def _scan_eval(arguments: list[_Word], depth: int, budget: _Budget) -> None:
 
     try:
         nested = _Parser(command, budget).parse(depth + 1)
-        matched = _scan_parsed_context(nested, budget, None)
+        matched = _scan_parsed_context(nested, budget, inherited_stdin=inherited_stdin)
     except (RecursionError, ScanFailure) as error:
         code = "RECURSION_LIMIT" if isinstance(error, RecursionError) else error.code
         if code in _ALWAYS_AMBIGUOUS_FAILURES or _has_unquoted_candidate_hint(
@@ -1319,9 +1427,13 @@ def _shell_command_string(arguments: list[_Word]) -> _Word | None:
     return None
 
 
+def _supplies_input(operator: str, descriptor: str | None) -> bool:
+    return operator.startswith("<") or (operator == ">&" and descriptor == "0")
+
+
 def _redirects_stdin(tokens: list[_Token]) -> bool:
     for index, token in enumerate(tokens):
-        if token.kind != "REDIR" or not token.value.startswith("<"):
+        if token.kind != "REDIR" or not _supplies_input(token.value, token.descriptor):
             continue
         target = tokens[index + 1] if index + 1 < len(tokens) else None
         if (
@@ -1338,7 +1450,9 @@ def _redirects_stdin(tokens: list[_Token]) -> bool:
     return False
 
 
-def _shell_reads_stdin(arguments: list[_Word], fed: bool) -> bool:
+def _shell_reads_stdin(
+    arguments: list[_Word], fed: bool, *, trace_prompt_set: bool = False
+) -> bool:
     """Whether a shell started with these arguments reads its commands from stdin.
 
     Those commands come from a pipe, a here-string, a heredoc or whatever stdin
@@ -1351,11 +1465,26 @@ def _shell_reads_stdin(arguments: list[_Word], fed: bool) -> bool:
     while index < len(arguments):
         word = arguments[index]
         if word.dynamic or word.shell_expansion:
+            if trace_prompt_set:
+                raise ScanFailure("UNMODELED_EXPANSION")
             return fed
         if word.text in _SHELL_EXIT_OPTIONS:
             return False
-        if _has_stdin_option(word.text):
+        value = arguments[index + 1] if index + 1 < len(arguments) else None
+        option_value = value.text if value is not None else ""
+        if trace_prompt_set and (
+            _has_trace_option(word.text, option_value) or (
+                word.text == "-o" and value is not None and (value.dynamic or value.shell_expansion)
+            )
+        ):
+            raise ScanFailure("UNMODELED_EXPANSION")
+        if _has_stdin_option(word.text) or _shell_option_reads_descriptor(
+            word.text, option_value, fed=fed
+        ):
             return True
+        if word.text in _SHELL_LONG_VALUE_OPTIONS and value is not None and fed:
+            if value.dynamic or value.shell_expansion:
+                return True
         action = _shell_option_action(word.text)
         if action == "script":
             return False
@@ -1369,7 +1498,7 @@ def _shell_reads_stdin(arguments: list[_Word], fed: bool) -> bool:
     operand = arguments[index]
     if operand.dynamic or operand.shell_expansion:
         return fed
-    if _is_device_path(operand.text):
+    if _is_device_path(operand.text, fed=fed):
         return True
     return fed and _names_unknown_file(operand.text)
 
@@ -1389,9 +1518,22 @@ def _source_reads_stdin(arguments: list[_Word], fed: bool) -> bool:
     operand = arguments[index]
     if operand.dynamic or operand.shell_expansion:
         return fed
-    if operand.text.startswith("-") or _is_device_path(operand.text):
+    if operand.text.startswith("-") or _is_device_path(operand.text, fed=fed):
         return True
     return fed and _names_unknown_file(operand.text)
+
+
+def _shell_option_reads_descriptor(option: str, operand: str = "", *, fed: bool = False) -> bool:
+    name, separator, value = option.partition("=")
+    return name in _SHELL_LONG_VALUE_OPTIONS and _is_device_path(
+        value if separator else operand, fed=fed
+    )
+
+
+def _has_trace_option(option: str, operand: str = "") -> bool:
+    if option == "-o":
+        return operand == "xtrace"
+    return option.startswith("-") and not option.startswith("--") and "x" in option[1:]
 
 
 def _has_stdin_option(value: str) -> bool:
@@ -1409,23 +1551,24 @@ def _names_unknown_file(text: str) -> bool:
 
     Bash looks a name without a slash up in PATH, which the command may have
     pointed at /dev, and a leading `~` expands to a home directory."""
-    return text.startswith("~") or "/" not in text
+    return text.startswith("~") or "/" not in text or _is_device_path(text, fed=True)
 
 
-def _is_device_path(text: str) -> bool:
-    """Whether an absolute path names a file under /dev or /proc, such as stdin.
-
-    No script lives there, and /dev/null reads as empty. A relative path or a
-    link may lead there too; the scanner cannot tell without the file system,
-    so such a script is judged as a file."""
-    if not text.startswith("/"):
+def _is_device_path(text: str, *, fed: bool = False) -> bool:
+    """Recognize device paths and possible device paths with supplied input."""
+    normalized = posixpath.normpath(text)
+    if normalized.startswith("/"):
+        path = "/" + normalized.lstrip("/")
+    elif fed and normalized.startswith("../"):
+        start = 0
+        while normalized.startswith("../", start):
+            start += 3
+        path = "/" + normalized[start:]
+    else:
         return False
-    normalized = posixpath.normpath("/" + text.lstrip("/"))
-    if normalized == "/dev/null":
+    if path == "/dev/null":
         return False
-    return normalized in {"/dev", "/proc"} or normalized.startswith(
-        ("/dev/", "/proc/")
-    )
+    return path in {"/dev", "/proc"} or path.startswith(("/dev/", "/proc/"))
 
 
 def _shell_option_action(value: str) -> str:
@@ -1714,14 +1857,19 @@ def _skip_env(
     *,
     depth: int,
     budget: _Budget,
+    inherited_stdin: bool,
     expected_base: str | None = None,
     enforce_target_binding: bool = False,
 ) -> int:
     while index < len(words):
         word = words[index]
         value = word.text
+        if _is_exported_function_assignment(value):
+            raise ScanFailure("UNMODELED_EXPANSION")
         assignment_name = _env_assignment_name(word)
         if assignment_name is not None:
+            if assignment_name == "PS4":
+                budget.environment = replace(budget.environment, trace_prompt_set=True)
             if enforce_target_binding and (
                 word.dynamic or word.shell_expansion
             ) and _could_contain_gh_pr_create(words[index + 1 :]):
@@ -1739,7 +1887,15 @@ def _skip_env(
             index += 1
             continue
         if value == "--":
-            return index + 1
+            index += 1
+            while index < len(words):
+                assignment = words[index]
+                if _is_exported_function_assignment(assignment.text):
+                    raise ScanFailure("UNMODELED_EXPANSION")
+                if _env_assignment_name(assignment) is None:
+                    break
+                index += 1
+            return index
         long_option = _env_long_option(value)
         if long_option is not None:
             separator = value.find("=")
@@ -1769,6 +1925,7 @@ def _skip_env(
                     depth,
                     budget,
                     expected_base,
+                    inherited_stdin=inherited_stdin,
                 )
                 return len(words)
             if long_option in _ENV_LONG_VALUE_OPTIONS:
@@ -1816,6 +1973,7 @@ def _skip_env(
                     depth,
                     budget,
                     expected_base,
+                    inherited_stdin=inherited_stdin,
                 )
                 return len(words)
             if option == "C" and _could_contain_gh_pr_create(words[next_index:]):
@@ -1842,6 +2000,8 @@ def _scan_env_split_string(
     depth: int,
     budget: _Budget,
     expected_base: str | None,
+    *,
+    inherited_stdin: bool,
 ) -> None:
     if word.dynamic or word.shell_expansion:
         raise ScanFailure("ENV_SPLIT_STRING")
@@ -1861,7 +2021,9 @@ def _scan_env_split_string(
                 + nested.tokens
                 + [_Token("WORD", -1, -1, word=suffix_word) for suffix_word in suffix],
             )
-        if not _scan_parsed_context(nested, budget, expected_base):
+        if not _scan_parsed_context(
+            nested, budget, expected_base, inherited_stdin=inherited_stdin
+        ):
             return
     except (RecursionError, ScanFailure) as error:
         if isinstance(error, ScanFailure) and error.code == "ENV_SPLIT_STRING":
@@ -1893,13 +2055,17 @@ def _env_short_option(value: str) -> tuple[str, str] | None:
     return "flag", ""
 
 
-def _scan_gh(arguments: list[_Word], expected_base: str | None = None) -> bool:
+def _scan_gh(
+    arguments: list[_Word], expected_base: str | None = None, *, resolved: bool = False
+) -> bool:
     index = 0
     target_override = False
     while index < len(arguments):
         word = arguments[index]
         if word.dynamic or word.shell_expansion:
-            if _suffix_summary(arguments[index:]) & (_PAIR | _REACH_G):
+            if (resolved and word.unquoted_parameter) or _suffix_summary(arguments[index:]) & (
+                _PAIR | _REACH_G
+            ):
                 code = "ANSI_C_QUOTE" if word.ansi_c else "DYNAMIC_PR_ARGUMENT"
                 raise ScanFailure(code)
             return False
@@ -1926,7 +2092,9 @@ def _scan_gh(arguments: list[_Word], expected_base: str | None = None) -> bool:
     while index < len(arguments):
         word = arguments[index]
         if word.dynamic or word.shell_expansion:
-            if _suffix_summary(arguments[index:]) & (_ANY_CREATE | _REACH_R):
+            if (resolved and word.unquoted_parameter) or _suffix_summary(arguments[index:]) & (
+                _ANY_CREATE | _REACH_R
+            ):
                 code = "ANSI_C_QUOTE" if word.ansi_c else "DYNAMIC_PR_ARGUMENT"
                 raise ScanFailure(code)
             return False
@@ -2148,24 +2316,38 @@ def _clear_scan_caches() -> None:
     _suffix_cache.clear()
     _trait_cache.clear()
     _match_steps[0] = 0
-    _bash_env_named[0] = False
 
 
-# Whether the command being scanned names BASH_ENV, the file every
-# non-interactive bash runs first. Set once per scan_pr_create call.
-_bash_env_named = [False]
+_DYNAMIC_EXPORT = re.compile(
+    r"(?:^|[;&|(\n])[ \t]*(?:export|declare|typeset)[ \t]+"
+    r"(?:-[a-zA-Z]+[ \t]+)*[^ \t\n;|&=]*[$`]"
+)
+_ENVIRONMENT_WRITERS = frozenset({"export", "declare", "typeset"})
 
 
-def _names_bash_env(command: str) -> bool:
-    """Whether the command names BASH_ENV, also when quotes or escapes split it.
+def _sets_trace_prompt(text: str) -> bool:
+    return text.startswith(("PS4=", "PS4+="))
 
-    A command that names it and also feeds a shell's stdin, or holds a process
-    substitution, may point it at text the scanner reads as data
-    (`BASH_ENV=/dev/stdin bash -c true <<< '...'`). The ways to set it cannot all
-    be listed, so naming it is enough. A name assembled at run time
-    (`"${n}_ENV"`) stays invisible."""
+
+def _is_exported_function_assignment(value: str) -> bool:
+    if not value.startswith("BASH_FUNC_"):
+        return False
+    name, separator, _ = value.partition("=")
+    return bool(separator and name.endswith("%%"))
+
+
+def _shell_environment(
+    command: str, inherited: _ShellEnvironment = _ShellEnvironment()
+) -> _ShellEnvironment:
     text = command.replace("\\\n", "")
-    return "BASH_ENV" in text.translate({ord(char): None for char in "'\"\\"})
+    text = text.translate({ord(char): None for char in "'\"\\"})
+    return _ShellEnvironment(
+        startup_file_unknown=(
+            inherited.startup_file_unknown or "BASH_ENV" in text
+            or _DYNAMIC_EXPORT.search(text) is not None
+        ),
+        trace_prompt_set=inherited.trace_prompt_set,
+    )
 
 
 @dataclass(frozen=True)
@@ -2628,16 +2810,27 @@ _HINT_FRAME_LIMIT = MAX_RECURSION + 1
 _HINT_CAPTURE_LIMIT = MAX_COMMAND_BYTES
 
 
+@dataclass(frozen=True)
+class _HintHeredoc:
+    delimiter: str
+    strip_tabs: bool
+    expands: bool
+    inherited_stdin: bool
+    environment: _ShellEnvironment
+
+
 @dataclass
 class _HintFrame:
     kind: str = "COMMAND"
     terminator: str | None = None
+    compound: bool = False
     phase: str = "EXEC"
     quote: str | None = None
     chars: list[str] = field(default_factory=list)
     started: bool = False
     quoted: bool = False
     dynamic: bool = False
+    unquoted_parameter: bool = False
     brace: bool = False
     groups: int = 0
     assignment: bool = False
@@ -2645,18 +2838,26 @@ class _HintFrame:
     truncated: bool = False
     skip_operand: str | None = None
     saved_phase: str = "EXEC"
-    # Delimiter, whether `<<-` strips tabs, whether bash expands the body.
-    heredocs: list[tuple[str, bool, bool]] = field(default_factory=list)
+    heredocs: list[_HintHeredoc] = field(default_factory=list)
     arithmetic_depth: int = 0
     # The depth before each `$((` opened (see _Parser._parse_arithmetic).
     arithmetic_opens: list[int] = field(default_factory=lambda: [0])
     # The current command's stdin is visibly fed, and a shell or `source` in it
     # was given a word of unknown value.
     fed: bool = False
+    pipeline_stdin: bool = False
+    inherited_stdin: bool = False
     shell_unknown: bool = False
+    shell_script: str | None = None
+    shell_option: str = ""
+    environment: _ShellEnvironment = _ShellEnvironment()
+    entry_environment: _ShellEnvironment = _ShellEnvironment()
+    trace_prompt_assigned: bool = False
+    writes_environment: bool = False
+    exports_trace_prompt: bool = False
     # The last operator was `|` and no word has followed it yet.
     after_pipe: bool = False
-    # The command's executable is a shell (see _names_bash_env).
+    # Only a shell consumes startup files as part of command launch.
     shell_command: bool = False
     # Progress through `<word that may be gh> [options] pr create` (see
     # _track_launched_gh).
@@ -2668,6 +2869,7 @@ class _HintFrame:
         self.started = False
         self.quoted = False
         self.dynamic = False
+        self.unquoted_parameter = False
         self.brace = False
         self.groups = 0
         self.assignment = False
@@ -2683,6 +2885,12 @@ _HINT_STDIN_SHELL_PHASES = frozenset(
 # Phases where a process substitution would be a shell's or source's script or
 # option value: a /dev/fd path another command writes.
 _HINT_SCRIPT_PHASES = _HINT_STDIN_SHELL_PHASES | {"SOURCE_OPERAND", "MULTI_CALL"}
+_HINT_EXECUTABLE_PHASES = frozenset(
+    {
+        "COMMAND", "COPROC", "COPROC_NAME", "ENV", "ENV_COMMAND", "EXEC",
+        "EXEC_OPTION", "MULTI_CALL", "TIME_OPTION", "WRAPPED_EXEC", "WRAPPER_ARGS",
+    }
+)
 # Phases whose word is a launcher's option value.
 _HINT_VALUE_PHASES = frozenset({"ENV_VALUE", "EXEC_VALUE", "TIME_VALUE"})
 
@@ -2693,49 +2901,65 @@ def _has_glob_character(text: str) -> bool:
 
 @dataclass
 class _HintWork:
-    pending: list[str] = field(default_factory=list)
+    pending: list[tuple[str, bool, _ShellEnvironment]] = field(default_factory=list)
     queued_bytes: int = 0
 
-    def add(self, script: str) -> bool:
-        """Queue a script; False when the queue is full and drops it."""
+    def add(
+        self, script: str, *, inherited_stdin: bool = False,
+        environment: _ShellEnvironment = _ShellEnvironment(),
+    ) -> bool:
+        """Queue a script with the input supplied by its parent command."""
         encoded = len(script.encode("utf-8", "surrogatepass"))
         if (
             len(self.pending) >= MAX_TOKENS
             or self.queued_bytes + encoded > _HINT_CAPTURE_LIMIT
         ):
             return False
-        self.pending.append(script)
+        self.pending.append((script, inherited_stdin, environment))
         self.queued_bytes += encoded
         return True
 
-    def pop(self) -> str:
-        script = self.pending.pop()
+    def pop(self) -> tuple[str, bool, _ShellEnvironment]:
+        script, inherited_stdin, environment = self.pending.pop()
         self.queued_bytes -= len(script.encode("utf-8", "surrogatepass"))
-        return script
+        return script, inherited_stdin, environment
 
 
 class _StreamingHint:
-    """Find a real unquoted command-position ``gh`` without building an AST."""
+    """Find a candidate without building an AST for the entire input."""
 
-    def __init__(self, command: str, work: _HintWork) -> None:
+    def __init__(
+        self, command: str, work: _HintWork, *, inherited_stdin: bool,
+        environment: _ShellEnvironment = _ShellEnvironment(),
+    ) -> None:
         self.command = command
         self.length = len(command)
         self.index = 0
-        self.frames = [_HintFrame()]
+        self.frames = [
+            _HintFrame(
+                inherited_stdin=inherited_stdin,
+                environment=environment,
+                entry_environment=environment,
+            )
+        ]
         self.overflow_depth = 0
         self.overflow = _HintFrame(terminator=")")
         self.overflow_checkpoints: list[tuple[int, _HintFrame]] = []
+        self.lost_context = False
         self.work = work
+        self.has_function_definition = False
 
     def run(self) -> bool:
         while self.index < self.length:
+            if self.lost_context:
+                return True
             frame = self.overflow if self.overflow_depth else self.frames[-1]
             if frame.kind == "ARITHMETIC":
                 if self._scan_arithmetic_char(frame):
                     return True
             elif self._scan_command_char(frame):
                 return True
-        if self.overflow_depth and self._end_command(self.overflow):
+        if self.lost_context or (self.overflow_depth and self._end_command(self.overflow)):
             return True
         return any(self._end_command(frame) for frame in self.frames)
 
@@ -2777,9 +3001,7 @@ class _StreamingHint:
                 return False
             if char == "`":
                 frame.dynamic = True
-                self.index += 1
-                self._push_command("`")
-                return False
+                return self._scan_backquote()
             if char == "$":
                 frame.dynamic = True
                 try:
@@ -2811,6 +3033,14 @@ class _StreamingHint:
         if char == "\\" and self._peek(1) == "\n":
             self.index += 2
             return False
+        if frame.phase == "EXEC" and not frame.started and frame.skip_operand is None:
+            header = _FUNCTION_HEADER.match(self.command, self.index)
+            if header is not None:
+                if self._in_parenthesized_group():
+                    return True
+                self.has_function_definition = True
+                self.index = header.end()
+                return False
         if char == "#" and not frame.started:
             newline = self.command.find("\n", self.index)
             self.index = self.length if newline < 0 else newline
@@ -2835,7 +3065,9 @@ class _StreamingHint:
             return False
         redirection = self._redirection()
         if redirection is not None:
+            descriptor = None
             if self._is_numeric_fd(frame):
+                descriptor = "".join(frame.chars).lstrip("0") or "0"
                 frame.reset_word()
             elif self._finish_word(frame):
                 return True
@@ -2843,13 +3075,13 @@ class _StreamingHint:
                 redirection in {"<", ">"} and self._peek(len(redirection)) == "("
             )
             if process_substitution and (
-                frame.phase in _HINT_SCRIPT_PHASES or _bash_env_named[0]
+                frame.phase in _HINT_SCRIPT_PHASES or frame.environment.startup_file_unknown
             ):
                 return True
             frame.saved_phase = frame.phase
             frame.skip_operand = "HEREDOC" if redirection in {"<<", "<<-"} else "REDIR"
             if (
-                redirection.startswith("<")
+                _supplies_input(redirection, descriptor)
                 and not process_substitution
                 and not (redirection == "<" and self._redirects_from_dev_null())
             ):
@@ -2868,8 +3100,9 @@ class _StreamingHint:
                 return True
             frame.phase = "EXEC"
             frame.skip_operand = None
-            frame.fed = operator == "|"
-            frame.after_pipe = operator == "|"
+            frame.pipeline_stdin = operator == "|"
+            frame.fed = frame.pipeline_stdin
+            frame.after_pipe = frame.pipeline_stdin
             self.index += len(operator)
             return False
         if self.command.startswith("$((", self.index):
@@ -2887,14 +3120,10 @@ class _StreamingHint:
         if char == "`":
             frame.started = True
             frame.dynamic = True
-            self.index += 1
-            self._push_command("`")
-            return False
+            return self._scan_backquote()
         if char == "(" and self._peek(1) == "(" and not frame.started:
-            frame.started = True
-            frame.dynamic = True
             self.index += 2
-            self._push_arithmetic()
+            self._push_arithmetic(compound=True)
             return False
         # The parser's rule for a `(` after a word inside a `)` group.
         if char == "(" and frame.started and (
@@ -2902,18 +3131,27 @@ class _StreamingHint:
         ):
             return True
         if char == "(" and not frame.started:
+            process_substitution = (
+                frame.skip_operand == "REDIR"
+                and self.index > 0
+                and self.command[self.index - 1] in "<>"
+            )
             self.index += 1
-            self._push_command(")")
+            self._push_command(")", compound=not process_substitution)
             return False
         if char == ")":
             # A `)` that closes no frame ends a case pattern, or a line bash
             # refuses to run, so no shell before it reads stdin.
-            if self._finish_word(frame):
+            if self._finish_word(frame) or not self._queue_shell_script(frame):
                 return True
             frame.fed = False
+            frame.pipeline_stdin = False
             frame.shell_unknown = False
             frame.after_pipe = False
             frame.shell_command = False
+            frame.trace_prompt_assigned = False
+            frame.writes_environment = False
+            frame.exports_trace_prompt = False
             frame.gh_state = 0
             frame.gh_option = False
             frame.phase = "EXEC"
@@ -2949,6 +3187,8 @@ class _StreamingHint:
             return False
         if char == "$":
             frame.dynamic = True
+            if self._peek(1) not in {"'", '"'}:
+                frame.unquoted_parameter = True
             if not frame.assignment:
                 frame.assignment_prefix_valid = False
             try:
@@ -2985,35 +3225,11 @@ class _StreamingHint:
 
     def _scan_arithmetic_char(self, frame: _HintFrame) -> bool:
         char = self.command[self.index]
-        if frame.quote is not None:
-            if char == frame.quote:
-                frame.quote = None
-                self.index += 1
-                return False
-            if char == "\\":
-                self.index += min(2, self.length - self.index)
-                return False
-            if frame.quote == '"' and self.command.startswith("$(", self.index):
-                self.index += 2
-                self._push_command(")")
-                return False
-            if frame.quote == '"' and char == "`":
-                self.index += 1
-                self._push_command("`")
-                return False
-            if frame.quote == '"' and char == "$":
-                try:
-                    end = _dollar_region_end(self.command, self.index, quoted=True)
-                except ScanFailure:
-                    return True
-                if end is not None:
-                    self.index = end
-                    return False
-            self.index += 1
-            return False
-        if char in {"'", '"'}:
-            frame.quote = char
-            self.index += 1
+        if char in {"'", '"', "["}:
+            try:
+                self.index = _arithmetic_literal_end(self.command, self.index)
+            except ScanFailure:
+                return True
             return False
         if char == "\\":
             self.index += min(2, self.length - self.index)
@@ -3028,9 +3244,7 @@ class _StreamingHint:
             self._push_command(")")
             return False
         if char == "`":
-            self.index += 1
-            self._push_command("`")
-            return False
+            return self._scan_backquote()
         if char == "$":
             try:
                 end = _dollar_region_end(self.command, self.index, quoted=False)
@@ -3057,6 +3271,30 @@ class _StreamingHint:
         self.index += 1
         return False
 
+    def _in_parenthesized_group(self) -> bool:
+        return self.overflow_depth > 0 or any(
+            frame.terminator == ")" for frame in self.frames
+        )
+
+    def _scan_backquote(self) -> bool:
+        frame = self.overflow if self.overflow_depth else self.frames[-1]
+        parser = _Parser(self.command, _Budget(environment=frame.environment))
+        parser.index = self.index
+        if self._in_parenthesized_group():
+            parser.groups.append((")", []))
+        try:
+            context = parser._parse_backquote(0, allow_unclosed=True)
+            if (
+                any(frame.heredocs for frame in self.frames) or self.overflow.heredocs
+            ) and self.command.find("\n", self.index, parser.index) >= 0:
+                return True
+            self.index = parser.index
+            return _scan_parsed_context(
+                context, parser.budget, inherited_stdin=frame.inherited_stdin or frame.fed
+            )
+        except (RecursionError, ScanFailure):
+            return True
+
     def _redirects_from_dev_null(self) -> bool:
         """Whether the `<` at the cursor reads the unquoted word /dev/null."""
         index = self.index + 1
@@ -3072,8 +3310,14 @@ class _StreamingHint:
             return False
         frame.after_pipe = False
         text = "".join(frame.chars)
+        if _unquoted_case(
+            text, quoted=frame.quoted, dynamic=frame.dynamic
+        ) and self._in_parenthesized_group():
+            return True
         if frame.skip_operand is not None:
-            if frame.skip_operand == "HEREDOC" and not frame.truncated:
+            if frame.skip_operand == "HEREDOC":
+                if frame.truncated or len(frame.heredocs) >= MAX_TOKENS:
+                    return True
                 strip_tabs = frame.saved_phase.endswith("\t")
                 if (
                     frame.dynamic
@@ -3087,22 +3331,20 @@ class _StreamingHint:
                 ):
                     # A heredoc inside backticks, or nested too deep to tell.
                     return True
-                if len(frame.heredocs) < MAX_TOKENS:
-                    frame.heredocs.append((text, strip_tabs, not frame.quoted))
+                frame.heredocs.append(
+                    _HintHeredoc(
+                        delimiter=text,
+                        strip_tabs=strip_tabs,
+                        expands=not frame.quoted,
+                        inherited_stdin=frame.inherited_stdin or frame.pipeline_stdin,
+                        environment=frame.environment,
+                    )
+                )
             frame.phase = frame.saved_phase.rstrip("\t")
             frame.skip_operand = None
             frame.reset_word()
             return False
 
-        # The parser's rule for a `case` word inside a `)` group (see
-        # _Parser._parse_group).
-        if (
-            text == "case"
-            and not frame.quoted
-            and not frame.dynamic
-            and (self.overflow_depth or any(f.terminator == ")" for f in self.frames))
-        ):
-            return True
         # The same rule as the parser's: a brace word may become any words, so
         # it is a candidate wherever it stands.
         if frame.brace and (
@@ -3113,8 +3355,20 @@ class _StreamingHint:
         name = _basename(text) if static else ""
         executable_gh = static and name == "gh"
         slot = frame.phase
-        if frame.phase in {"EXEC", "WRAPPED_EXEC"}:
-            if frame.phase == "EXEC" and frame.assignment:
+        env_assignment = slot in {"ENV", "ENV_COMMAND"} and _ENV_ASSIGNMENT.match(text) is not None
+        if (slot == "EXEC" and frame.assignment) or env_assignment:
+            frame.trace_prompt_assigned |= _sets_trace_prompt(text)
+        if frame.writes_environment and (text == "PS4" or _sets_trace_prompt(text)):
+            frame.exports_trace_prompt = True
+        trace_prompt_set = frame.environment.trace_prompt_set or frame.trace_prompt_assigned
+        if slot in {"ENV", "ENV_COMMAND"} and _is_exported_function_assignment(text):
+            return True
+        if not static and not (frame.assignment or env_assignment) and slot in _HINT_EXECUTABLE_PHASES:
+            if frame.unquoted_parameter or self.has_function_definition:
+                return True
+            frame.shell_unknown = True
+        if frame.phase in {"EXEC", "WRAPPED_EXEC", "ENV_COMMAND"}:
+            if (frame.phase == "EXEC" and frame.assignment) or env_assignment:
                 pass
             elif not static:
                 frame.phase = "UNKNOWN_WRAPPER"
@@ -3143,7 +3397,7 @@ class _StreamingHint:
                 split_attached = short_option[1]
             elif long_option == _ENV_SPLIT_LONG_OPTION and "=" in text:
                 split_attached = text.split("=", 1)[1]
-            if frame.assignment or (
+            if env_assignment or (
                 static
                 and (
                     text == "-"
@@ -3157,7 +3411,7 @@ class _StreamingHint:
             elif not static:
                 frame.phase = "UNKNOWN_WRAPPER"
             elif text == "--":
-                frame.phase = "WRAPPED_EXEC"
+                frame.phase = "ENV_COMMAND"
             elif short_option is not None and short_option[0] == "S" or (
                 long_option == _ENV_SPLIT_LONG_OPTION
             ):
@@ -3227,19 +3481,29 @@ class _StreamingHint:
         elif frame.phase == "UNKNOWN_WRAPPER":
             if executable_gh:
                 return True
+            if frame.shell_script is not None and static and _is_device_path(
+                text, fed=frame.fed or frame.inherited_stdin
+            ):
+                frame.fed = True
         elif frame.phase == "SHELL_OPTION":
             # The parser's rule: a shell left without an operand reads stdin,
             # and a word of unknown value is taken for its script unless the
             # command feeds its stdin.
             if not static or _has_glob_character(text):
+                if trace_prompt_set:
+                    return True
                 frame.shell_unknown = True
                 frame.phase = "UNKNOWN_WRAPPER"
             elif text in _SHELL_EXIT_OPTIONS:
                 frame.phase = "UNKNOWN_WRAPPER"
-            elif _has_stdin_option(text):
+            elif _has_stdin_option(text) or _shell_option_reads_descriptor(text):
+                return True
+            elif trace_prompt_set and _has_trace_option(text):
                 return True
             else:
                 action = _shell_option_action(text)
+                if _shell_option_reads_descriptor(text, fed=True):
+                    frame.shell_unknown = True
                 if action == "script":
                     frame.phase = "SHELL_SCRIPT"
                 elif action == "end":
@@ -3252,11 +3516,23 @@ class _StreamingHint:
                             frame.shell_unknown = True
                         frame.phase = "UNKNOWN_WRAPPER"
                 elif action == "value":
+                    frame.shell_option = text
                     frame.phase = "SHELL_OPTION_VALUE"
         elif frame.phase == "SHELL_OPTION_VALUE":
-            # The parser refuses an option value that may be gh, as a launcher's.
-            if executable_gh:
+            if (
+                executable_gh
+                or _shell_option_reads_descriptor(frame.shell_option, text)
+                or trace_prompt_set and (
+                    _has_trace_option(frame.shell_option, text)
+                    or (frame.shell_option == "-o" and not static)
+                )
+            ):
                 return True
+            if (not static and frame.shell_option in _SHELL_LONG_VALUE_OPTIONS) or (
+                _shell_option_reads_descriptor(frame.shell_option, text, fed=True)
+            ):
+                frame.shell_unknown = True
+            frame.shell_option = ""
             frame.phase = "SHELL_OPTION"
         elif frame.phase == "SHELL_OPERAND":
             if not static or _has_glob_character(text):
@@ -3311,7 +3587,9 @@ class _StreamingHint:
             )
         elif frame.phase == "SHELL_SCRIPT":
             if static:
-                self.work.add(text)
+                frame.shell_script = text
+            else:
+                frame.shell_unknown = True
             frame.phase = "UNKNOWN_WRAPPER"
         if self._track_launched_gh(frame, slot, text, static, executable_gh):
             return True
@@ -3350,8 +3628,8 @@ class _StreamingHint:
             return True
         script = text.replace("\\_", " ")
         if script:
-            self.work.add(script)
-            # The words that follow are the split command's arguments.
+            # Queue at the command boundary, after its redirections are read.
+            frame.shell_script = script
             frame.phase = "UNKNOWN_WRAPPER"
         else:
             frame.phase = "ENV"
@@ -3387,6 +3665,7 @@ class _StreamingHint:
         elif name in _MULTI_CALL_BINARIES:
             frame.phase = "MULTI_CALL"
         else:
+            frame.writes_environment = name in _ENVIRONMENT_WRITERS
             # Data commands included: the command may redefine them.
             frame.phase = "UNKNOWN_WRAPPER"
         return False
@@ -3395,32 +3674,49 @@ class _StreamingHint:
         """Finish the command's last word, then refuse a shell left reading stdin."""
         if self._finish_word(frame):
             return True
+        fed = frame.fed or frame.inherited_stdin
         reads_stdin = (
             frame.phase in _HINT_STDIN_SHELL_PHASES
-            or (frame.shell_unknown and frame.fed)
-            or (frame.shell_command and frame.fed and _bash_env_named[0])
+            or (frame.shell_unknown and fed)
+            or (frame.shell_command and fed and frame.environment.startup_file_unknown)
+            or not self._queue_shell_script(frame)
         )
         frame.fed = False
+        frame.pipeline_stdin = False
         frame.shell_unknown = False
         frame.after_pipe = False
         frame.shell_command = False
+        if frame.exports_trace_prompt:
+            frame.environment = replace(frame.environment, trace_prompt_set=True)
+        frame.trace_prompt_assigned = False
+        frame.writes_environment = False
+        frame.exports_trace_prompt = False
         frame.gh_state = 0
         frame.gh_option = False
         return reads_stdin
 
-    def _push_command(self, terminator: str) -> None:
-        if self.overflow_depth:
-            self._checkpoint_overflow()
-            self.overflow_depth += 1
-            self.overflow = _HintFrame(terminator=terminator)
-        elif len(self.frames) < _HINT_FRAME_LIMIT:
-            self.frames.append(_HintFrame(terminator=terminator))
-        else:
-            self.overflow_depth = 1
-            self.overflow = _HintFrame(terminator=terminator)
+    def _queue_shell_script(self, frame: _HintFrame) -> bool:
+        script = frame.shell_script
+        frame.shell_script = None
+        environment = replace(
+            frame.environment,
+            trace_prompt_set=frame.environment.trace_prompt_set or frame.trace_prompt_assigned,
+        )
+        return not script or self.work.add(
+            script, inherited_stdin=frame.fed or frame.inherited_stdin, environment=environment
+        )
 
-    def _push_arithmetic(self) -> None:
-        frame = _HintFrame(kind="ARITHMETIC", arithmetic_depth=2)
+    def _push_command(self, terminator: str, *, compound: bool = False) -> None:
+        self._push_frame(_HintFrame(terminator=terminator, compound=compound))
+
+    def _push_arithmetic(self, *, compound: bool = False) -> None:
+        self._push_frame(_HintFrame(kind="ARITHMETIC", arithmetic_depth=2, compound=compound))
+
+    def _push_frame(self, frame: _HintFrame) -> None:
+        parent = self.overflow if self.overflow_depth else self.frames[-1]
+        frame.inherited_stdin = parent.inherited_stdin or parent.fed
+        frame.environment = parent.environment
+        frame.entry_environment = parent.environment
         if self.overflow_depth:
             self._checkpoint_overflow()
             self.overflow_depth += 1
@@ -3433,6 +3729,7 @@ class _StreamingHint:
 
     def _pop_frame(self) -> None:
         if self.overflow_depth:
+            closed = self.overflow
             self.overflow_depth -= 1
             if self.overflow_depth:
                 if (
@@ -3441,16 +3738,25 @@ class _StreamingHint:
                 ):
                     _, self.overflow = self.overflow_checkpoints.pop()
                 else:
-                    self.overflow = _HintFrame(terminator=")", phase="ARGS")
+                    self.overflow = _HintFrame(
+                        terminator=")", phase="ARGS",
+                        inherited_stdin=self.overflow.inherited_stdin,
+                        environment=closed.entry_environment,
+                        entry_environment=closed.entry_environment,
+                    )
+                parent = self.overflow
             else:
                 parent = self.frames[-1]
-                parent.started = True
-                parent.dynamic = True
-            return
-        if len(self.frames) > 1:
-            self.frames.pop()
+        elif len(self.frames) > 1:
+            closed = self.frames.pop()
             parent = self.frames[-1]
-            if parent.kind == "COMMAND":
+        else:
+            return
+        if parent.kind == "COMMAND":
+            if closed.compound:
+                parent.phase = "ARGS"
+                parent.after_pipe = False
+            else:
                 parent.started = True
                 parent.dynamic = True
 
@@ -3459,13 +3765,19 @@ class _StreamingHint:
         needs_restore = (
             frame.kind != "COMMAND"
             or frame.terminator != ")"
+            or frame.compound
             or frame.quote is not None
             or frame.phase != "EXEC"
             or frame.assignment
             or frame.skip_operand is not None
             or bool(frame.heredocs)
             or frame.fed
+            or frame.inherited_stdin
             or frame.shell_unknown
+            or frame.shell_script is not None
+            or frame.environment != frame.entry_environment
+            or frame.trace_prompt_assigned
+            or frame.writes_environment
             or frame.after_pipe
             or frame.shell_command
             or frame.gh_state != 0
@@ -3473,13 +3785,15 @@ class _StreamingHint:
         if not needs_restore:
             return
         if len(self.overflow_checkpoints) == _HINT_FRAME_LIMIT:
-            self.overflow_checkpoints.pop(0)
+            self.lost_context = True
+            return
         self.overflow_checkpoints.append((self.overflow_depth, frame))
 
     @staticmethod
     def _is_numeric_fd(frame: _HintFrame) -> bool:
         return (
             frame.started
+            and frame.skip_operand is None
             and not frame.quoted
             and not frame.dynamic
             and not frame.truncated
@@ -3488,35 +3802,38 @@ class _StreamingHint:
         )
 
     def _consume_heredocs(self, frame: _HintFrame) -> bool:
-        """Skip the bodies and queue what an unquoted one runs; True when
-        the queue cannot take it."""
-        dropped = False
-        for delimiter, strip_tabs, expands in frame.heredocs:
+        """Inspect expansions in each body using the parser's heredoc grammar."""
+        for document in frame.heredocs:
             body: list[str] = []
             while self.index <= self.length:
                 newline = self.command.find("\n", self.index)
                 end = self.length if newline < 0 else newline
                 line = self.command[self.index : end]
-                compared = line.lstrip("\t") if strip_tabs else line
-                if compared == delimiter:
+                compared = line.lstrip("\t") if document.strip_tabs else line
+                if compared == document.delimiter:
                     self.index = end if newline < 0 else end + 1
                     break
                 # The boundaries the parser refuses (see _Parser._consume_heredocs).
-                if frame.terminator is not None and compared.startswith(delimiter):
+                if frame.terminator is not None and compared.startswith(document.delimiter):
                     return True
-                if expands and _ends_with_line_continuation(line):
-                    return True
-                body.append(compared + "\n")
+                if document.expands:
+                    if _ends_with_line_continuation(line):
+                        return True
+                    body.append(compared + "\n")
                 if newline < 0:
                     self.index = self.length
                     break
                 self.index = newline + 1
-            if expands:
-                for script in _heredoc_substitutions("".join(body)):
-                    if not self.work.add(script):
-                        dropped = True
+            if document.expands:
+                text = "".join(body)
+                if ("$" in text or "`" in text) and _hint_heredoc_has_candidate(
+                    text,
+                    environment=document.environment,
+                    inherited_stdin=document.inherited_stdin,
+                ):
+                    return True
         frame.heredocs.clear()
-        return dropped
+        return False
 
     def _append(self, frame: _HintFrame, value: str) -> None:
         if len(frame.chars) < _HINT_CAPTURE_LIMIT:
@@ -3541,19 +3858,19 @@ class _StreamingHint:
         return "" if index >= self.length else self.command[index]
 
 
-def _heredoc_substitutions(body: str) -> list[str]:
-    """What the hint reads as commands in an unquoted heredoc body: all of
-    it from the first `$(` or backtick on. Finding where each substitution
-    ends needs a parse, so the rest of the body is read instead."""
-    index = 0
-    while index < len(body):
-        if body[index] == "\\":
-            index += 2
-            continue
-        if body[index] == "`" or body.startswith("$(", index):
-            return [body[index:]]
-        index += 1
-    return []
+def _hint_heredoc_has_candidate(
+    body: str, *, environment: _ShellEnvironment, inherited_stdin: bool
+) -> bool:
+    if len(body.encode("utf-8", "surrogatepass")) > _HINT_CAPTURE_LIMIT:
+        return True
+    parser = _Parser(body, _Budget(environment=environment))
+    try:
+        return any(
+            _scan_parsed_context(child, parser.budget, inherited_stdin=inherited_stdin)
+            for child in parser._parse_heredoc_body(0)
+        )
+    except (RecursionError, ScanFailure):
+        return True
 
 
 # Scripts queued from scripts can hold the same text again (a heredoc body
@@ -3562,17 +3879,22 @@ _HINT_TOTAL_LIMIT = 4 * MAX_COMMAND_BYTES
 
 
 def _has_unquoted_candidate_hint(command: str) -> bool:
+    if len(command.encode("utf-8", "surrogatepass")) > _HINT_TOTAL_LIMIT:
+        return True
     work = _HintWork()
-    script = command
+    script, inherited_stdin, environment = command, False, _ShellEnvironment()
     scanned = 0
     while True:
-        scanned += len(script)
+        scanned += len(script.encode("utf-8", "surrogatepass"))
         if scanned > _HINT_TOTAL_LIMIT:
             return True
-        scanner = _StreamingHint(script, work)
+        scanner = _StreamingHint(
+            script, work, inherited_stdin=inherited_stdin,
+            environment=_shell_environment(script, environment),
+        )
         if scanner.run():
             return True
         if not work.pending:
             break
-        script = work.pop()
+        script, inherited_stdin, environment = work.pop()
     return False
