@@ -2253,24 +2253,29 @@ def test_floor_is_a_byte_copy_of_a_merged_scanner():
 
 
 def _set_own_verdict(monkeypatch, outcome):
-    def judge(*args, **kwargs):
-        if isinstance(outcome, BaseException):
-            raise outcome
-        return outcome
-
-    monkeypatch.setattr(shell_scan, "_scan_context", judge)
+    monkeypatch.setattr(shell_scan, "_scan_context", lambda *args, **kwargs: outcome)
 
 
 _REFUSED_BY_THE_FLOOR = "f() { :; }; coproc exec -a gh -R o/r pr create"
 
 
-def test_an_unexpected_scan_error_falls_back_to_the_floor(monkeypatch):
-    # The gate lets a command through when the scan raises.
-    _set_own_verdict(monkeypatch, ValueError("unexpected"))
-    assert scan_pr_create(_REFUSED_BY_THE_FLOOR) == ScanResult(
-        ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR"
-    )
-    assert scan_pr_create("{ echo hi; }") == ScanResult(ScanKind.NO_MATCH)
+@pytest.mark.parametrize(
+    "scanner", [shell_scan, shell_scan.shell_scan_floor], ids=["primary", "floor"]
+)
+def test_an_unexpected_scan_error_blocks_at_the_public_gate(scanner, monkeypatch, tmp_path):
+    def fail(*args, **kwargs):
+        raise ValueError("unexpected scanner error")
+
+    monkeypatch.setattr(scanner, "_scan_context", fail)
+    command = "printf notes"
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base) == ScanResult(
+            ScanKind.AMBIGUOUS_CANDIDATE, "SCAN_FAILURE"
+        )
+    decision = evaluate_gate(tmp_path, command)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+    assert decision.reason == "SCAN_FAILURE"
 
 
 @pytest.mark.parametrize(
@@ -2305,16 +2310,6 @@ def test_verdicts_that_agree_pass_through():
     assert scan_pr_create(cd, expected_base="master") == ScanResult(
         ScanKind.AMBIGUOUS_CANDIDATE, "UNSAFE_PR_CONTEXT"
     )
-
-
-def test_a_floor_error_keeps_the_own_verdict(monkeypatch):
-    from pre_pr_tribunal import shell_scan_floor
-
-    def fail(*args, **kwargs):
-        raise ValueError("unexpected")
-
-    monkeypatch.setattr(shell_scan_floor, "_scan_context", fail)
-    assert scan_pr_create("gh pr create --fill") == ScanResult(ScanKind.PR_CREATE)
 
 
 # An unquoted heredoc delimiter makes bash expand the body before the command
@@ -2658,8 +2653,24 @@ def test_heredoc_hint_visits_each_active_substitution(monkeypatch, tmp_path):
     assert decision.code is GateCode.NOT_PR_CREATE
 
 
-def test_prior_trace_prompt_export_reaches_later_nested_data(monkeypatch):
-    command = "export PS4=trace; value=$(printf notes)"
+@pytest.mark.parametrize(
+    ("preceding", "trace_prompt", "startup_unknown"),
+    [
+        pytest.param("export PS4=trace", True, False, id="trace-export"),
+        pytest.param("PS4=trace", True, False, id="trace-assignment"),
+        pytest.param('export -- "$setting"', True, True, id="export"),
+        pytest.param('declare -x -- "$setting"', True, True, id="declare"),
+        pytest.param('typeset -x -- "$setting"', True, True, id="typeset"),
+        pytest.param('export -- THEME="$setting"', False, False, id="known-name"),
+    ],
+)
+def test_prior_environment_reaches_later_nested_data(
+    preceding, trace_prompt, startup_unknown, monkeypatch
+):
+    command = f"{preceding}; value=$(printf notes)"
+    expected = shell_scan._ShellEnvironment(
+        startup_file_unknown=startup_unknown, trace_prompt_set=trace_prompt
+    )
     budget = shell_scan._Budget()
     context = shell_scan._Parser(command, budget).parse(depth=0)
     nested_environments = []
@@ -2674,7 +2685,7 @@ def test_prior_trace_prompt_export_reaches_later_nested_data(monkeypatch):
             and token.word is not None
         ]
         if words == ["printf", "notes"]:
-            nested_environments.append(current_budget.environment.trace_prompt_set)
+            nested_environments.append(current_budget.environment)
         return original(tokens, depth, current_budget, *args, **kwargs)
 
     monkeypatch.setattr(shell_scan, "_scan_simple_command", record_environment)
@@ -2682,7 +2693,10 @@ def test_prior_trace_prompt_export_reaches_later_nested_data(monkeypatch):
     assert not shell_scan._scan_parsed_context(
         context, budget, inherited_stdin=False
     )
-    assert nested_environments == [True]
+    assert nested_environments == [expected]
+    hint = shell_scan._StreamingHint(command, shell_scan._HintWork(), inherited_stdin=False)
+    assert not hint.run()
+    assert hint.frames[0].environment == expected
 
 
 def test_hint_heredoc_child_receives_inherited_pipeline_input(monkeypatch):
@@ -2880,8 +2894,11 @@ def test_piped_arithmetic_command_stays_data():
 
 
 @pytest.mark.parametrize("force_hint", [False, True], ids=["regular", "byte-limit"])
-def test_prior_trace_prompt_is_checked_in_later_nested_shell(force_hint, monkeypatch, tmp_path):
-    command = "export PS4=trace; (bash -x -c ':')"
+@pytest.mark.parametrize("preceding", ["export PS4=trace", "PS4=trace"], ids=["export", "assignment"])
+def test_prior_trace_prompt_is_checked_in_later_nested_shell(
+    force_hint, preceding, monkeypatch, tmp_path
+):
+    command = f"{preceding}; (bash -x -c ':')"
     if force_hint:
         monkeypatch.setattr(shell_scan, "MAX_COMMAND_BYTES", len(command.encode()) - 1)
     reason = "COMMAND_LIMIT" if force_hint else "UNMODELED_EXPANSION"
@@ -2896,8 +2913,17 @@ def test_prior_trace_prompt_is_checked_in_later_nested_shell(force_hint, monkeyp
     assert decision.code is GateCode.COMMAND_AMBIGUOUS
 
 
-def test_trace_prompt_export_in_nested_group_stays_scoped():
-    command = "(export PS4=trace; printf notes); bash -x -c ':'"
+@pytest.mark.parametrize(
+    "preceding",
+    [
+        pytest.param("(export PS4=trace; printf notes)", id="nested-export"),
+        pytest.param("(PS4=trace; printf notes)", id="nested-assignment"),
+        pytest.param("PS4=trace printf notes", id="command-prefix"),
+        pytest.param("env PS4=trace printf notes", id="env-prefix"),
+    ],
+)
+def test_temporary_trace_prompt_stays_scoped(preceding):
+    command = f"{preceding}; bash -x -c ':'"
 
     assert scan_pr_create(command).kind is ScanKind.NO_MATCH
     assert not shell_scan._has_unquoted_candidate_hint(command)
@@ -2907,13 +2933,13 @@ def test_trace_prompt_export_in_nested_group_stays_scoped():
 def test_overflow_restores_parent_environment(monkeypatch, parent_exports):
     monkeypatch.setattr(shell_scan, "_HINT_FRAME_LIMIT", 1)
     scanner = shell_scan._StreamingHint("", shell_scan._HintWork(), inherited_stdin=False)
-    trace_environment = shell_scan._ShellEnvironment(trace_prompt_set=True)
-
     scanner._push_command(")")
     if parent_exports:
-        scanner.overflow.environment = trace_environment
+        scanner.overflow.trace_prompt_assigned = True
+        assert not scanner._end_command(scanner.overflow)
     scanner._push_command(")")
-    scanner.overflow.environment = trace_environment
+    scanner.overflow.trace_prompt_assigned = True
+    assert not scanner._end_command(scanner.overflow)
     scanner._pop_frame()
 
     assert scanner.overflow.environment.trace_prompt_set is parent_exports

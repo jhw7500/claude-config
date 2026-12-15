@@ -131,7 +131,7 @@ heredoc은 구분자 인용과 본문 입력 소비자를 함께 기록한다. �
 - 이번 범위의 문맥 손실은 `UNMODELED_EXPANSION` 사유의 `AMBIGUOUS_CANDIDATE`로
   전달한다. 예산 고갈로 실행 영역을 끝까지 확인하지 못하면 해당 제한 사유로
   거부한다. `cd` 재검사는 기존 `UNSAFE_PR_CONTEXT`에서만 허용한다. 기존 거부 사유와
-  우선순위, floor 고정본과 예외 시 처리, 직접 후보의 base·대상 검증을 유지한다.
+  우선순위에 따라 floor 고정본과 현재 스캐너의 판정을 합치고, 직접 후보의 base와 대상을 검증한다.
   크기, 토큰, 깊이, 대기 본문 한도도 검증 범위에 둔다.
 - 실행 환경이나 입력 소비자를 정적으로 확인할 수 없는 이관 사례에는
   문맥을 알 수 없다는 판정을 사용한다. 엄밀한 판단에 Bash 옵션이나 세션 상태가
@@ -171,6 +171,93 @@ heredoc은 구분자 인용과 본문 입력 소비자를 함께 기록한다. �
 검사한다. 정적 분석으로 base 미지정과 base 지정 결과를 모두 확인한다.
 [스캐너 회귀 테스트](../../../tests/pre_pr_tribunal/test_shell_scan.py)
 
-`eef9c4a`의 기존 정상 입력 87개를 두 base 모드에서 비교했다.
-174개 판정에서 새 차단이나 판정 변화가 없었다. 이 비교는 기존 테스트에서
-고른 정상 입력을 대상으로 한다.
+## 1라운드 심사 보완
+
+- `A-R1-001`은 정규 스캐너와 고정 스캐너의 내부 예외를 `SCAN_FAILURE`로 차단한다.
+  각각의 내부 예외를 주입한 테스트에서 공개 게이트가 `COMMAND_AMBIGUOUS`를
+  반환했다. 공개 스캐너 호출 자체의 예외를 처리하는 `gate.py` 분기는 후속 범위다.
+  [공개 게이트](../../../hooks/pre_pr_tribunal/gate.py)
+- `A-R1-002`는 토큰을 읽은 두 검사에서 환경 변경 명령의 인자를 공통으로 판정한다.
+  옵션 종료 뒤에도 인자를 확인하며, 이름을 확정할 수 없으면 시작 파일과 trace prompt
+  상태를 불확실한 것으로 기록한다. [GNU Bash 내장 명령](https://www.gnu.org/software/bash/manual/bash.pdf#page=58)
+- `A-R1-003`은 명령 없는 `PS4` 대입을 이후 검사에 전달한다. 명령 앞 대입은
+  해당 호출에 적용하고, 중첩 문맥을 닫을 때 부모 환경을 복원한다.
+  [GNU Bash 단순 명령 확장](https://www.gnu.org/software/bash/manual/bash.pdf#page=51)
+
+### 검증 재현
+
+저장소 루트에서 아래 명령을 실행한다. 스캐너, 게이트·어댑터, 설치·스킬 계약
+테스트를 각각 실행한다. 임시 홈 설치는 테스트 픽스처에서 수행한다.
+
+```bash
+python3 -B -m pytest -q --tb=no -p no:cacheprovider tests/pre_pr_tribunal/test_shell_scan.py
+python3 -B -m pytest -q --tb=no -p no:cacheprovider tests/pre_pr_tribunal/test_gate_adapters.py tests/pre_pr_tribunal/test_gate_cd_prefix.py
+python3 -B -m pytest -q --tb=no -p no:cacheprovider tests/pre_pr_tribunal/test_installer.py tests/pre_pr_tribunal/test_install_integration.py tests/pre_pr_tribunal/test_skill_contract.py
+```
+
+아래 비교 명령은 `eef9c4a`의 테스트 선언에서 정상 입력 87개를 고른다.
+두 base 모드에서 각 입력의 판정을 비교한다. 입력 문자열은 파이썬 스캐너의
+데이터로만 사용한다.
+
+```bash
+python3 -B - <<'PY'
+import ast
+import re
+import subprocess
+import sys
+import types
+
+sys.path.insert(0, "hooks")
+from pre_pr_tribunal import shell_scan
+
+base = "eef9c4a6af322e6ced248514854f63b93f555e9e"
+
+def read_baseline(path):
+    return subprocess.check_output(["git", "show", f"{base}:{path}"], text=True)
+
+names = {
+    "test_braces_that_only_print_or_stay_literal_are_no_match",
+    "test_data_command_words_that_cannot_form_pr_create_stay_no_match",
+    "test_heredocs_read_within_one_group_stay_no_match",
+    "test_ordinary_expansion_commands_stay_no_match",
+    "test_ordinary_heredoc_bodies_stay_no_match",
+    "test_parens_bash_pairs_the_same_way_stay_no_match",
+    "test_round_1_scripts_and_unrelated_commands_stay_no_match",
+    "test_shell_and_source_forms_without_gh_stay_no_match",
+    "test_shells_with_a_script_stay_no_match",
+}
+commands = set()
+for node in ast.parse(read_baseline("tests/pre_pr_tribunal/test_shell_scan.py")).body:
+    if not isinstance(node, ast.FunctionDef) or node.name not in names:
+        continue
+    for decorator in node.decorator_list:
+        if not isinstance(decorator, ast.Call) or len(decorator.args) < 2:
+            continue
+        key, cases = decorator.args[:2]
+        if not isinstance(key, ast.Constant) or key.value != "command":
+            continue
+        if not isinstance(cases, (ast.List, ast.Tuple)):
+            continue
+        for item in cases.elts:
+            if isinstance(item, ast.Call) and item.args:
+                item = item.args[0]
+            if isinstance(item, ast.Constant) and isinstance(item.value, str):
+                if not re.search(r"\b(?:gh|curl|wget|ssh)\b", item.value, re.I):
+                    commands.add(item.value)
+
+assert len(commands) == 87, len(commands)
+baseline = types.ModuleType("pre_pr_tribunal.compatibility_baseline")
+baseline.__package__ = "pre_pr_tribunal"
+sys.modules[baseline.__name__] = baseline
+source = read_baseline("hooks/pre_pr_tribunal/shell_scan.py")
+exec(compile(source, "baseline/shell_scan.py", "exec"), baseline.__dict__)
+changed = sum(
+    baseline.scan_pr_create(command, expected_base=expected_base).kind.value
+    != shell_scan.scan_pr_create(command, expected_base=expected_base).kind.value
+    for command in sorted(commands)
+    for expected_base in (None, "master")
+)
+assert changed == 0, changed
+print(f"{len(commands)} input strings, {2 * len(commands)} matching decisions")
+PY
+```

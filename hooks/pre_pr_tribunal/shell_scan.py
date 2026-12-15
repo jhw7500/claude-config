@@ -279,29 +279,25 @@ _CD_SPLIT_REASON = "UNSAFE_PR_CONTEXT"
 def scan_pr_create(command: str, *, expected_base: str | None = None) -> ScanResult:
     try:
         own = _scan_own(command, expected_base=expected_base)
-    except Exception:
-        # The gate lets a command through when the scan raises, so an error in
-        # this scanner falls back to the floor's verdict.
-        return _floor_verdict(command, expected_base)
-    try:
         floor = _floor_verdict(command, expected_base)
+        if own.kind is floor.kind and own.kind is not ScanKind.AMBIGUOUS_CANDIDATE:
+            return own
+        refusals = [
+            result
+            for result in (own, floor)
+            if result.kind is ScanKind.AMBIGUOUS_CANDIDATE
+        ]
+        if not refusals:
+            return ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "SCAN_DISAGREEMENT")
+        # Only UNSAFE_PR_CONTEXT lets the gate retry the rest of a `cd <abs> &&`
+        # command, so any other refusal reason wins.
+        for result in refusals:
+            if result.reason != _CD_SPLIT_REASON:
+                return result
+        return refusals[0]
     except Exception:
-        return own
-    if own.kind is floor.kind and own.kind is not ScanKind.AMBIGUOUS_CANDIDATE:
-        return own
-    refusals = [
-        result
-        for result in (own, floor)
-        if result.kind is ScanKind.AMBIGUOUS_CANDIDATE
-    ]
-    if not refusals:
-        return ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "SCAN_DISAGREEMENT")
-    # Only UNSAFE_PR_CONTEXT lets the gate retry the rest of a `cd <abs> &&`
-    # command, so any other refusal reason wins.
-    for result in refusals:
-        if result.reason != _CD_SPLIT_REASON:
-            return result
-    return refusals[0]
+        # Both scanners must finish before either allow verdict can be used.
+        return ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "SCAN_FAILURE")
 
 
 def _floor_verdict(command: str, expected_base: str | None) -> ScanResult:
@@ -657,6 +653,7 @@ class _Parser:
                 char == "="
                 and not word.assignment
                 and assignment_prefix_valid
+                and not word.dynamic
                 and re.fullmatch(
                     r"[A-Za-z_][A-Za-z0-9_]*\+?", "".join(pieces)
                 )
@@ -1254,6 +1251,12 @@ def _scan_simple_command(
             word.dynamic or word.shell_expansion for word in words
         ):
             raise ScanFailure("SHELL_STDIN_SCRIPT")
+        if (
+            assignment_count
+            and trace_prompt_set
+            and not (execution_wrapper or coproc_context)
+        ):
+            budget.environment = replace(budget.environment, trace_prompt_set=True)
         return False
     executable = words[index]
     arguments = words[index + 1 :]
@@ -1291,10 +1294,14 @@ def _scan_simple_command(
         ):
             raise ScanFailure("EXECUTABLE_UNTRUSTED")
         return matched
-    if name in _ENVIRONMENT_WRITERS and any(
-        word.text == "PS4" or _sets_trace_prompt(word.text) for word in arguments
-    ):
-        budget.environment = replace(budget.environment, trace_prompt_set=True)
+    if name in _ENVIRONMENT_WRITERS:
+        for word in arguments:
+            budget.environment = _environment_after_writer_argument(
+                budget.environment,
+                word.text,
+                unresolved=word.dynamic or word.shell_expansion,
+                fixed_assignment=word.assignment,
+            )
     if name == "eval":
         _scan_eval(arguments, depth, budget, inherited_stdin=fed)
         return False
@@ -2329,6 +2336,22 @@ def _sets_trace_prompt(text: str) -> bool:
     return text.startswith(("PS4=", "PS4+="))
 
 
+def _environment_after_writer_argument(
+    environment: _ShellEnvironment,
+    text: str,
+    *,
+    unresolved: bool,
+    fixed_assignment: bool,
+) -> _ShellEnvironment:
+    # The writers' flags take no separate value. Literal flags and the option
+    # terminator leave the state alone; every subsequent word is still checked.
+    if unresolved and not fixed_assignment:
+        return replace(environment, startup_file_unknown=True, trace_prompt_set=True)
+    if text == "PS4" or _sets_trace_prompt(text):
+        return replace(environment, trace_prompt_set=True)
+    return environment
+
+
 def _is_exported_function_assignment(value: str) -> bool:
     if not value.startswith("BASH_FUNC_"):
         return False
@@ -2853,8 +2876,7 @@ class _HintFrame:
     environment: _ShellEnvironment = _ShellEnvironment()
     entry_environment: _ShellEnvironment = _ShellEnvironment()
     trace_prompt_assigned: bool = False
-    writes_environment: bool = False
-    exports_trace_prompt: bool = False
+    writer_environment: _ShellEnvironment | None = None
     # The last operator was `|` and no word has followed it yet.
     after_pipe: bool = False
     # Only a shell consumes startup files as part of command launch.
@@ -3150,8 +3172,7 @@ class _StreamingHint:
             frame.after_pipe = False
             frame.shell_command = False
             frame.trace_prompt_assigned = False
-            frame.writes_environment = False
-            frame.exports_trace_prompt = False
+            frame.writer_environment = None
             frame.gh_state = 0
             frame.gh_option = False
             frame.phase = "EXEC"
@@ -3213,6 +3234,8 @@ class _StreamingHint:
             char == "="
             and not frame.assignment
             and frame.assignment_prefix_valid
+            and not frame.dynamic
+            and not frame.truncated
             and re.fullmatch(
                 r"[A-Za-z_][A-Za-z0-9_]*\+?", "".join(frame.chars)
             )
@@ -3358,8 +3381,13 @@ class _StreamingHint:
         env_assignment = slot in {"ENV", "ENV_COMMAND"} and _ENV_ASSIGNMENT.match(text) is not None
         if (slot == "EXEC" and frame.assignment) or env_assignment:
             frame.trace_prompt_assigned |= _sets_trace_prompt(text)
-        if frame.writes_environment and (text == "PS4" or _sets_trace_prompt(text)):
-            frame.exports_trace_prompt = True
+        if frame.writer_environment is not None:
+            frame.writer_environment = _environment_after_writer_argument(
+                frame.writer_environment,
+                text,
+                unresolved=not static or (not frame.quoted and _has_glob_character(text)),
+                fixed_assignment=frame.assignment,
+            )
         trace_prompt_set = frame.environment.trace_prompt_set or frame.trace_prompt_assigned
         if slot in {"ENV", "ENV_COMMAND"} and _is_exported_function_assignment(text):
             return True
@@ -3665,7 +3693,8 @@ class _StreamingHint:
         elif name in _MULTI_CALL_BINARIES:
             frame.phase = "MULTI_CALL"
         else:
-            frame.writes_environment = name in _ENVIRONMENT_WRITERS
+            if name in _ENVIRONMENT_WRITERS:
+                frame.writer_environment = frame.environment
             # Data commands included: the command may redefine them.
             frame.phase = "UNKNOWN_WRAPPER"
         return False
@@ -3686,11 +3715,12 @@ class _StreamingHint:
         frame.shell_unknown = False
         frame.after_pipe = False
         frame.shell_command = False
-        if frame.exports_trace_prompt:
+        if frame.writer_environment is not None:
+            frame.environment = frame.writer_environment
+        if frame.phase == "EXEC" and frame.trace_prompt_assigned:
             frame.environment = replace(frame.environment, trace_prompt_set=True)
         frame.trace_prompt_assigned = False
-        frame.writes_environment = False
-        frame.exports_trace_prompt = False
+        frame.writer_environment = None
         frame.gh_state = 0
         frame.gh_option = False
         return reads_stdin
@@ -3777,7 +3807,7 @@ class _StreamingHint:
             or frame.shell_script is not None
             or frame.environment != frame.entry_environment
             or frame.trace_prompt_assigned
-            or frame.writes_environment
+            or frame.writer_environment is not None
             or frame.after_pipe
             or frame.shell_command
             or frame.gh_state != 0
