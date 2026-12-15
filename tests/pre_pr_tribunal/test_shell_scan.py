@@ -5,6 +5,7 @@ import time
 import pytest
 
 from pre_pr_tribunal import shell_scan
+from pre_pr_tribunal.gate import GateCode, evaluate_gate
 from pre_pr_tribunal.shell_scan import (
     MAX_COMMAND_BYTES,
     MAX_RECURSION,
@@ -200,25 +201,23 @@ def test_transparent_execution_launcher_argument_data_remains_unrelated(
 
 
 @pytest.mark.parametrize(
-    "command",
+    ("command", "reason"),
     [
-        "rtk gh pr create --base master",
-        "rtk proxy gh pr create --base master",
-        "rtk /usr/bin/gh pr create --base master",
-        "xargs -0 gh pr create --base master",
-        "npx gh pr create --base master",
-        "unbuffer gh pr create --base master",
-        "nohup rtk gh pr create --base master",
-        '"FOO=1" gh pr create',
-        "bash script.sh gh pr create",
-        "bash -c '\"$@\"' _ gh pr create",
-        "sh -c 'exec \"$@\"' sh gh pr create",
+        ("rtk gh pr create --base master", "UNKNOWN_LAUNCHER"),
+        ("rtk proxy gh pr create --base master", "UNKNOWN_LAUNCHER"),
+        ("rtk /usr/bin/gh pr create --base master", "UNKNOWN_LAUNCHER"),
+        ("xargs -0 gh pr create --base master", "UNKNOWN_LAUNCHER"),
+        ("npx gh pr create --base master", "UNKNOWN_LAUNCHER"),
+        ("unbuffer gh pr create --base master", "UNKNOWN_LAUNCHER"),
+        ("nohup rtk gh pr create --base master", "UNKNOWN_LAUNCHER"),
+        ('"FOO=1" gh pr create', "UNKNOWN_LAUNCHER"),
+        ("bash script.sh gh pr create", "UNKNOWN_LAUNCHER"),
+        ("bash -c '\"$@\"' _ gh pr create", "DYNAMIC_PR_ARGUMENT"),
+        ("sh -c 'exec \"$@\"' sh gh pr create", "DYNAMIC_PR_ARGUMENT"),
     ],
 )
-def test_unknown_launcher_candidates_are_ambiguous(command):
-    assert scan_pr_create(command) == ScanResult(
-        ScanKind.AMBIGUOUS_CANDIDATE, "UNKNOWN_LAUNCHER"
-    )
+def test_unknown_launcher_candidates_are_ambiguous(command, reason):
+    assert scan_pr_create(command) == ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, reason)
     assert scan_pr_create(command, expected_base="master").kind is (
         ScanKind.AMBIGUOUS_CANDIDATE
     )
@@ -901,15 +900,15 @@ def test_malformed_executable_substitution_with_candidate_is_ambiguous(command):
 
 
 @pytest.mark.parametrize(
-    "command",
+    ("command", "kind"),
     [
-        "echo $('gh pr create'",
-        "echo `printf '%s' 'gh pr create'",
-        "cat <<EOF\ngh pr create",
+        ("echo $('gh pr create'", ScanKind.AMBIGUOUS_CANDIDATE),
+        ("echo `printf '%s' 'gh pr create'", ScanKind.AMBIGUOUS_CANDIDATE),
+        ("cat <<EOF\ngh pr create", ScanKind.NO_MATCH),
     ],
 )
-def test_malformed_data_without_unquoted_command_candidate_is_no_match(command):
-    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+def test_incomplete_input_respects_expansion_context(command, kind):
+    assert scan_pr_create(command).kind is kind
 
 
 def test_command_byte_limit_is_exact_and_utf8_based():
@@ -968,9 +967,7 @@ def test_recursion_depth_17_is_bounded_not_executed():
     at_limit = "$(" * MAX_RECURSION + "gh pr create" + ")" * MAX_RECURSION
     too_deep = "$(" + at_limit + ")"
     unrelated = "$(" * (MAX_RECURSION + 1) + "printf x" + ")" * (MAX_RECURSION + 1)
-    quoted_data = (
-        "$(" * (MAX_RECURSION + 1) + "printf 'gh pr create'" + ")" * (MAX_RECURSION + 1)
-    )
+    quoted_data = '"$(' * (MAX_RECURSION + 1) + "printf notes" + ')"' * (MAX_RECURSION + 1)
 
     assert scan_pr_create(at_limit) == ScanResult(
         ScanKind.AMBIGUOUS_CANDIDATE, "UNSAFE_PR_CONTEXT"
@@ -979,7 +976,7 @@ def test_recursion_depth_17_is_bounded_not_executed():
     assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE
     assert result.reason == "RECURSION_LIMIT"
     result = scan_pr_create(unrelated)
-    assert result.kind is ScanKind.NO_MATCH
+    assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE
     assert result.reason == "RECURSION_LIMIT"
     result = scan_pr_create(quoted_data)
     assert result.kind is ScanKind.NO_MATCH
@@ -997,7 +994,7 @@ def test_candidate_hint_is_bounded_for_extreme_depth_and_token_volume():
     assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE
     assert result.reason == "RECURSION_LIMIT"
     result = scan_pr_create(deep_data)
-    assert result.kind is ScanKind.NO_MATCH
+    assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE
     assert result.reason == "RECURSION_LIMIT"
     result = scan_pr_create(token_heavy_candidate)
     assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE
@@ -1012,7 +1009,7 @@ def test_deep_hint_preserves_parent_state_after_quoted_substitution():
     prefix = "$(" * nesting
     suffix = ")" * nesting
     candidate = prefix + 'FOO="$(printf x)" gh pr create' + suffix
-    quoted_data = prefix + 'echo "$(printf x) gh pr create"' + suffix
+    quoted_data = '"$(' * nesting + 'echo "$(printf x)"' + ')"' * nesting
     command_shell = prefix + 'FOO="$(printf x)" bash' + suffix
 
     result = scan_pr_create(candidate)
@@ -1045,9 +1042,9 @@ def test_token_limited_hint_skips_numeric_fd_redirection(redirection):
 def test_deep_backtick_child_preserves_outer_argument_context():
     command = (
         "echo "
-        + "$(" * (MAX_RECURSION + 1)
-        + "`$(printf x)`"
-        + ")" * (MAX_RECURSION + 1)
+        + '"$(' * (MAX_RECURSION + 1)
+        + '"`printf "%s" "$(printf x)"`"'
+        + ')"' * (MAX_RECURSION + 1)
         + " bash"
     )
 
@@ -1096,7 +1093,7 @@ def test_command_after_bash_compound_redirection_is_unsafe_context():
 @pytest.mark.parametrize(
     "command",
     [
-        "echo $((gh pr create))",
+        'echo "$((gh pr create))"',
         "((gh pr create))",
     ],
 )
@@ -1244,10 +1241,10 @@ def test_brace_alternatives_can_spill_out_of_a_value_or_script(command):
         "grep -n '{a,b}' README.md",
         "jq '{a: .x, b: .y}' f.json",
         "awk '{print $1, $2}' f",
-        "f() { echo ${HOME}; }; f",
+        'f() { echo "${HOME}"; }; f',
         "a=(1); echo '{a,b}'",
-        "cd ${ROOT}/../${NAME}",
-        "cat ${dir}/../${file}",
+        'cd "${ROOT}/../${NAME}"',
+        'cat "${dir}/../${file}"',
         "git diff HEAD@{1}..HEAD@{0}",
         "git log --oneline main@{1}..main@{0}",
     ],
@@ -1265,7 +1262,7 @@ def test_braces_that_only_print_or_stay_literal_are_no_match(command):
         "rg -l gh *.md *.py",
     ],
 )
-def test_globs_that_cannot_name_pr_or_create_are_not_candidates(command):
+def test_fixed_suffix_globs_do_not_supply_execution_roles(command):
     for base in (None, "master"):
         result = scan_pr_create(command, expected_base=base)
         assert result.kind is ScanKind.NO_MATCH, (base, result)
@@ -1296,14 +1293,14 @@ def test_expansions_that_can_name_pr_create_stay_ambiguous(command):
     [
         "rtk gh pr list --label new",
         "grep -n gh README.md",
-        'grep -n "$PAT" docs/*.md skills/*/SKILL.md',
-        "rg $Q src/*.rs tests/*.rs",
-        "cat $D/a* $D/b* $D/c*",
-        "cat $(ls) $(ls) $(ls)",
-        "cat *",
-        "ls -la *",
-        "du -sh *",
-        "ls *.c *.h *.txt",
+        'grep -n "$PAT" "docs/*.md" "skills/*/SKILL.md"',
+        'rg "$Q" "src/*.rs" "tests/*.rs"',
+        'cat "$D/a*" "$D/b*" "$D/c*"',
+        'cat "$(ls)" "$(ls)" "$(ls)"',
+        'cat "*"',
+        'ls -la "*"',
+        'du -sh "*"',
+        'ls "*.c" "*.h" "*.txt"',
     ],
 )
 def test_ordinary_expansion_commands_stay_no_match(command):
@@ -1438,23 +1435,21 @@ def test_brace_group_after_an_empty_quote_is_ambiguous(command):
         assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
 
 
-# A simple `${...}` or `$[...]` ends at its first `}` or `]` in bash too, so the
-# parser keeps it inside the word, and its braces do not open a brace group.
-# Inside double quotes a blank, `;` or `|` is part of it. `$${x}` is `$$` and
-# `{x}` in bash, still one word.
+# Simple parameter and arithmetic regions stay within the lexical word.
+# Quoting protects lexical boundaries around shell metacharacters.
 @pytest.mark.parametrize(
     "command",
     [
-        'first="${sh%% *}"; echo $first',
+        'first="${sh%% *}"; echo "$first"',
         'b="${spec%% *}"; want="${spec#* }"',
-        "ls ${dir:-/tmp} | head",
-        "echo ${x:-}}",
-        'echo ${HOME}/x; echo ${#arr[@]}; echo "${arr[@]}"; echo ${@:2}; '
-        "echo ${x//a/b}; echo ${x:-$HOME}",
-        'echo $[1+2] "$[ 1 + 2 ]"',
+        'ls "${dir:-/tmp}" | head',
+        'echo "${x:-}}"',
+        'echo "${HOME}/x"; echo "${#arr[@]}"; echo "${arr[*]}"; '
+        'echo "${x//a/b}"; echo "${x:-$HOME}"',
+        'echo "$[1+2]" "$[ 1 + 2 ]"',
         'echo "${x:-a b; c|d}"',
-        "echo $${x}",
-        "echo ${x[0]} ${a[i+1]}",
+        "echo '$${x}'",
+        'echo "${x[0]}" "${a[i+1]}"',
     ],
 )
 def test_simple_parameter_and_bracket_expansions_are_no_match(command):
@@ -1683,16 +1678,20 @@ def test_brace_words_outside_data_commands_are_refused_even_without_gh(command):
 @pytest.mark.parametrize(
     ("command", "kind"),
     [
-        pytest.param("gh pr " + "*" * 200 + "z", ScanKind.NO_MATCH, id="gh-pr-200-stars-z"),
+        pytest.param("gh pr " + "*" * 200 + "z", ScanKind.AMBIGUOUS_CANDIDATE, id="gh-pr-200-stars-z"),
         pytest.param(
-            "rtk gh pr " + "*" * 200 + "z", ScanKind.NO_MATCH, id="rtk-gh-pr-200-stars-z"
+            "rtk gh pr " + "*" * 200 + "z", ScanKind.AMBIGUOUS_CANDIDATE, id="rtk-gh-pr-200-stars-z"
         ),
-        pytest.param("rtk " + "gh $a " * 2000, ScanKind.NO_MATCH, id="rtk-2000-gh-var"),
+        pytest.param(
+            "rtk " + "gh $a " * 2000,
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            id="rtk-2000-gh-var",
+        ),
         pytest.param("rtk gh " + "-R " * 2046 + "x", ScanKind.NO_MATCH, id="rtk-gh-2046-repo-options"),
         pytest.param("A=$x " * 4000 + "true", ScanKind.NO_MATCH, id="4000-dynamic-assignments"),
         pytest.param(
             "rtk " + ("x" + "*" * 4090 + "z ") * 60,
-            ScanKind.NO_MATCH,
+            ScanKind.AMBIGUOUS_CANDIDATE,
             id="rtk-60-long-star-runs",
         ),
         pytest.param(
@@ -1712,17 +1711,16 @@ def test_brace_words_outside_data_commands_are_refused_even_without_gh(command):
             ScanKind.AMBIGUOUS_CANDIDATE,
             id="rtk-60-wide-braced-star-runs",
         ),
-        # Forty star-first words spend the whole step budget, and the words left
-        # unmatched are then assumed to match anything. Twenty stay within it.
+        # Repeated long path patterns remain bounded at both input sizes.
         pytest.param(
             "rtk " + "".join("*" * 4000 + f"{n:03d} " for n in range(20)),
-            ScanKind.NO_MATCH,
-            id="star-first-words-within-match-budget",
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            id="20-long-path-patterns",
         ),
         pytest.param(
             "rtk " + "".join("*" * 4000 + f"{n:03d} " for n in range(40)),
             ScanKind.AMBIGUOUS_CANDIDATE,
-            id="exhausted-match-budget-fails-safe",
+            id="40-long-path-patterns",
         ),
     ],
 )
@@ -1815,9 +1813,11 @@ def test_shells_reading_stdin_are_refused_even_without_gh(command):
     [
         "bash -c 'ls'",
         "bash ./run.sh",
-        'bash "$A/x.sh" arg',
-        'bash "$x" | cat',
+        "bash './scripts/task[1].sh'",
+        'bash -- "$A/x.sh" arg',
+        'bash -- "$x" | cat',
         "bash --version",
+        'bash --version "$query"',
         "source /dev/null",
         "bash -c 'source /dev/null'",
         'case "$c" in node|bash) echo hi ;; esac',
@@ -2022,8 +2022,8 @@ def test_quoted_shell_script_still_reaches_the_pr_create_judgment():
         "/bin/echo hello",
         "f() { :; }; echo hello",
         "./launch/echo hello",
-        "$(echo ls) -l",
-        "$(echo git) status",
+        '"$(echo ls)" -l',
+        '"$(echo git)" status',
     ],
 )
 def test_data_commands_without_pr_create_words_stay_no_match(command):
@@ -2159,15 +2159,15 @@ def test_stdin_shells_are_refused_by_name(command):
         "env -u FOO ls",
         "/usr/bin/time -o out.txt make",
         "busybox ls",
-        "echo $a $b $c",
-        'nohup bash "$F/run.sh" > "$F/run.log" 2>&1 < /dev/null &',
+        'echo "$a" "$b" "$c"',
+        'nohup bash -- "$F/run.sh" > "$F/run.log" 2>&1 < /dev/null &',
         "setsid nohup bash run-chain.sh > chain.log 2>&1 < /dev/null &",
-        'x=-s; bash "$x" < /dev/null',
+        'x=./run.sh; bash -- "$x" < /dev/null',
         'echo "cd=$(type -t cd) BASH_ENV=[${BASH_ENV-}] ENV=[${ENV-}]"',
         "env | grep -c -E '^(BASH_ENV|ENV)=.+'",
-        "echo $BASH_ENV",
+        'echo "$BASH_ENV"',
         "BASH_ENV=/tmp/startup bash -c 'echo ok'",
-        "echo $BASH_ENV | cat",
+        'echo "$BASH_ENV" | cat',
     ],
 )
 def test_round_1_scripts_and_unrelated_commands_stay_no_match(command):
@@ -2252,24 +2252,29 @@ def test_floor_is_a_byte_copy_of_a_merged_scanner():
 
 
 def _set_own_verdict(monkeypatch, outcome):
-    def judge(*args, **kwargs):
-        if isinstance(outcome, BaseException):
-            raise outcome
-        return outcome
-
-    monkeypatch.setattr(shell_scan, "_scan_context", judge)
+    monkeypatch.setattr(shell_scan, "_scan_context", lambda *args, **kwargs: outcome)
 
 
 _REFUSED_BY_THE_FLOOR = "f() { :; }; coproc exec -a gh -R o/r pr create"
 
 
-def test_an_unexpected_scan_error_falls_back_to_the_floor(monkeypatch):
-    # The gate lets a command through when the scan raises.
-    _set_own_verdict(monkeypatch, ValueError("unexpected"))
-    assert scan_pr_create(_REFUSED_BY_THE_FLOOR) == ScanResult(
-        ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR"
-    )
-    assert scan_pr_create("{ echo hi; }") == ScanResult(ScanKind.NO_MATCH)
+@pytest.mark.parametrize(
+    "scanner", [shell_scan, shell_scan.shell_scan_floor], ids=["primary", "floor"]
+)
+def test_an_unexpected_scan_error_blocks_at_the_public_gate(scanner, monkeypatch, tmp_path):
+    def fail(*args, **kwargs):
+        raise ValueError("unexpected scanner error")
+
+    monkeypatch.setattr(scanner, "_scan_context", fail)
+    command = "printf notes"
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base) == ScanResult(
+            ScanKind.AMBIGUOUS_CANDIDATE, "SCAN_FAILURE"
+        )
+    decision = evaluate_gate(tmp_path, command)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+    assert decision.reason == "SCAN_FAILURE"
 
 
 @pytest.mark.parametrize(
@@ -2304,16 +2309,6 @@ def test_verdicts_that_agree_pass_through():
     assert scan_pr_create(cd, expected_base="master") == ScanResult(
         ScanKind.AMBIGUOUS_CANDIDATE, "UNSAFE_PR_CONTEXT"
     )
-
-
-def test_a_floor_error_keeps_the_own_verdict(monkeypatch):
-    from pre_pr_tribunal import shell_scan_floor
-
-    def fail(*args, **kwargs):
-        raise ValueError("unexpected")
-
-    monkeypatch.setattr(shell_scan_floor, "_scan_context", fail)
-    assert scan_pr_create("gh pr create --fill") == ScanResult(ScanKind.PR_CREATE)
 
 
 # An unquoted heredoc delimiter makes bash expand the body before the command
@@ -2555,10 +2550,10 @@ def test_parser_refuses_a_paren_after_a_word_in_a_group(command):
         "case a in a) echo hi;; esac\n",
         "f() { echo hi; }; f\n",
         "x=$(echo 'case')\n",
-        "echo $((1+2))\n",
+        'echo "$((1+2))"\n',
         "x=$(( (a+b) * 2 ))\n",
-        "echo $(( $((1)) + 1 ))\n",
-        "for ((i=0;i<3;i++)); do echo $i; done\n",
+        'echo "$(( $((1)) + 1 ))"\n',
+        'for ((i=0;i<3;i++)); do echo "$i"; done\n',
         "(( (1) )) && echo ok\n",
         "n=$((n + $(echo 2)))\n",
     ],
@@ -2566,3 +2561,885 @@ def test_parser_refuses_a_paren_after_a_word_in_a_group(command):
 def test_parens_bash_pairs_the_same_way_stay_no_match(command):
     assert scan_pr_create(command).kind is ScanKind.NO_MATCH
     assert not shell_scan._has_unquoted_candidate_hint(command)
+
+
+@pytest.mark.parametrize(
+    "operand",
+    [
+        ">{} value",
+        "<<<{} value",
+        "<<{}\nvalue\n{}\n",
+    ],
+)
+def test_case_redirect_operand_in_a_group_is_conservatively_refused(
+    operand, tmp_path
+):
+    keyword = "case"
+    command = "x=$(printf " + operand.format(keyword, keyword) + ")\n"
+
+    assert shell_scan._scan_own(command) == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "UNMODELED_EXPANSION"
+    )
+    assert shell_scan._has_unquoted_candidate_hint(command)
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base).kind is (
+            ScanKind.AMBIGUOUS_CANDIDATE
+        )
+    decision = evaluate_gate(tmp_path, command)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+
+
+@pytest.mark.parametrize(
+    "operand",
+    [
+        ">'{}' value",
+        "<<<'{}' value",
+        "<<'{}'\nvalue\n{}\n",
+    ],
+)
+def test_quoted_case_redirect_operand_in_a_group_stays_data(operand, tmp_path):
+    keyword = "case"
+    command = "x=$(printf " + operand.format(keyword, keyword) + ")\n"
+
+    assert shell_scan._scan_own(command).kind is ScanKind.NO_MATCH
+    assert not shell_scan._has_unquoted_candidate_hint(command)
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base).kind is ScanKind.NO_MATCH
+    decision = evaluate_gate(tmp_path, command)
+    assert not decision.block
+    assert decision.code is GateCode.NOT_PR_CREATE
+
+
+def test_backquote_boundary_precedes_inner_single_quote_state(tmp_path):
+    command = "x=`printf '`' rest`\n"
+
+    assert shell_scan._scan_own(command) == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "UNMODELED_EXPANSION"
+    )
+    assert shell_scan._has_unquoted_candidate_hint(command)
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base).kind is (
+            ScanKind.AMBIGUOUS_CANDIDATE
+        )
+    decision = evaluate_gate(tmp_path, command)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+
+
+def test_heredoc_hint_visits_each_active_substitution(monkeypatch, tmp_path):
+    command = "cat <<EOF\n$(:) ordinary's text\n# narrative marker\n`:`\nEOF\n"
+    visited = []
+    original = shell_scan._scan_parsed_context
+
+    def record_context(context, *args, **kwargs):
+        words = [
+            token.word.text
+            for token in context.tokens
+            if token.kind == "WORD" and token.word is not None
+        ]
+        visited.append(words)
+        return original(context, *args, **kwargs)
+
+    monkeypatch.setattr(shell_scan, "_scan_parsed_context", record_context)
+
+    assert not shell_scan._has_unquoted_candidate_hint(command)
+    assert visited == [[":"], [":"]]
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base).kind is ScanKind.NO_MATCH
+    decision = evaluate_gate(tmp_path, command)
+    assert not decision.block
+    assert decision.code is GateCode.NOT_PR_CREATE
+
+
+@pytest.mark.parametrize(
+    ("preceding", "trace_prompt", "startup_unknown", "startup_xtrace"),
+    [
+        pytest.param("export PS4=trace", True, False, False, id="trace-export"),
+        pytest.param("PS4=trace", True, False, False, id="trace-assignment"),
+        pytest.param("export SHELLOPTS", False, False, True, id="options-export"),
+        pytest.param("env export SHELLOPTS", False, False, True, id="wrapped-options-export"),
+        pytest.param('export -- "$setting"', True, True, True, id="export"),
+        pytest.param('declare -x -- "$setting"', True, True, True, id="declare"),
+        pytest.param('typeset -x -- "$setting"', True, True, True, id="typeset"),
+        pytest.param('export -- THEME="$setting"', False, False, False, id="known-name"),
+    ],
+)
+def test_prior_environment_reaches_later_nested_data(
+    preceding, trace_prompt, startup_unknown, startup_xtrace, monkeypatch
+):
+    command = f"{preceding}; value=$(printf notes)"
+    expected = shell_scan._ShellEnvironment(
+        startup_file_unknown=startup_unknown,
+        trace_prompt_set=trace_prompt,
+        startup_xtrace=startup_xtrace,
+    )
+    budget = shell_scan._Budget()
+    context = shell_scan._Parser(command, budget).parse(depth=0)
+    nested_environments = []
+    original = shell_scan._scan_simple_command
+
+    def record_environment(tokens, depth, current_budget, *args, **kwargs):
+        words = [
+            token.word.text
+            for token in tokens
+            if token.kind == "WORD"
+            and token.role == "NORMAL"
+            and token.word is not None
+        ]
+        if words == ["printf", "notes"]:
+            nested_environments.append(current_budget.environment)
+        return original(tokens, depth, current_budget, *args, **kwargs)
+
+    monkeypatch.setattr(shell_scan, "_scan_simple_command", record_environment)
+
+    assert not shell_scan._scan_parsed_context(
+        context, budget, inherited_stdin=False
+    )
+    assert nested_environments == [expected]
+    hint = shell_scan._StreamingHint(command, shell_scan._HintWork(), inherited_stdin=False)
+    assert not hint.run()
+    assert hint.frames[0].environment == expected
+
+
+def test_hint_heredoc_child_receives_inherited_pipeline_input(monkeypatch):
+    inherited_input = []
+    original = shell_scan._scan_parsed_context
+
+    def record_input(context, *args, **kwargs):
+        inherited_input.append(kwargs["inherited_stdin"])
+        return original(context, *args, **kwargs)
+
+    monkeypatch.setattr(shell_scan, "_scan_parsed_context", record_input)
+
+    assert not shell_scan._hint_heredoc_has_candidate(
+        "$(:)\n",
+        inherited_stdin=True,
+        environment=shell_scan._ShellEnvironment(),
+    )
+    assert inherited_input == [True]
+
+
+def test_public_hint_preserves_input_for_each_pending_heredoc(monkeypatch):
+    command = (
+        "cat <<LEFT\n$(: left)\nLEFT\n"
+        "printf notes | cat <<RIGHT\n$(: right)\nRIGHT\n"
+    )
+    visited = []
+    original = shell_scan._scan_parsed_context
+
+    def record_input(context, *args, **kwargs):
+        words = [
+            token.word.text
+            for token in context.tokens
+            if token.kind == "WORD" and token.word is not None
+        ]
+        if words and words[0] == ":":
+            visited.append((words[1], kwargs["inherited_stdin"]))
+        return original(context, *args, **kwargs)
+
+    monkeypatch.setattr(shell_scan, "_scan_parsed_context", record_input)
+
+    assert not shell_scan._has_unquoted_candidate_hint(command)
+    assert visited == [("left", False), ("right", True)]
+
+
+def test_env_split_child_receives_inherited_input(monkeypatch):
+    inherited_input = []
+    original = shell_scan._scan_simple_command
+
+    def record_input(tokens, *args, **kwargs):
+        inherited_input.append(kwargs["piped"])
+        return original(tokens, *args, **kwargs)
+
+    monkeypatch.setattr(shell_scan, "_scan_simple_command", record_input)
+    budget = shell_scan._Budget()
+
+    shell_scan._scan_env_split_string(
+        shell_scan._Word("printf\\_notes"),
+        [],
+        0,
+        budget,
+        None,
+        inherited_stdin=True,
+    )
+    assert inherited_input == [True]
+
+
+def test_hint_env_split_preserves_arguments_and_trailing_file_input(monkeypatch):
+    calls = []
+    original = shell_scan._scan_env_split_string
+
+    def record_split(word, suffix, *args, inherited_stdin, **kwargs):
+        calls.append((word.text, [arg.text for arg in suffix], inherited_stdin))
+        return original(word, suffix, *args, inherited_stdin=inherited_stdin, **kwargs)
+
+    monkeypatch.setattr(shell_scan, "_scan_env_split_string", record_split)
+    work = shell_scan._HintWork()
+    scanner = shell_scan._StreamingHint(
+        "env -S 'printf\\_%s' 'two words' < ./input.txt",
+        work,
+        inherited_stdin=False,
+    )
+
+    assert not scanner.run()
+    assert calls == [("printf\\_%s", ["two words"], True)]
+
+
+def test_env_split_with_unmodeled_argument_boundaries_is_ambiguous():
+    command = "env -S 'printf notes; printf more' tail"
+
+    assert scan_pr_create(command) == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "ENV_SPLIT_STRING"
+    )
+    assert shell_scan._has_unquoted_candidate_hint(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("$formatter ./notes", id="unbraced-parameter"),
+        pytest.param("${formatter} ./notes", id="braced-parameter"),
+        pytest.param("value=$(( '1)' + 1 ))", id="arithmetic-quote"),
+        pytest.param('value=$(( items["key"] + 1 ))', id="array-index"),
+        pytest.param('display() { "$1"; }; display notes', id="function-parameter"),
+        pytest.param('function display { "$formatter"; }; display', id="function-body"),
+        pytest.param('display() { :; }; "$formatter"', id="function-then-dynamic-command"),
+        pytest.param('"$formatter" <<< "notes"', id="here-string"),
+        pytest.param('printf notes | "$formatter"', id="piped-command"),
+        pytest.param('env -- "$formatter" < ./notes', id="wrapped-input"),
+        pytest.param("bash --rcfile /dev/fd/6 ./script", id="startup-file-option"),
+        pytest.param("source ../dev/fd/6 < ./notes", id="relative-input-descriptor"),
+        pytest.param('printf notes | ("$formatter")', id="piped-group"),
+        pytest.param("PS4=trace bash -x -c ':'", id="trace-prompt"),
+        pytest.param("env 'BASH_FUNC_display%%=' true", id="imported-function"),
+        pytest.param('export "$setting"; bash -c "printf notes" < ./notes', id="dynamic-export"),
+    ],
+)
+def test_unresolved_execution_context_is_refused_by_the_gate(command, tmp_path):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE
+    assert shell_scan._has_unquoted_candidate_hint(command)
+    decision = evaluate_gate(tmp_path, command)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+
+
+def _fixture_words(*words):
+    return [
+        shell_scan._Token(
+            "WORD", index, index + 1,
+            word=shell_scan._Word(word) if isinstance(word, str) else word,
+        )
+        for index, word in enumerate(words)
+    ]
+
+
+def _parsed_command_fixture(monkeypatch, tokens):
+    # Inject the parser's word roles rather than running an input command.
+    command = "review-fixture"
+    parse = shell_scan._Parser.parse
+
+    def parse_fixture(parser, depth, terminator=None):
+        if parser.command == command:
+            return shell_scan._Context(depth=depth, tokens=tokens)
+        return parse(parser, depth, terminator)
+
+    monkeypatch.setattr(shell_scan._Parser, "parse", parse_fixture)
+    return command
+
+
+@pytest.mark.parametrize(
+    ("prefix", "assignment", "redirected", "denied"),
+    [
+        pytest.param(("review-data",), False, False, True, id="argument"),
+        pytest.param(("cd",), False, False, True, id="directory-argument"),
+        pytest.param(("exec", "-a"), False, False, True, id="wrapper-option-value"),
+        pytest.param(("command",), True, False, True, id="wrapped-assignment-shaped-argument"),
+        pytest.param(("env",), True, False, True, id="environment-argument"),
+        pytest.param(("review-data",), False, True, False, id="redirect-operand"),
+        pytest.param((), True, False, False, id="shell-assignment"),
+    ],
+)
+def test_word_splitting_guard_respects_argument_role(
+    prefix, assignment, redirected, denied, monkeypatch, tmp_path
+):
+    text = "REVIEW_FIELD=value" if assignment else "review-value"
+    word = shell_scan._Word(
+        text, quoted=True, dynamic=True, assignment=assignment, may_expand_to_multiple_words=True
+    )
+    token = _fixture_words(word)[0]
+    tokens = _fixture_words(*prefix)
+    if redirected:
+        tokens.append(shell_scan._Token("REDIR", -1, -1, value=">"))
+        token.role = "REDIR"
+    tokens.append(token)
+    command = _parsed_command_fixture(monkeypatch, tokens)
+    kind = ScanKind.AMBIGUOUS_CANDIDATE if denied else ScanKind.NO_MATCH
+
+    for base in (None, "master"):
+        assert shell_scan._scan_own(command, expected_base=base).kind is kind
+        assert scan_pr_create(command, expected_base=base).kind is kind
+    assert evaluate_gate(tmp_path, command).block == denied
+
+    hint = shell_scan._StreamingHint("", shell_scan._HintWork(), inherited_stdin=False)
+    frame = hint.frames[-1]
+    for literal in prefix:
+        frame.started = True
+        frame.chars = list(literal)
+        assert not hint._finish_word(frame)
+    if redirected:
+        frame.skip_operand = "REDIR"
+        frame.saved_phase = frame.phase
+    frame.started = frame.quoted = frame.dynamic = frame.may_expand_to_multiple_words = True
+    frame.assignment = assignment
+    frame.chars = list(text)
+    assert hint._finish_word(frame) == denied
+
+
+@pytest.mark.parametrize("force_hint", [False, True], ids=["parsed", "byte-limit"])
+@pytest.mark.parametrize(
+    ("fragment", "denied"),
+    [
+        pytest.param('"prefix"$review_value', True, id="unquoted-fragment"),
+        pytest.param('"prefix$review_value"', False, id="quoted-value"),
+        pytest.param("$(printf note)", True, id="command-substitution"),
+        pytest.param('"$(printf note)"', False, id="quoted-command-substitution"),
+        pytest.param("`printf note`", True, id="backquote-substitution"),
+        pytest.param('"`printf note`"', False, id="quoted-backquote-substitution"),
+        pytest.param("$((1+2))", True, id="arithmetic-expansion"),
+        pytest.param('"$((1+2))"', False, id="quoted-arithmetic-expansion"),
+        pytest.param("*", True, id="unrestricted-pathname-expansion"),
+        pytest.param("*.txt", False, id="literal-extension"),
+        pytest.param("docs/**/notes-?.md", False, id="literal-extension-with-directories"),
+        pytest.param("notes-[ab].txt", False, id="literal-extension-bracket-pattern"),
+        pytest.param("${review_value}.txt", True, id="field-splitting-with-extension"),
+        pytest.param('"notes-*.txt"', False, id="quoted-pattern"),
+        pytest.param(r"notes-\*.txt", False, id="escaped-pattern"),
+        pytest.param("notes[", False, id="literal-bracket"),
+        pytest.param("@(note|draft)", True, id="extended-pattern"),
+        pytest.param('"$@"', True, id="quoted-positional-list"),
+        pytest.param('"$*"', False, id="quoted-positional-scalar"),
+        pytest.param('"${review_values[@]}"', True, id="quoted-array-list"),
+    ],
+)
+def test_expansion_cardinality_reaches_public_gate(fragment, denied, force_hint, monkeypatch, tmp_path):
+    command = "review-data " + fragment
+    if force_hint:
+        monkeypatch.setattr(shell_scan, "MAX_COMMAND_BYTES", len(command.encode()) - 1)
+
+    assert shell_scan._has_unquoted_candidate_hint(command) == denied
+    kind = ScanKind.AMBIGUOUS_CANDIDATE if denied else ScanKind.NO_MATCH
+    for base in (None, "master"):
+        assert shell_scan._scan_own(command, expected_base=base).kind is kind
+        assert scan_pr_create(command, expected_base=base).kind is kind
+    assert evaluate_gate(tmp_path, command).block == denied
+
+
+def test_fixed_suffix_glob_summary_keeps_option_and_cardinality():
+    parser = shell_scan._Parser("notes-*.txt", shell_scan._Budget())
+    word, _, _ = parser._parse_word(0)
+
+    assert shell_scan._compute_word_traits(word) == (
+        shell_scan._TRAIT_OPTION | shell_scan._TRAIT_SEVERAL
+    )
+    suffix = shell_scan._summary_step(word, shell_scan._REACH_G)
+    assert suffix & shell_scan._REACH_G
+    assert suffix & shell_scan._REACH_GV
+    assert not suffix & shell_scan._REACH_P
+
+
+def test_fixed_suffix_glob_does_not_clear_pending_hint_state():
+    frame = shell_scan._HintFrame(
+        phase="COMMAND_ARGUMENTS",
+        started=True,
+        command_word_seen=True,
+        shell_expansion=True,
+        may_expand_to_multiple_words=True,
+        gh_state=1,
+        chars=list("notes-*.txt"),
+    )
+    hint = shell_scan._StreamingHint("", shell_scan._HintWork(), inherited_stdin=False)
+    assert hint._finish_word(frame)
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["bash -c notes-*.txt", "eval notes-*.txt", "source notes-*.txt"],
+)
+def test_fixed_suffix_glob_keeps_script_operand_refusal(command):
+    assert shell_scan._has_unquoted_candidate_hint(command)
+    assert scan_pr_create(command).kind is ScanKind.AMBIGUOUS_CANDIDATE
+
+
+def test_leading_assignment_list_cannot_supply_command_arguments(monkeypatch):
+    words = [
+        shell_scan._Word(text, dynamic=True, assignment=True, may_expand_to_multiple_words=True)
+        for text in ("FIRST=value", "SECOND=value")
+    ]
+    command = _parsed_command_fixture(monkeypatch, _fixture_words(*words))
+    for base in (None, "master"):
+        assert shell_scan._scan_own(command, expected_base=base).kind is ScanKind.NO_MATCH
+
+
+@pytest.mark.parametrize(
+    ("fragment", "may_expand_to_multiple_words"),
+    [
+        pytest.param("$name", True, id="unbraced"),
+        pytest.param("${name}", True, id="braced"),
+        pytest.param('"prefix"$name', True, id="mixed-quoting"),
+        pytest.param('"$name"', False, id="quoted"),
+        pytest.param(r"\$name", False, id="escaped"),
+        pytest.param("price$", False, id="literal-dollar"),
+        pytest.param("$[1+2]", True, id="legacy-arithmetic"),
+        pytest.param('"$[1+2]"', False, id="quoted-legacy-arithmetic"),
+    ],
+)
+def test_expansion_marker_matches_in_both_lexers(
+    fragment, may_expand_to_multiple_words, monkeypatch
+):
+    parser = shell_scan._Parser(fragment, shell_scan._Budget())
+    word, _, _ = parser._parse_word(0)
+    assert word.may_expand_to_multiple_words == may_expand_to_multiple_words
+
+    markers = []
+    hint = shell_scan._StreamingHint(fragment, shell_scan._HintWork(), inherited_stdin=False)
+
+    def record_word(frame):
+        if frame.started:
+            markers.append(frame.may_expand_to_multiple_words)
+        frame.reset_word()
+        return False
+
+    monkeypatch.setattr(hint, "_finish_word", record_word)
+    assert not hint.run()
+    assert markers == [may_expand_to_multiple_words]
+
+
+@pytest.mark.parametrize("unresolved", ["dynamic", "shell_expansion"])
+def test_unresolved_inline_script_is_refused_without_candidate_text(
+    unresolved, monkeypatch, tmp_path
+):
+    flags = {unresolved: True}
+    script = shell_scan._Word("", **flags)
+    if script.dynamic:
+        script.nested.append(shell_scan._Context(depth=1))
+    command = _parsed_command_fixture(monkeypatch, _fixture_words("bash", "-c", script))
+    expected = ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "DYNAMIC_SHELL_SCRIPT")
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base) == expected
+    decision = evaluate_gate(tmp_path, command)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+    assert decision.reason == "DYNAMIC_SHELL_SCRIPT"
+
+    hint = shell_scan._StreamingHint("", shell_scan._HintWork(), inherited_stdin=False)
+    frame = shell_scan._HintFrame(phase="SHELL_SCRIPT", started=True, **flags)
+    assert hint._finish_word(frame)
+
+
+@pytest.mark.parametrize("unresolved", ["dynamic", "shell_expansion"])
+@pytest.mark.parametrize(
+    "value_option", [None, "--rcfile", "-o"], ids=["option", "file-option-value", "flag-value"]
+)
+def test_unresolved_shell_option_is_refused_before_script_classification(
+    unresolved, value_option, monkeypatch, tmp_path
+):
+    flags = {unresolved: True}
+    option = shell_scan._Word("review-option", **flags)
+    prefix = ("bash", value_option) if value_option else ("bash",)
+    command = _parsed_command_fixture(
+        monkeypatch, _fixture_words(*prefix, option, "review-operand")
+    )
+    expected = ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "DYNAMIC_SHELL_SCRIPT")
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base) == expected
+    decision = evaluate_gate(tmp_path, command)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+    assert decision.reason == "DYNAMIC_SHELL_SCRIPT"
+
+    hint = shell_scan._StreamingHint("", shell_scan._HintWork(), inherited_stdin=False)
+    frame = shell_scan._HintFrame(
+        phase="SHELL_OPTION_VALUE" if value_option else "SHELL_OPTION",
+        shell_option=value_option or "",
+        started=True,
+        **flags,
+    )
+    assert hint._finish_word(frame)
+
+
+@pytest.mark.parametrize("unresolved", ["dynamic", "shell_expansion"])
+@pytest.mark.parametrize(
+    ("wrapper", "boundary", "directory_unknown"),
+    [
+        pytest.param((), ";", True, id="same-shell"),
+        pytest.param(("command",), ";", True, id="command"),
+        pytest.param(("command", "--"), ";", True, id="command-terminator"),
+        pytest.param(("command", "-v"), ";", False, id="command-lookup"),
+        pytest.param(("builtin",), ";", True, id="builtin"),
+        pytest.param(("time",), ";", True, id="shell-time"),
+        pytest.param(("env", "--"), ";", True, id="env"),
+        pytest.param(("env", "-S", "--"), ";", True, id="split-env"),
+        pytest.param(
+            ("env", "-C", "./project", "-S", "--"), ";", True, id="split-env-with-directory"
+        ),
+        pytest.param(("/usr/bin/env", "-S", "--"), "subshell", False, id="isolated-split-env"),
+        pytest.param(("exec",), ";", True, id="exec"),
+        pytest.param(("nice",), ";", True, id="nice"),
+        pytest.param(("busybox",), ";", True, id="applet"),
+        pytest.param(("coproc",), ";", True, id="coproc-word"),
+        pytest.param(("/usr/bin/env", "--"), ";", True, id="path-env"),
+        pytest.param(("command", "/usr/bin/env", "--"), ";", True, id="nested-path-env"),
+        pytest.param(("/usr/bin/env", "--"), "subshell", False, id="isolated-path-env"),
+        pytest.param(("exec",), "&", False, id="background-exec"),
+        pytest.param((), "|", False, id="pipeline-left"),
+        pytest.param((), "&", False, id="background"),
+        pytest.param((), "subshell", False, id="subshell"),
+    ],
+)
+def test_unresolved_executable_directory_uncertainty_keeps_scope(
+    unresolved, wrapper, boundary, directory_unknown, monkeypatch, tmp_path
+):
+    flags = {unresolved: True}
+    producer = _fixture_words(*wrapper, shell_scan._Word("review-program", **flags))
+    if boundary == "subshell":
+        child = shell_scan._Context(depth=1, tokens=producer)
+        producer = [shell_scan._Token("NESTED", -1, -1, nested=child)]
+    else:
+        producer.append(shell_scan._Token("OP", -1, -1, value=boundary))
+    command = _parsed_command_fixture(
+        monkeypatch, producer + _fixture_words("bash", "./notes.sh")
+    )
+    expected = (
+        ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "SHELL_STDIN_SCRIPT")
+        if directory_unknown
+        else ScanResult(ScanKind.NO_MATCH)
+    )
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base) == expected
+    assert evaluate_gate(tmp_path, command).block == directory_unknown
+
+    work = shell_scan._HintWork()
+    hint = shell_scan._StreamingHint("", work, inherited_stdin=False)
+    if boundary == "subshell":
+        hint._push_command(")", compound=True)
+    frame = hint.frames[-1]
+    for word in wrapper:
+        frame.chars = list(word)
+        frame.started = True
+        assert not hint._finish_word(frame)
+    frame.chars = list("review-program")
+    frame.started = True
+    setattr(frame, unresolved, True)
+    assert not hint._end_command(frame, isolated=boundary in {"|", "&"})
+    if boundary == "subshell":
+        hint._pop_frame()
+    environment = hint.frames[-1].environment
+    assert environment.directory_unknown == directory_unknown
+    consumer = shell_scan._StreamingHint(
+        "bash ./notes.sh", work, inherited_stdin=boundary == "|", environment=environment
+    )
+    assert consumer.run() == directory_unknown
+
+
+def test_literal_ansi_escape_in_inline_script_stays_inspectable():
+    command = r"bash -c $'printf\nnotes'"
+    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+    assert not shell_scan._has_unquoted_candidate_hint(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("cd ./project; bash ./notes.sh", id="directory-change"),
+        pytest.param(
+            "cd /workspace/project && source ./settings", id="absolute-directory-relative-source"
+        ),
+        pytest.param("command pushd ./project; source ./settings", id="builtin-wrapper"),
+        pytest.param("builtin popd; bash --rcfile=./settings -c ':'", id="startup-option"),
+        pytest.param("env --chdir ./project bash ./notes.sh", id="env-long-option"),
+        pytest.param("env -C./project bash ./notes.sh", id="env-short-attached"),
+        pytest.param("nice env -C ./project bash ./notes.sh", id="nested-wrapper"),
+        pytest.param(
+            "env --chdir=./project -S 'bash ./notes.sh'", id="env-split-arguments"
+        ),
+        pytest.param("cd ./project; bash -c 'source ./settings'", id="inline-script"),
+        pytest.param("cd ./project; eval 'bash ./notes.sh'", id="eval-invocation"),
+        pytest.param("eval 'cd ./project; bash ./notes.sh'", id="eval-body"),
+        pytest.param("source ./settings; bash ./notes.sh", id="sourced-directory-state"),
+    ],
+)
+def test_relative_interpreter_path_requires_known_directory(command, tmp_path):
+    # These strings are parsed as data. Their paths name ordinary fixture files.
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base).kind is (
+            ScanKind.AMBIGUOUS_CANDIDATE
+        )
+    assert shell_scan._has_unquoted_candidate_hint(command)
+    decision = evaluate_gate(tmp_path, command)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("(cd ./project); bash ./notes.sh", id="subshell-local"),
+        pytest.param("cd ./project | true; bash ./notes.sh", id="pipeline-local"),
+        pytest.param("cd ./project & bash ./notes.sh", id="background-local"),
+        pytest.param("env -C ./project true; bash ./notes.sh", id="wrapper-local"),
+        pytest.param("env -C ./project -S 'printf notes'; bash ./notes.sh", id="split-wrapper-local"),
+        pytest.param("cd ./project; bash /workspace/notes.sh", id="absolute-operand"),
+        pytest.param(
+            "cd /workspace/project && source /workspace/project/settings",
+            id="absolute-directory-absolute-source",
+        ),
+        pytest.param("env --unset FIELD bash ./notes.sh", id="unchanged-directory"),
+        pytest.param("eval 'printf notes'", id="literal-eval-data"),
+    ],
+)
+def test_relative_interpreter_directory_scope_preserves_known_paths(command):
+    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+    assert not shell_scan._has_unquoted_candidate_hint(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'printf "%s" "$formatter"',
+        "value=$((items[0] + 1))",
+        "display() { printf notes; }; display",
+        "printf notes | (cat)",
+        "bash -x -c ':'",
+        "bash ./dev/setup.sh < ./notes",
+        "source proc/settings < ./notes",
+        "printf '%s' 'PS4=trace'; bash -x -c ':'",
+    ],
+    ids=[
+        "quoted-argument", "literal-index", "static-function", "piped-data", "default-trace",
+        "local-device-like-path", "local-process-like-path", "quoted-trace-prompt-text",
+    ],
+)
+def test_resolved_data_execution_context_stays_no_match(command):
+    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+    assert not shell_scan._has_unquoted_candidate_hint(command)
+
+
+@pytest.mark.parametrize(
+    ("descriptor", "supplies_stdin"), [("0", True), ("1", False), ("2", False)]
+)
+def test_descriptor_duplication_records_the_input_side(descriptor, supplies_stdin):
+    command = f"printf notes {descriptor}>&9"
+    context = shell_scan._Parser(command, shell_scan._Budget()).parse(depth=0)
+
+    assert shell_scan._redirects_stdin(context.tokens) is supplies_stdin
+
+
+def test_hint_passes_inherited_input_to_queued_shell_script():
+    work = shell_scan._HintWork()
+    scanner = shell_scan._StreamingHint(
+        "bash -c 'printf notes' < ./notes.txt", work, inherited_stdin=False
+    )
+
+    assert not scanner.run()
+    assert work.pop() == ("printf notes", True, shell_scan._ShellEnvironment())
+
+
+@pytest.mark.parametrize(
+    ("option", "operand", "fed", "reads_descriptor"),
+    [
+        ("--rcfile", "../dev/fd/6", True, True),
+        ("--rcfile", "../dev/fd/6", False, False),
+        ("--init-file=/proc/self/fd/5", "", False, True),
+        ("--rcfile", "dev/fd/6", True, False),
+        ("--rcfile", "./settings", True, False),
+        ("--rcfile", "/dev/null", False, False),
+    ],
+)
+def test_shell_startup_file_option_recognizes_descriptor_paths(option, operand, fed, reads_descriptor):
+    assert shell_scan._shell_option_reads_descriptor(option, operand, fed=fed) is reads_descriptor
+
+
+def test_environment_scan_recognizes_dynamic_startup_settings():
+    assert shell_scan._shell_environment('export "$setting"').startup_file_unknown
+    assert shell_scan._is_exported_function_assignment("BASH_FUNC_display%%=")
+    assert not shell_scan._shell_environment("export THEME=light").startup_file_unknown
+    assert not shell_scan._is_exported_function_assignment("BASH_FUNCTION_THEME=light")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        """env -- 'PS4=trace' bash -x -c ':'""",
+        """PS4=trace bash -o "$mode" -c ':'""",
+    ],
+    ids=["env-option-terminator", "unknown-shell-option"],
+)
+def test_explicit_trace_prompt_resolves_shell_options_conservatively(command):
+    assert scan_pr_create(command).kind is ScanKind.AMBIGUOUS_CANDIDATE
+    assert shell_scan._has_unquoted_candidate_hint(command)
+
+
+@pytest.mark.parametrize("force_hint", [False, True], ids=["regular", "byte-limit"])
+@pytest.mark.parametrize(
+    ("command", "regular_reason"),
+    [
+        pytest.param(
+            "SHELLOPTS=errexit:xtrace bash ./notes.sh", "UNMODELED_EXPANSION", id="prefix"
+        ),
+        pytest.param(
+            "env -- 'SHELLOPTS=xtrace' bash ./notes.sh",
+            "UNMODELED_EXPANSION",
+            id="option-terminator",
+        ),
+        pytest.param(
+            'env SHELLOPTS="$saved_options" bash ./notes.sh',
+            "UNMODELED_EXPANSION",
+            id="unknown-value",
+        ),
+        pytest.param(
+            'SHELLOPTS=xtrace "$display" ./notes.txt',
+            "UNMODELED_EXPANSION",
+            id="unknown-executable",
+        ),
+        pytest.param(
+            "SHELLOPTS=xtrace ./display-* ./notes.txt",
+            "UNMODELED_EXPANSION",
+            id="glob-executable",
+        ),
+        pytest.param(
+            'SHELLOPTS=xtrace busybox "$applet" ./notes.txt',
+            "UNMODELED_EXPANSION",
+            id="unknown-applet",
+        ),
+        pytest.param(
+            "export SHELLOPTS; bash ./notes.sh", "UNMODELED_EXPANSION", id="export"
+        ),
+        pytest.param(
+            "command export SHELLOPTS; bash ./notes.sh",
+            "UNMODELED_EXPANSION",
+            id="direct-writer",
+        ),
+        pytest.param(
+            "nice SHELLOPTS=xtrace bash ./notes.sh", "UNMODELED_EXPANSION", id="wrapper"
+        ),
+        pytest.param(
+            "env -S 'SHELLOPTS=xtrace' bash ./notes.sh", "ENV_SPLIT_STRING", id="split-prefix"
+        ),
+        pytest.param(
+            "env --split-string='--' SHELLOPTS=xtrace bash ./notes.sh",
+            "ENV_SPLIT_STRING",
+            id="split-suffix",
+        ),
+        pytest.param(
+            "SHELLOPTS=xtrace env -S 'bash ./notes.sh'",
+            "ENV_SPLIT_STRING",
+            id="split-inherits",
+        ),
+        pytest.param(
+            'env -S"$saved_options" printf notes', "ENV_SPLIT_STRING", id="unknown-short-split"
+        ),
+        pytest.param(
+            'env --split-string="$saved_options" printf notes',
+            "ENV_SPLIT_STRING",
+            id="unknown-long-split",
+        ),
+    ],
+)
+def test_unresolved_startup_trace_is_refused(
+    command, regular_reason, force_hint, monkeypatch, tmp_path
+):
+    if force_hint:
+        monkeypatch.setattr(shell_scan, "MAX_COMMAND_BYTES", len(command.encode()) - 1)
+    reason = "COMMAND_LIMIT" if force_hint else regular_reason
+    for base in (None, "master"):
+        expected = ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, reason)
+        assert shell_scan._scan_own(command, expected_base=base) == expected
+        assert scan_pr_create(command, expected_base=base) == expected
+    assert shell_scan._has_unquoted_candidate_hint(command)
+    decision = evaluate_gate(tmp_path, command)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+    assert decision.reason == reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "SHELLOPTS=errexit:posix bash ./notes.sh",
+        'SHELLOPTS=pipefail "$display" ./notes.txt',
+        "env -S 'SHELLOPTS=pipefail' bash ./notes.sh",
+        "printf 'SHELLOPTS=xtrace'; bash ./notes.sh",
+        "env SHELLOPTS=xtrace printf notes; bash ./notes.sh",
+        "env -S 'SHELLOPTS=xtrace' printf notes; bash ./notes.sh",
+        "(env export SHELLOPTS); bash ./notes.sh",
+        "(export SHELLOPTS); bash ./notes.sh",
+    ],
+)
+def test_startup_trace_tracks_the_shell_invocation_only(command):
+    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+    assert not shell_scan._has_unquoted_candidate_hint(command)
+
+
+def test_piped_arithmetic_command_stays_data():
+    command = "printf notes | ((1 + 1))"
+
+    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+    assert not shell_scan._has_unquoted_candidate_hint(command)
+
+
+@pytest.mark.parametrize("force_hint", [False, True], ids=["regular", "byte-limit"])
+@pytest.mark.parametrize("preceding", ["export PS4=trace", "PS4=trace"], ids=["export", "assignment"])
+def test_prior_trace_prompt_is_checked_in_later_nested_shell(
+    force_hint, preceding, monkeypatch, tmp_path
+):
+    command = f"{preceding}; (bash -x -c ':')"
+    if force_hint:
+        monkeypatch.setattr(shell_scan, "MAX_COMMAND_BYTES", len(command.encode()) - 1)
+    reason = "COMMAND_LIMIT" if force_hint else "UNMODELED_EXPANSION"
+
+    for base in (None, "master"):
+        own = shell_scan._scan_own(command, expected_base=base)
+        assert own == ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, reason)
+        assert scan_pr_create(command, expected_base=base).kind is ScanKind.AMBIGUOUS_CANDIDATE
+    assert shell_scan._has_unquoted_candidate_hint(command)
+    decision = evaluate_gate(tmp_path, command)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+
+
+@pytest.mark.parametrize(
+    "preceding",
+    [
+        pytest.param("(export PS4=trace; printf notes)", id="nested-export"),
+        pytest.param("(PS4=trace; printf notes)", id="nested-assignment"),
+        pytest.param("PS4=trace printf notes", id="command-prefix"),
+        pytest.param("env PS4=trace printf notes", id="env-prefix"),
+    ],
+)
+def test_temporary_trace_prompt_stays_scoped(preceding):
+    command = f"{preceding}; bash -x -c ':'"
+
+    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+    assert not shell_scan._has_unquoted_candidate_hint(command)
+
+
+@pytest.mark.parametrize("parent_exports", [False, True], ids=["compacted", "checkpointed"])
+def test_overflow_restores_parent_environment(monkeypatch, parent_exports):
+    monkeypatch.setattr(shell_scan, "_HINT_FRAME_LIMIT", 1)
+    scanner = shell_scan._StreamingHint("", shell_scan._HintWork(), inherited_stdin=False)
+    environment = shell_scan._ShellEnvironment(trace_prompt_set=True, startup_xtrace=True)
+    scanner._push_command(")")
+    if parent_exports:
+        scanner.overflow.command_environment = environment
+        assert not scanner._end_command(scanner.overflow)
+    scanner._push_command(")")
+    scanner.overflow.command_environment = environment
+    assert not scanner._end_command(scanner.overflow)
+    scanner._pop_frame()
+
+    initial = shell_scan._ShellEnvironment()
+    assert scanner.overflow.environment == (environment if parent_exports else initial)
+    assert scanner.overflow.entry_environment == initial

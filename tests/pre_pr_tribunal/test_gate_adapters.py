@@ -21,6 +21,7 @@ from pre_pr_tribunal import (
 from pre_pr_tribunal.gate import GateCode, evaluate_gate
 from pre_pr_tribunal.git_state import GitStateError, capture_snapshot
 from pre_pr_tribunal.model import VERDICT_SCHEMA_VERSION, Reviewer, SchemaError
+from pre_pr_tribunal.shell_scan import ScanKind, ScanResult
 from pre_pr_tribunal.verdict_store import begin_round, finalize_round, read_verdict
 from tests.pre_pr_tribunal.test_model_store import submit_reviewer_report
 
@@ -1061,28 +1062,82 @@ def test_control_and_execution_wrappers_are_command_ambiguous(
     )
 
 
-def test_scanner_exception_on_unrelated_request_is_silent(
-    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("runtime", "tool"), [("claude", "Bash"), ("codex", "shell_command")]
+)
+def test_scanner_exception_denies_with_bounded_reason(
+    runtime: str, tool: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    canary = "ghp_scanner_exception_canary_123456"
-    raw = json.dumps(payload(git_repo, "gh pr view")).encode()
+    canary = "private-scanner-exception-canary"
+    raw = json.dumps(
+        payload(tmp_path, "printf notes", camel=runtime == "codex", tool=tool)
+    ).encode()
 
     class Stdin:
         buffer = io.BytesIO(raw)
+
+    def fail(_command: str):
+        raise RuntimeError(canary)
 
     stdout = io.StringIO()
     stderr = io.StringIO()
     monkeypatch.setattr(hook_common.sys, "stdin", Stdin())
     monkeypatch.setattr(hook_common.sys, "stdout", stdout)
     monkeypatch.setattr(hook_common.sys, "stderr", stderr)
-    monkeypatch.setattr(
-        gate,
-        "scan_pr_create",
-        lambda _command: (_ for _ in ()).throw(RuntimeError(canary)),
-    )
+    monkeypatch.setattr(gate, "scan_pr_create", fail)
 
-    assert hook_common.adapter_main("claude") == 0
-    assert stdout.getvalue() == stderr.getvalue() == ""
+    assert hook_common.adapter_main(runtime) == 0
+    assert stderr.getvalue() == ""
+    output = stdout.getvalue()
+    assert canary not in output
+    decision = json.loads(output)["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "deny"
+    reason = decision["permissionDecisionReason"]
+    assert "[PRE-PR-TRIBUNAL:COMMAND_AMBIGUOUS:SCAN_FAILURE]" in reason
+
+
+@pytest.mark.parametrize("failure", ("exception", "result"))
+def test_cd_inner_scanner_failure_preserves_bounded_reason(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+):
+    command = f"cd {git_repo} && {BOUND_COMMAND}"
+    real_scan = gate.scan_pr_create
+
+    def fail_inner(candidate: str, *, expected_base: str | None = None):
+        if candidate == BOUND_COMMAND and expected_base is None:
+            if failure == "exception":
+                raise RuntimeError("private-inner-scanner-error")
+            return ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "SCAN_FAILURE")
+        return real_scan(candidate, expected_base=expected_base)
+
+    monkeypatch.setattr(gate, "scan_pr_create", fail_inner)
+
+    decision = evaluate_gate(git_repo.parent, command)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+    assert decision.reason == "SCAN_FAILURE"
+
+
+@pytest.mark.parametrize("failure", ("exception", "result"))
+def test_bound_scanner_failure_preserves_bounded_reason(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+):
+    _passing_verdict(git_repo)
+    real_scan = gate.scan_pr_create
+
+    def fail_bound(candidate: str, *, expected_base: str | None = None):
+        if expected_base is not None:
+            if failure == "exception":
+                raise RuntimeError("private-bound-scanner-error")
+            return ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "SCAN_FAILURE")
+        return real_scan(candidate, expected_base=expected_base)
+
+    monkeypatch.setattr(gate, "scan_pr_create", fail_bound)
+
+    decision = evaluate_gate(git_repo, BOUND_COMMAND)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+    assert decision.reason == "SCAN_FAILURE"
 
 
 def test_missing_verdict_requires_tribunal(git_repo: Path):

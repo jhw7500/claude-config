@@ -253,7 +253,12 @@ def _evaluate_direct_pr_create(
     if current_policy != verdict.policy:
         return _decision(True, GateCode.VERDICT_STALE)
 
-    bound_scan = scan_pr_create(command, expected_base=verdict.base_ref)
+    try:
+        bound_scan = scan_pr_create(command, expected_base=verdict.base_ref)
+    except Exception:
+        return _decision(
+            True, GateCode.COMMAND_AMBIGUOUS, "SCAN_FAILURE"
+        )
     if bound_scan.kind is not ScanKind.PR_CREATE:
         return _decision(
             True, GateCode.COMMAND_AMBIGUOUS, bound_scan.reason
@@ -368,7 +373,7 @@ def evaluate_gate(
     try:
         scan = scan_pr_create(command)
     except Exception:
-        return _decision(False, GateCode.NOT_PR_CREATE)
+        return _decision(True, GateCode.COMMAND_AMBIGUOUS, "SCAN_FAILURE")
     if scan.kind is ScanKind.NO_MATCH:
         return _decision(False, GateCode.NOT_PR_CREATE)
     if scan.kind is ScanKind.AMBIGUOUS_CANDIDATE:
@@ -393,9 +398,16 @@ def evaluate_gate(
         try:
             inner = scan_pr_create(remainder)
         except Exception:
-            return _decision(True, GateCode.COMMAND_AMBIGUOUS, scan.reason)
+            return _decision(
+                True, GateCode.COMMAND_AMBIGUOUS, "SCAN_FAILURE"
+            )
         if inner.kind is not ScanKind.PR_CREATE:
-            return _decision(True, GateCode.COMMAND_AMBIGUOUS, scan.reason)
+            reason = (
+                "SCAN_FAILURE"
+                if inner.reason == "SCAN_FAILURE"
+                else scan.reason
+            )
+            return _decision(True, GateCode.COMMAND_AMBIGUOUS, reason)
         cwd, command = Path(target), remainder
     try:
         return _evaluate_direct_pr_create(cwd, command, runtime=runtime)
