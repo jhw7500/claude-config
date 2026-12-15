@@ -152,6 +152,18 @@ for f in handoff.md resume.md; do
 done
 echo "[install] session-handoff 커맨드 링크: ~/.claude/commands/ (${COMMAND_LINKS}개)"
 
+# Codex는 기존 이어받기 명령의 본문을 이 스킬에서 읽는다.
+CODEX_SKILLS_DIR="$HOME/.codex/skills"
+HANDOFF_RESUME_SOURCE="$REPO_DIR/codex-skills/handoff-resume"
+HANDOFF_RESUME_LINK="$CODEX_SKILLS_DIR/handoff-resume"
+mkdir -p -m 0700 "$HOME/.codex" "$CODEX_SKILLS_DIR"
+if ! ln -sT -- "$HANDOFF_RESUME_SOURCE" "$HANDOFF_RESUME_LINK" 2>/dev/null &&
+   [ "$(readlink -- "$HANDOFF_RESUME_LINK" 2>/dev/null)" != "$HANDOFF_RESUME_SOURCE" ]; then
+  echo "[install] 오류: Codex handoff-resume 링크 설치 실패 ($HANDOFF_RESUME_LINK)" >&2
+  exit 1
+fi
+echo '[install] Codex 스킬 링크: ~/.codex/skills/handoff-resume'
+
 # 4) 전역 지침 머지 (env-aware) — 항상 global-guidance, 환경에 있는 것만 추가 import.
 #    OMC 블록(inline/file-split 무관)은 절대 건드리지 않고 claude-config:START/END 블록만 관리.
 CLAUDE_MD="$HOME/.claude/CLAUDE.md"
