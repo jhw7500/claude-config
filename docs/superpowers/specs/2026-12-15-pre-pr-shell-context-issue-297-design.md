@@ -86,6 +86,12 @@ heredoc은 구분자 인용과 본문 입력 소비자를 함께 기록한다. �
 [GNU Bash heredoc](https://www.gnu.org/software/bash/manual/bash.pdf#page=50),
 [힌트 경로 보고](https://github.com/jhw7500/claude-config/issues/297#issuecomment-7697998906)
 
+인용되지 않은 매개변수 확장 결과는 Bash의 단어 분할을 거쳐 여러 인자가 될 수
+있다. 정규 검사는 해당 단어가 실행 인자에서 여러 역할을 맡을 수 있다고 본다.
+힌트 검사도 인자 수가 확정되지 않으면 차단하며, 단어 일부만 인용된 경우에도
+인용 밖 확장을 확인한다. 명령 앞 셸 대입과 리다이렉션 피연산자는 해당 구문
+역할에서 검사한다. [GNU Bash 단어 분할](https://www.gnu.org/software/bash/manual/bash.pdf#page=44)
+
 ### 이관된 16개 사례의 적용 문맥
 
 행 번호는 이관 댓글 표의 사례 순서다. 각 행은 회귀 검증에서 확인할 실행 문맥을
@@ -231,13 +237,17 @@ python3 -B -m pytest -q --tb=no -p no:cacheprovider tests/pre_pr_tribunal/test_i
 ```
 
 아래 비교 명령은 `eef9c4a`의 테스트 선언에서 기준 입력 87개를 골라 두 base
-모드에서 판정을 비교한다. 옵션 종료가 확정되지 않은 4개 입력은 두 모드에서
-`DYNAMIC_SHELL_SCRIPT`로 차단된다. 나머지 166개 판정은 기준과 일치한다.
-입력 문자열은 파이썬 스캐너의 데이터로만 사용한다.
+모드에서 174개 판정을 비교한다. 148개 판정은 기준과 일치한다. 옵션 종료가
+확정되지 않은 4개 입력은 두 모드에서 `DYNAMIC_SHELL_SCRIPT`로 차단된다.
+인용되지 않은 확장이 있는 9개 입력도 두 모드에서 차단된다. 정규 검사는 7개를
+`UNKNOWN_LAUNCHER`로, 디렉터리 경로를 확정할 수 없는 1개를 `UNSAFE_PR_CONTEXT`로
+판정한다. 나머지 1개는 힌트 검사에서 `PARSE_ERROR`로 차단된다. 입력 문자열은
+파이썬 스캐너의 데이터로만 사용한다.
 
 ```bash
 python3 -B - <<'PY'
 import ast
+from collections import Counter
 import re
 import subprocess
 import sys
@@ -300,8 +310,13 @@ changes = [
     for old, new in decisions
     if old.kind.value != new.kind.value
 ]
-assert changes == [("no_match", "ambiguous_candidate", "DYNAMIC_SHELL_SCRIPT")] * 8, changes
+assert Counter(changes) == {
+    ("no_match", "ambiguous_candidate", "DYNAMIC_SHELL_SCRIPT"): 8,
+    ("no_match", "ambiguous_candidate", "UNKNOWN_LAUNCHER"): 14,
+    ("no_match", "ambiguous_candidate", "UNSAFE_PR_CONTEXT"): 2,
+    ("no_match", "ambiguous_candidate", "PARSE_ERROR"): 2,
+}, changes
 print(f"{len(commands)} input strings, {len(decisions) - len(changes)} matching decisions,"
-      f" {len(changes)} unresolved shell option decisions refused")
+      f" {len(changes)} conservative refusals")
 PY
 ```

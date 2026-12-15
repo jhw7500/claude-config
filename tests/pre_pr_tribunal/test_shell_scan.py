@@ -1245,10 +1245,10 @@ def test_brace_alternatives_can_spill_out_of_a_value_or_script(command):
         "grep -n '{a,b}' README.md",
         "jq '{a: .x, b: .y}' f.json",
         "awk '{print $1, $2}' f",
-        "f() { echo ${HOME}; }; f",
+        'f() { echo "${HOME}"; }; f',
         "a=(1); echo '{a,b}'",
-        "cd ${ROOT}/../${NAME}",
-        "cat ${dir}/../${file}",
+        'cd "${ROOT}/../${NAME}"',
+        'cat "${dir}/../${file}"',
         "git diff HEAD@{1}..HEAD@{0}",
         "git log --oneline main@{1}..main@{0}",
     ],
@@ -1298,8 +1298,8 @@ def test_expansions_that_can_name_pr_create_stay_ambiguous(command):
         "rtk gh pr list --label new",
         "grep -n gh README.md",
         'grep -n "$PAT" docs/*.md skills/*/SKILL.md',
-        "rg $Q src/*.rs tests/*.rs",
-        "cat $D/a* $D/b* $D/c*",
+        'rg "$Q" src/*.rs tests/*.rs',
+        'cat "$D"/a* "$D"/b* "$D"/c*',
         "cat $(ls) $(ls) $(ls)",
         "cat *",
         "ls -la *",
@@ -1439,23 +1439,21 @@ def test_brace_group_after_an_empty_quote_is_ambiguous(command):
         assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
 
 
-# A simple `${...}` or `$[...]` ends at its first `}` or `]` in bash too, so the
-# parser keeps it inside the word, and its braces do not open a brace group.
-# Inside double quotes a blank, `;` or `|` is part of it. `$${x}` is `$$` and
-# `{x}` in bash, still one word.
+# Simple parameter and arithmetic regions stay within the lexical word.
+# Quoting protects lexical boundaries around shell metacharacters.
 @pytest.mark.parametrize(
     "command",
     [
-        'first="${sh%% *}"; echo $first',
+        'first="${sh%% *}"; echo "$first"',
         'b="${spec%% *}"; want="${spec#* }"',
-        "ls ${dir:-/tmp} | head",
-        "echo ${x:-}}",
-        'echo ${HOME}/x; echo ${#arr[@]}; echo "${arr[@]}"; echo ${@:2}; '
-        "echo ${x//a/b}; echo ${x:-$HOME}",
+        'ls "${dir:-/tmp}" | head',
+        'echo "${x:-}}"',
+        'echo "${HOME}/x"; echo "${#arr[@]}"; echo "${arr[@]}"; echo "${@:2}"; '
+        'echo "${x//a/b}"; echo "${x:-$HOME}"',
         'echo $[1+2] "$[ 1 + 2 ]"',
         'echo "${x:-a b; c|d}"',
-        "echo $${x}",
-        "echo ${x[0]} ${a[i+1]}",
+        "echo '$${x}'",
+        'echo "${x[0]}" "${a[i+1]}"',
     ],
 )
 def test_simple_parameter_and_bracket_expansions_are_no_match(command):
@@ -1688,7 +1686,11 @@ def test_brace_words_outside_data_commands_are_refused_even_without_gh(command):
         pytest.param(
             "rtk gh pr " + "*" * 200 + "z", ScanKind.NO_MATCH, id="rtk-gh-pr-200-stars-z"
         ),
-        pytest.param("rtk " + "gh $a " * 2000, ScanKind.NO_MATCH, id="rtk-2000-gh-var"),
+        pytest.param(
+            "rtk " + "gh $a " * 2000,
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            id="rtk-2000-gh-var",
+        ),
         pytest.param("rtk gh " + "-R " * 2046 + "x", ScanKind.NO_MATCH, id="rtk-gh-2046-repo-options"),
         pytest.param("A=$x " * 4000 + "true", ScanKind.NO_MATCH, id="4000-dynamic-assignments"),
         pytest.param(
@@ -2162,15 +2164,15 @@ def test_stdin_shells_are_refused_by_name(command):
         "env -u FOO ls",
         "/usr/bin/time -o out.txt make",
         "busybox ls",
-        "echo $a $b $c",
+        'echo "$a" "$b" "$c"',
         'nohup bash -- "$F/run.sh" > "$F/run.log" 2>&1 < /dev/null &',
         "setsid nohup bash run-chain.sh > chain.log 2>&1 < /dev/null &",
         'x=./run.sh; bash -- "$x" < /dev/null',
         'echo "cd=$(type -t cd) BASH_ENV=[${BASH_ENV-}] ENV=[${ENV-}]"',
         "env | grep -c -E '^(BASH_ENV|ENV)=.+'",
-        "echo $BASH_ENV",
+        'echo "$BASH_ENV"',
         "BASH_ENV=/tmp/startup bash -c 'echo ok'",
-        "echo $BASH_ENV | cat",
+        'echo "$BASH_ENV" | cat',
     ],
 )
 def test_round_1_scripts_and_unrelated_commands_stay_no_match(command):
@@ -2556,7 +2558,7 @@ def test_parser_refuses_a_paren_after_a_word_in_a_group(command):
         "echo $((1+2))\n",
         "x=$(( (a+b) * 2 ))\n",
         "echo $(( $((1)) + 1 ))\n",
-        "for ((i=0;i<3;i++)); do echo $i; done\n",
+        'for ((i=0;i<3;i++)); do echo "$i"; done\n',
         "(( (1) )) && echo ok\n",
         "n=$((n + $(echo 2)))\n",
     ],
@@ -2851,6 +2853,117 @@ def _parsed_command_fixture(monkeypatch, tokens):
 
     monkeypatch.setattr(shell_scan._Parser, "parse", parse_fixture)
     return command
+
+
+@pytest.mark.parametrize(
+    ("prefix", "assignment", "redirected", "denied"),
+    [
+        pytest.param(("review-data",), False, False, True, id="argument"),
+        pytest.param(("cd",), False, False, True, id="directory-argument"),
+        pytest.param(("exec", "-a"), False, False, True, id="wrapper-option-value"),
+        pytest.param(("command",), True, False, True, id="wrapped-assignment-shaped-argument"),
+        pytest.param(("env",), True, False, True, id="environment-argument"),
+        pytest.param(("review-data",), False, True, False, id="redirect-operand"),
+        pytest.param((), True, False, False, id="shell-assignment"),
+    ],
+)
+def test_word_splitting_guard_respects_argument_role(
+    prefix, assignment, redirected, denied, monkeypatch, tmp_path
+):
+    text = "REVIEW_FIELD=value" if assignment else "review-value"
+    word = shell_scan._Word(
+        text, quoted=True, dynamic=True, assignment=assignment, unquoted_parameter=True
+    )
+    token = _fixture_words(word)[0]
+    tokens = _fixture_words(*prefix)
+    if redirected:
+        tokens.append(shell_scan._Token("REDIR", -1, -1, value=">"))
+        token.role = "REDIR"
+    tokens.append(token)
+    command = _parsed_command_fixture(monkeypatch, tokens)
+    kind = ScanKind.AMBIGUOUS_CANDIDATE if denied else ScanKind.NO_MATCH
+
+    for base in (None, "master"):
+        assert shell_scan._scan_own(command, expected_base=base).kind is kind
+        assert scan_pr_create(command, expected_base=base).kind is kind
+    assert evaluate_gate(tmp_path, command).block == denied
+
+    hint = shell_scan._StreamingHint("", shell_scan._HintWork(), inherited_stdin=False)
+    frame = hint.frames[-1]
+    for literal in prefix:
+        frame.started = True
+        frame.chars = list(literal)
+        assert not hint._finish_word(frame)
+    if redirected:
+        frame.skip_operand = "REDIR"
+        frame.saved_phase = frame.phase
+    frame.started = frame.quoted = frame.dynamic = frame.unquoted_parameter = True
+    frame.assignment = assignment
+    frame.chars = list(text)
+    assert hint._finish_word(frame) == denied
+
+
+@pytest.mark.parametrize("force_hint", [False, True], ids=["parsed", "byte-limit"])
+@pytest.mark.parametrize(
+    ("fragment", "denied"),
+    [
+        pytest.param('"prefix"$review_value', True, id="unquoted-fragment"),
+        pytest.param('"prefix$review_value"', False, id="quoted-value"),
+    ],
+)
+def test_mixed_quoting_reaches_public_gate(fragment, denied, force_hint, monkeypatch, tmp_path):
+    command = "review-data " + fragment
+    if force_hint:
+        monkeypatch.setattr(shell_scan, "MAX_COMMAND_BYTES", len(command.encode()) - 1)
+
+    assert shell_scan._has_unquoted_candidate_hint(command) == denied
+    kind = ScanKind.AMBIGUOUS_CANDIDATE if denied else ScanKind.NO_MATCH
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base).kind is kind
+    assert evaluate_gate(tmp_path, command).block == denied
+
+
+def test_leading_assignment_list_cannot_supply_command_arguments(monkeypatch):
+    words = [
+        shell_scan._Word(text, dynamic=True, assignment=True, unquoted_parameter=True)
+        for text in ("FIRST=value", "SECOND=value")
+    ]
+    command = _parsed_command_fixture(monkeypatch, _fixture_words(*words))
+    for base in (None, "master"):
+        assert shell_scan._scan_own(command, expected_base=base).kind is ScanKind.NO_MATCH
+
+
+@pytest.mark.parametrize(
+    ("fragment", "unquoted_parameter"),
+    [
+        pytest.param("$name", True, id="unbraced"),
+        pytest.param("${name}", True, id="braced"),
+        pytest.param('"prefix"$name', True, id="mixed-quoting"),
+        pytest.param('"$name"', False, id="quoted"),
+        pytest.param(r"\$name", False, id="escaped"),
+        pytest.param("price$", False, id="literal-dollar"),
+        pytest.param("$[1+2]", False, id="legacy-arithmetic"),
+    ],
+)
+def test_unquoted_parameter_marker_matches_in_both_lexers(
+    fragment, unquoted_parameter, monkeypatch
+):
+    parser = shell_scan._Parser(fragment, shell_scan._Budget())
+    word, _, _ = parser._parse_word(0)
+    assert word.unquoted_parameter == unquoted_parameter
+
+    markers = []
+    hint = shell_scan._StreamingHint(fragment, shell_scan._HintWork(), inherited_stdin=False)
+
+    def record_word(frame):
+        if frame.started:
+            markers.append(frame.unquoted_parameter)
+        frame.reset_word()
+        return False
+
+    monkeypatch.setattr(hint, "_finish_word", record_word)
+    assert not hint.run()
+    assert markers == [unquoted_parameter]
 
 
 @pytest.mark.parametrize("unresolved", ["dynamic", "shell_expansion"])

@@ -341,14 +341,19 @@ def _scan_own(command: str, *, expected_base: str | None = None) -> ScanResult:
 # that run code, a leading blank or `|` (a bash 5.3 command substitution), a
 # line continuation after `$`, and, outside double quotes, a blank or a shell
 # operator. Brackets must pair up inside `${...}`: bash runs a subscript
-# `${name[` to its matching `]`, past a `}`. Field splitting of the expanded
-# value is a separate gap (#294).
+# `${name[` to its matching `]`, past a `}`.
 _NAME_CHARS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
 )
 _SIMPLE_PARAMETER_CHARS = _NAME_CHARS | frozenset(":#%/=+-.,*?!^~[]@")
 _SIMPLE_ARITHMETIC_CHARS = _NAME_CHARS | frozenset("+-*/%<>=!&|^~,.")
 _DOUBLE_QUOTED_EXTRA_CHARS = frozenset(" \t;|&<>()")
+_PARAMETER_SPECIALS = frozenset("?$!#*@-")
+
+
+def _starts_parameter_expansion(text: str, dollar: int) -> bool:
+    following = text[dollar + 1 : dollar + 2]
+    return following in _NAME_CHARS or following in _PARAMETER_SPECIALS or following == "{"
 
 
 def _is_simple_region(content: str, opening: str, quoted: bool) -> bool:
@@ -642,7 +647,9 @@ class _Parser:
                 if not word.assignment:
                     assignment_prefix_valid = False
                 word.dynamic = True
-                word.unquoted_parameter = True
+                word.unquoted_parameter |= _starts_parameter_expansion(
+                    self.command, self.index
+                )
                 end = _dollar_region_end(self.command, self.index, quoted=False)
                 if end is not None:
                     word.shell_expansion = True
@@ -1128,9 +1135,7 @@ def _scan_simple_command(
     # The parser still ends a word inside `$(case ...)` or `<(...)`, where
     # bash does not, which can cut a brace group into pieces that are not
     # brace words. Such a piece may still stand for several words.
-    if any(
-        _may_become_several_words(word) for word in words
-    ) and _could_contain_gh_pr_create(words):
+    if any(word.split_brace for word in words) and _could_contain_gh_pr_create(words):
         raise ScanFailure("BRACE_EXPANSION")
 
     index = 0
@@ -1144,8 +1149,14 @@ def _scan_simple_command(
     # Words launchers consume as their own options, option values and operands.
     consumed: list[tuple[int, int]] = []
     while index < len(words):
-        while index < len(words) and _is_assignment(words[index]):
-            assignment = words[index]
+        assignment_end = index
+        while assignment_end < len(words) and _is_assignment(words[assignment_end]):
+            assignment_end += 1
+        for assignment in words[index:assignment_end]:
+            if assignment.unquoted_parameter and (
+                execution_wrapper or control_context or coproc_context
+            ):
+                raise ScanFailure("DYNAMIC_PR_ARGUMENT")
             assignment_count += 1
             invocation_environment = _environment_after_assignment(
                 invocation_environment,
@@ -1160,7 +1171,7 @@ def _scan_simple_command(
             ) and not trusted_git_path
             if expected_base is not None and (
                 assignment.dynamic or assignment.shell_expansion
-            ) and _could_contain_gh_pr_create(words[index + 1 :]):
+            ) and _could_contain_gh_pr_create(words[assignment_end:]):
                 if assignment_targets_repository:
                     code = "TARGET_OVERRIDE"
                 else:
@@ -1171,7 +1182,7 @@ def _scan_simple_command(
                     )
                 raise ScanFailure(code)
             target_assignment = target_assignment or assignment_targets_repository
-            index += 1
+        index = assignment_end
         if index >= len(words):
             break
         executable = words[index]
@@ -1317,6 +1328,8 @@ def _scan_simple_command(
                 fixed_assignment=word.assignment,
             )
     if name == "eval":
+        if any(word.unquoted_parameter for word in arguments):
+            raise ScanFailure("DYNAMIC_PR_ARGUMENT")
         environment = budget.environment
         budget.environment = invocation_environment
         try:
@@ -1329,6 +1342,9 @@ def _scan_simple_command(
         raise ScanFailure("SHELL_STDIN_SCRIPT")
     if name in _DIRECTORY_MUTATORS and not isolated:
         budget.environment = replace(budget.environment, directory_unknown=True)
+    if name == "cd" and any(word.unquoted_parameter for word in arguments):
+        # The gate requires a literal path before considering a cd prefix.
+        raise ScanFailure(_CD_SPLIT_REASON)
     if name == "eval":
         return False
     modeled_shell = name in _MODELED_SHELLS
@@ -2197,6 +2213,8 @@ def _gh_global_option(arguments: list[_Word], index: int) -> tuple[int, bool] | 
     if value in _GH_VALUE_OPTIONS:
         if index + 1 >= len(arguments):
             raise ScanFailure("INCOMPLETE_GH_OPTION")
+        if arguments[index + 1].unquoted_parameter:
+            raise ScanFailure("DYNAMIC_PR_ARGUMENT")
         return index + 2, True
     if (
         value.startswith("--repo=")
@@ -2335,14 +2353,13 @@ _MATCH_TEXT_LIMIT = 4096
 # word is assumed to match anything.
 _MATCH_STEP_BUDGET = 1 << 20
 _OTHER_CHAR = "\x00"
-_PARAMETER_SPECIALS = "?$!#*@-"
 
 _TRAIT_GH = 1
 _TRAIT_OPTION = 2
 _TRAIT_PR = 4
 _TRAIT_CREATE = 8
 _TRAIT_NEW = 16
-# The word can become several words: a brace word, or a piece of one.
+# The lexical word can produce more than one argument.
 _TRAIT_SEVERAL = 32
 _ROLE_TRAITS = _TRAIT_PR | _TRAIT_CREATE | _TRAIT_NEW
 _VALUE_TRAITS = {"pr": _TRAIT_PR, "create": _TRAIT_CREATE, "new": _TRAIT_NEW}
@@ -2639,6 +2656,9 @@ def _word_traits(word: _Word) -> int:
 
 
 def _compute_word_traits(word: _Word) -> int:
+    if word.unquoted_parameter:
+        # Field splitting may supply several argument roles from one word.
+        return _TRAIT_GH | _TRAIT_OPTION | _ROLE_TRAITS | _TRAIT_SEVERAL
     text = word.text
     if not word.dynamic and not word.shell_expansion:
         traits = _VALUE_TRAITS.get(text, 0)
@@ -2842,10 +2862,6 @@ def _is_brace_word(word: _Word) -> bool:
     return word.shell_expansion and _is_brace_text(word.text)
 
 
-def _may_become_several_words(word: _Word) -> bool:
-    return bool(_word_traits(word) & _TRAIT_SEVERAL)
-
-
 def _shell_positional_arguments(
     arguments: list[_Word], script: _Word | None
 ) -> list[_Word]:
@@ -2953,6 +2969,7 @@ class _HintFrame:
     command_environment: _ShellEnvironment | None = None
     writer_environment: _ShellEnvironment | None = None
     changes_directory: bool = False
+    command_word_seen: bool = False
     # The last operator was `|` and no word has followed it yet.
     after_pipe: bool = False
     # Only a shell consumes startup files as part of command launch.
@@ -3252,6 +3269,7 @@ class _StreamingHint:
             frame.command_environment = None
             frame.writer_environment = None
             frame.changes_directory = False
+            frame.command_word_seen = False
             frame.gh_state = 0
             frame.gh_option = False
             frame.phase = "EXEC"
@@ -3291,8 +3309,9 @@ class _StreamingHint:
             return self._read_ansi_script_word(frame)
         if char == "$":
             frame.dynamic = True
-            if self._peek(1) not in {"'", '"'}:
-                frame.unquoted_parameter = True
+            frame.unquoted_parameter |= _starts_parameter_expansion(
+                self.command, self.index
+            )
             if not frame.assignment:
                 frame.assignment_prefix_valid = False
             try:
@@ -3462,6 +3481,11 @@ class _StreamingHint:
         name = _basename(text) if static else ""
         executable_gh = static and name == "gh"
         slot = frame.phase
+        prefix_assignment = frame.assignment and slot in _HINT_ASSIGNMENT_PHASES
+        # Only a leading shell assignment keeps its value outside argv.
+        if frame.unquoted_parameter and (frame.command_word_seen or not prefix_assignment):
+            return True
+        frame.command_word_seen |= not prefix_assignment
         env_assignment = slot in {"ENV", "ENV_COMMAND"} and _ENV_ASSIGNMENT.match(text) is not None
         if frame.env_split_text is not None:
             self.work.split_tokens += 1
@@ -3479,7 +3503,6 @@ class _StreamingHint:
             )
         unresolved = not static or frame.shell_expansion
         invocation_environment = frame.command_environment or frame.environment
-        prefix_assignment = frame.assignment and slot in _HINT_ASSIGNMENT_PHASES
         if prefix_assignment or env_assignment:
             environment = _environment_after_assignment(
                 invocation_environment, text, unresolved=unresolved
@@ -3503,7 +3526,7 @@ class _StreamingHint:
         )
         if executable_slot and unresolved:
             if invocation_environment.startup_xtrace or (
-                not static and (frame.unquoted_parameter or self.has_function_definition)
+                not static and self.has_function_definition
             ):
                 return True
             frame.changes_directory = True
@@ -3879,6 +3902,7 @@ class _StreamingHint:
         frame.command_environment = None
         frame.writer_environment = None
         frame.changes_directory = False
+        frame.command_word_seen = False
         frame.gh_state = 0
         frame.gh_option = False
         return should_refuse
@@ -3994,6 +4018,7 @@ class _StreamingHint:
             or frame.env_split_text is not None
             or frame.writer_environment is not None
             or frame.changes_directory
+            or frame.command_word_seen
             or frame.after_pipe
             or frame.shell_command
             or frame.gh_state != 0
