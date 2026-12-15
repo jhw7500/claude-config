@@ -21,6 +21,7 @@ from pre_pr_tribunal import (
 from pre_pr_tribunal.gate import GateCode, evaluate_gate
 from pre_pr_tribunal.git_state import GitStateError, capture_snapshot
 from pre_pr_tribunal.model import VERDICT_SCHEMA_VERSION, Reviewer, SchemaError
+from pre_pr_tribunal.shell_scan import ScanKind, ScanResult
 from pre_pr_tribunal.verdict_store import begin_round, finalize_round, read_verdict
 from tests.pre_pr_tribunal.test_model_store import submit_reviewer_report
 
@@ -1093,6 +1094,50 @@ def test_scanner_exception_denies_with_bounded_reason(
     assert decision["permissionDecision"] == "deny"
     reason = decision["permissionDecisionReason"]
     assert "[PRE-PR-TRIBUNAL:COMMAND_AMBIGUOUS:SCAN_FAILURE]" in reason
+
+
+@pytest.mark.parametrize("failure", ("exception", "result"))
+def test_cd_inner_scanner_failure_preserves_bounded_reason(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+):
+    command = f"cd {git_repo} && {BOUND_COMMAND}"
+    real_scan = gate.scan_pr_create
+
+    def fail_inner(candidate: str, *, expected_base: str | None = None):
+        if candidate == BOUND_COMMAND and expected_base is None:
+            if failure == "exception":
+                raise RuntimeError("private-inner-scanner-error")
+            return ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "SCAN_FAILURE")
+        return real_scan(candidate, expected_base=expected_base)
+
+    monkeypatch.setattr(gate, "scan_pr_create", fail_inner)
+
+    decision = evaluate_gate(git_repo.parent, command)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+    assert decision.reason == "SCAN_FAILURE"
+
+
+@pytest.mark.parametrize("failure", ("exception", "result"))
+def test_bound_scanner_failure_preserves_bounded_reason(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+):
+    _passing_verdict(git_repo)
+    real_scan = gate.scan_pr_create
+
+    def fail_bound(candidate: str, *, expected_base: str | None = None):
+        if expected_base is not None:
+            if failure == "exception":
+                raise RuntimeError("private-bound-scanner-error")
+            return ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "SCAN_FAILURE")
+        return real_scan(candidate, expected_base=expected_base)
+
+    monkeypatch.setattr(gate, "scan_pr_create", fail_bound)
+
+    decision = evaluate_gate(git_repo, BOUND_COMMAND)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+    assert decision.reason == "SCAN_FAILURE"
 
 
 def test_missing_verdict_requires_tribunal(git_repo: Path):

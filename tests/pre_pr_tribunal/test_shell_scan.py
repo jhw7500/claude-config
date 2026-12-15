@@ -2654,22 +2654,25 @@ def test_heredoc_hint_visits_each_active_substitution(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("preceding", "trace_prompt", "startup_unknown"),
+    ("preceding", "trace_prompt", "startup_unknown", "startup_xtrace"),
     [
-        pytest.param("export PS4=trace", True, False, id="trace-export"),
-        pytest.param("PS4=trace", True, False, id="trace-assignment"),
-        pytest.param('export -- "$setting"', True, True, id="export"),
-        pytest.param('declare -x -- "$setting"', True, True, id="declare"),
-        pytest.param('typeset -x -- "$setting"', True, True, id="typeset"),
-        pytest.param('export -- THEME="$setting"', False, False, id="known-name"),
+        pytest.param("export PS4=trace", True, False, False, id="trace-export"),
+        pytest.param("PS4=trace", True, False, False, id="trace-assignment"),
+        pytest.param("export SHELLOPTS", False, False, True, id="options-export"),
+        pytest.param('export -- "$setting"', True, True, True, id="export"),
+        pytest.param('declare -x -- "$setting"', True, True, True, id="declare"),
+        pytest.param('typeset -x -- "$setting"', True, True, True, id="typeset"),
+        pytest.param('export -- THEME="$setting"', False, False, False, id="known-name"),
     ],
 )
 def test_prior_environment_reaches_later_nested_data(
-    preceding, trace_prompt, startup_unknown, monkeypatch
+    preceding, trace_prompt, startup_unknown, startup_xtrace, monkeypatch
 ):
     command = f"{preceding}; value=$(printf notes)"
     expected = shell_scan._ShellEnvironment(
-        startup_file_unknown=startup_unknown, trace_prompt_set=trace_prompt
+        startup_file_unknown=startup_unknown,
+        trace_prompt_set=trace_prompt,
+        startup_xtrace=startup_xtrace,
     )
     budget = shell_scan._Budget()
     context = shell_scan._Parser(command, budget).parse(depth=0)
@@ -2763,19 +2766,33 @@ def test_env_split_child_receives_inherited_input(monkeypatch):
     assert inherited_input == [True]
 
 
-def test_hint_env_split_queues_trailing_file_input():
+def test_hint_env_split_preserves_arguments_and_trailing_file_input(monkeypatch):
+    calls = []
+    original = shell_scan._scan_env_split_string
+
+    def record_split(word, suffix, *args, inherited_stdin):
+        calls.append((word.text, [arg.text for arg in suffix], inherited_stdin))
+        return original(word, suffix, *args, inherited_stdin=inherited_stdin)
+
+    monkeypatch.setattr(shell_scan, "_scan_env_split_string", record_split)
     work = shell_scan._HintWork()
     scanner = shell_scan._StreamingHint(
-        "env -S 'printf\\_notes' < ./input.txt",
+        "env -S 'printf\\_%s' 'two words' < ./input.txt",
         work,
         inherited_stdin=False,
     )
 
     assert not scanner.run()
-    script, inherited_stdin, environment = work.pop()
-    assert script == "printf notes"
-    assert inherited_stdin
-    assert environment == shell_scan._ShellEnvironment()
+    assert calls == [("printf\\_%s", ["two words"], True)]
+
+
+def test_env_split_with_unmodeled_argument_boundaries_is_ambiguous():
+    command = "env -S 'printf notes; printf more' tail"
+
+    assert scan_pr_create(command) == ScanResult(
+        ScanKind.AMBIGUOUS_CANDIDATE, "ENV_SPLIT_STRING"
+    )
+    assert shell_scan._has_unquoted_candidate_hint(command)
 
 
 @pytest.mark.parametrize(
@@ -2886,6 +2903,107 @@ def test_explicit_trace_prompt_resolves_shell_options_conservatively(command):
     assert shell_scan._has_unquoted_candidate_hint(command)
 
 
+@pytest.mark.parametrize("force_hint", [False, True], ids=["regular", "byte-limit"])
+@pytest.mark.parametrize(
+    ("command", "regular_reason"),
+    [
+        pytest.param(
+            "SHELLOPTS=errexit:xtrace bash ./notes.sh", "UNMODELED_EXPANSION", id="prefix"
+        ),
+        pytest.param(
+            "env -- 'SHELLOPTS=xtrace' bash ./notes.sh",
+            "UNMODELED_EXPANSION",
+            id="option-terminator",
+        ),
+        pytest.param(
+            'env SHELLOPTS="$saved_options" bash ./notes.sh',
+            "UNMODELED_EXPANSION",
+            id="unknown-value",
+        ),
+        pytest.param(
+            'SHELLOPTS=xtrace "$display" ./notes.txt',
+            "UNMODELED_EXPANSION",
+            id="unknown-executable",
+        ),
+        pytest.param(
+            "SHELLOPTS=xtrace ./display-* ./notes.txt",
+            "UNMODELED_EXPANSION",
+            id="glob-executable",
+        ),
+        pytest.param(
+            'SHELLOPTS=xtrace busybox "$applet" ./notes.txt',
+            "UNMODELED_EXPANSION",
+            id="unknown-applet",
+        ),
+        pytest.param(
+            "export SHELLOPTS; bash ./notes.sh", "UNMODELED_EXPANSION", id="export"
+        ),
+        pytest.param(
+            "command export SHELLOPTS; bash ./notes.sh",
+            "UNMODELED_EXPANSION",
+            id="direct-writer",
+        ),
+        pytest.param(
+            "nice SHELLOPTS=xtrace bash ./notes.sh", "UNMODELED_EXPANSION", id="wrapper"
+        ),
+        pytest.param(
+            "env -S 'SHELLOPTS=xtrace' bash ./notes.sh", "ENV_SPLIT_STRING", id="split-prefix"
+        ),
+        pytest.param(
+            "env --split-string='--' SHELLOPTS=xtrace bash ./notes.sh",
+            "ENV_SPLIT_STRING",
+            id="split-suffix",
+        ),
+        pytest.param(
+            "SHELLOPTS=xtrace env -S 'bash ./notes.sh'",
+            "ENV_SPLIT_STRING",
+            id="split-inherits",
+        ),
+        pytest.param(
+            'env -S"$saved_options" printf notes', "ENV_SPLIT_STRING", id="unknown-short-split"
+        ),
+        pytest.param(
+            'env --split-string="$saved_options" printf notes',
+            "ENV_SPLIT_STRING",
+            id="unknown-long-split",
+        ),
+    ],
+)
+def test_unresolved_startup_trace_is_refused(
+    command, regular_reason, force_hint, monkeypatch, tmp_path
+):
+    if force_hint:
+        monkeypatch.setattr(shell_scan, "MAX_COMMAND_BYTES", len(command.encode()) - 1)
+    reason = "COMMAND_LIMIT" if force_hint else regular_reason
+    for base in (None, "master"):
+        expected = ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, reason)
+        assert shell_scan._scan_own(command, expected_base=base) == expected
+        assert scan_pr_create(command, expected_base=base) == expected
+    assert shell_scan._has_unquoted_candidate_hint(command)
+    decision = evaluate_gate(tmp_path, command)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+    assert decision.reason == reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "SHELLOPTS=errexit:posix bash ./notes.sh",
+        'SHELLOPTS=pipefail "$display" ./notes.txt',
+        "env -S 'SHELLOPTS=pipefail' bash ./notes.sh",
+        "printf 'SHELLOPTS=xtrace'; bash ./notes.sh",
+        "env SHELLOPTS=xtrace printf notes; bash ./notes.sh",
+        "env -S 'SHELLOPTS=xtrace' printf notes; bash ./notes.sh",
+        "env export SHELLOPTS; bash ./notes.sh",
+        "(export SHELLOPTS); bash ./notes.sh",
+    ],
+)
+def test_startup_trace_tracks_the_shell_invocation_only(command):
+    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+    assert not shell_scan._has_unquoted_candidate_hint(command)
+
+
 def test_piped_arithmetic_command_stays_data():
     command = "printf notes | ((1 + 1))"
 
@@ -2933,14 +3051,16 @@ def test_temporary_trace_prompt_stays_scoped(preceding):
 def test_overflow_restores_parent_environment(monkeypatch, parent_exports):
     monkeypatch.setattr(shell_scan, "_HINT_FRAME_LIMIT", 1)
     scanner = shell_scan._StreamingHint("", shell_scan._HintWork(), inherited_stdin=False)
+    environment = shell_scan._ShellEnvironment(trace_prompt_set=True, startup_xtrace=True)
     scanner._push_command(")")
     if parent_exports:
-        scanner.overflow.trace_prompt_assigned = True
+        scanner.overflow.command_environment = environment
         assert not scanner._end_command(scanner.overflow)
     scanner._push_command(")")
-    scanner.overflow.trace_prompt_assigned = True
+    scanner.overflow.command_environment = environment
     assert not scanner._end_command(scanner.overflow)
     scanner._pop_frame()
 
-    assert scanner.overflow.environment.trace_prompt_set is parent_exports
-    assert not scanner.overflow.entry_environment.trace_prompt_set
+    initial = shell_scan._ShellEnvironment()
+    assert scanner.overflow.environment == (environment if parent_exports else initial)
+    assert scanner.overflow.entry_environment == initial

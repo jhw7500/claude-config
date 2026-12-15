@@ -56,6 +56,8 @@ _EXECUTION_WRAPPERS = frozenset(
     }
 )
 
+_EXTERNAL_ENV_WRAPPERS = _EXECUTION_WRAPPERS | {"env", "exec"}
+
 _ALWAYS_AMBIGUOUS_FAILURES = {
     "ANSI_C_QUOTE",
     "BASE_OPTION",
@@ -96,6 +98,7 @@ class ScanFailure(Exception):
 class _ShellEnvironment:
     startup_file_unknown: bool = False
     trace_prompt_set: bool = False
+    startup_xtrace: bool = False
 
 
 @dataclass
@@ -1094,7 +1097,7 @@ def _scan_simple_command(
     if not words:
         return False
     fed = piped or _redirects_stdin(tokens)
-    trace_prompt_set = budget.environment.trace_prompt_set
+    invocation_environment = budget.environment
     # Bash turns a brace word into one word per alternative before the command
     # runs, so an alternative can land in any role, an option's value or a
     # script. Modeling that kept missing forms, so a command with a brace word
@@ -1117,6 +1120,7 @@ def _scan_simple_command(
     coproc_context = False
     control_context = False
     execution_wrapper = False
+    external_wrapper = False
     unsafe_wrapper_context = False
     # Words launchers consume as their own options, option values and operands.
     consumed: list[tuple[int, int]] = []
@@ -1124,7 +1128,11 @@ def _scan_simple_command(
         while index < len(words) and _is_assignment(words[index]):
             assignment = words[index]
             assignment_count += 1
-            trace_prompt_set = trace_prompt_set or _sets_trace_prompt(assignment.text)
+            invocation_environment = _environment_after_assignment(
+                invocation_environment,
+                assignment.text,
+                unresolved=assignment.dynamic or assignment.shell_expansion,
+            )
             trusted_git_path = _is_trusted_git_path_assignment(assignment)
             if trusted_git_path:
                 trusted_git_path_assignments += 1
@@ -1174,6 +1182,8 @@ def _scan_simple_command(
                 raise ScanFailure("DYNAMIC_PR_ARGUMENT")
             if fed:
                 raise ScanFailure("SHELL_STDIN_SCRIPT")
+            if invocation_environment.startup_xtrace:
+                raise ScanFailure("UNMODELED_EXPANSION")
             return False
         name = _basename(executable.text)
         if not executable.quoted and name in _SHELL_CONTROL_PREFIXES:
@@ -1194,6 +1204,10 @@ def _scan_simple_command(
                 index += 1
             continue
         start = index + 1
+        if name in _EXTERNAL_ENV_WRAPPERS or (
+            name == "time" and (executable.quoted or executable.text != "time")
+        ):
+            external_wrapper = True
         if name == "exec":
             execution_wrapper = True
             index = _skip_exec(words, start)
@@ -1220,7 +1234,7 @@ def _scan_simple_command(
             execution_wrapper = True
             environment = budget.environment
             try:
-                budget.environment = replace(environment, trace_prompt_set=trace_prompt_set)
+                budget.environment = invocation_environment
                 index = _skip_env(
                     words,
                     start,
@@ -1230,11 +1244,9 @@ def _scan_simple_command(
                     expected_base=expected_base,
                     enforce_target_binding=expected_base is not None,
                 )
+                invocation_environment = budget.environment
             finally:
                 budget.environment = environment
-            trace_prompt_set = trace_prompt_set or any(
-                _sets_trace_prompt(word.text) for word in words[start:index]
-            )
             consumed.append((start, index))
             continue
         if name in _EXECUTION_WRAPPERS:
@@ -1251,12 +1263,8 @@ def _scan_simple_command(
             word.dynamic or word.shell_expansion for word in words
         ):
             raise ScanFailure("SHELL_STDIN_SCRIPT")
-        if (
-            assignment_count
-            and trace_prompt_set
-            and not (execution_wrapper or coproc_context)
-        ):
-            budget.environment = replace(budget.environment, trace_prompt_set=True)
+        if assignment_count and not (execution_wrapper or coproc_context):
+            budget.environment = invocation_environment
         return False
     executable = words[index]
     arguments = words[index + 1 :]
@@ -1270,6 +1278,8 @@ def _scan_simple_command(
             raise ScanFailure("DYNAMIC_PR_ARGUMENT")
         if fed:
             raise ScanFailure("SHELL_STDIN_SCRIPT")
+        if invocation_environment.startup_xtrace:
+            raise ScanFailure("UNMODELED_EXPANSION")
         return False
     name = _basename(executable.text)
     if name == "gh":
@@ -1294,7 +1304,7 @@ def _scan_simple_command(
         ):
             raise ScanFailure("EXECUTABLE_UNTRUSTED")
         return matched
-    if name in _ENVIRONMENT_WRITERS:
+    if name in _ENVIRONMENT_WRITERS and not (external_wrapper or coproc_context):
         for word in arguments:
             budget.environment = _environment_after_writer_argument(
                 budget.environment,
@@ -1311,15 +1321,23 @@ def _scan_simple_command(
         if applet.dynamic or applet.shell_expansion:
             if fed:
                 raise ScanFailure("SHELL_STDIN_SCRIPT")
+            if invocation_environment.startup_xtrace:
+                raise ScanFailure("UNMODELED_EXPANSION")
         elif _basename(applet.text) in _SHELLS:
             name = _basename(applet.text)
             arguments = arguments[1:]
     if name in _SOURCE_COMMANDS and _source_reads_stdin(arguments, fed):
         raise ScanFailure("SHELL_STDIN_SCRIPT")
     if name in _SHELLS:
-        if fed and budget.environment.startup_file_unknown:
+        if fed and invocation_environment.startup_file_unknown:
             raise ScanFailure("SHELL_STDIN_SCRIPT")
-        if _shell_reads_stdin(arguments, fed, trace_prompt_set=trace_prompt_set):
+        if invocation_environment.startup_xtrace:
+            # Startup tracing can expand a prompt from the environment or
+            # from a startup file before the script we inspected begins.
+            raise ScanFailure("UNMODELED_EXPANSION")
+        if _shell_reads_stdin(
+            arguments, fed, trace_prompt_set=invocation_environment.trace_prompt_set
+        ):
             raise ScanFailure("SHELL_STDIN_SCRIPT")
         if not modeled_shell:
             # Its options are not modeled here, so its words are judged as any
@@ -1344,7 +1362,7 @@ def _scan_simple_command(
             nested = parser.parse(depth + 1)
             descriptor_argument = any(_is_device_path(word.text) for word in positional)
             environment = budget.environment
-            budget.environment = replace(environment, trace_prompt_set=trace_prompt_set)
+            budget.environment = invocation_environment
             try:
                 matched = _scan_parsed_context(
                     nested, budget, inherited_stdin=fed or descriptor_argument
@@ -1868,6 +1886,7 @@ def _skip_env(
     expected_base: str | None = None,
     enforce_target_binding: bool = False,
 ) -> int:
+    read_options = True
     while index < len(words):
         word = words[index]
         value = word.text
@@ -1875,9 +1894,12 @@ def _skip_env(
             raise ScanFailure("UNMODELED_EXPANSION")
         assignment_name = _env_assignment_name(word)
         if assignment_name is not None:
-            if assignment_name == "PS4":
-                budget.environment = replace(budget.environment, trace_prompt_set=True)
-            if enforce_target_binding and (
+            budget.environment = _environment_after_assignment(
+                budget.environment,
+                value,
+                unresolved=word.dynamic or word.shell_expansion,
+            )
+            if read_options and enforce_target_binding and (
                 word.dynamic or word.shell_expansion
             ) and _could_contain_gh_pr_create(words[index + 1 :]):
                 if is_target_environment_name(assignment_name):
@@ -1886,23 +1908,20 @@ def _skip_env(
                     code = "ANSI_C_QUOTE" if word.ansi_c else "DYNAMIC_PR_ARGUMENT"
                 raise ScanFailure(code)
             if (
-                enforce_target_binding
+                read_options
+                and enforce_target_binding
                 and is_target_environment_name(assignment_name)
                 and _could_contain_gh_pr_create(words[index + 1 :])
             ):
                 raise ScanFailure("TARGET_OVERRIDE")
             index += 1
             continue
-        if value == "--":
-            index += 1
-            while index < len(words):
-                assignment = words[index]
-                if _is_exported_function_assignment(assignment.text):
-                    raise ScanFailure("UNMODELED_EXPANSION")
-                if _env_assignment_name(assignment) is None:
-                    break
-                index += 1
+        if not read_options:
             return index
+        if value == "--":
+            read_options = False
+            index += 1
+            continue
         long_option = _env_long_option(value)
         if long_option is not None:
             separator = value.find("=")
@@ -2018,16 +2037,17 @@ def _scan_env_split_string(
         candidate_text = word.text.replace("\\_", " ")
         parser = _Parser(candidate_text, budget)
         nested = parser.parse(depth + 1)
-        if all(
-            token.kind == "WORD" and token.role == "NORMAL" and token.word is not None
+        if any(
+            token.kind != "WORD" or token.role != "NORMAL" or token.word is None
             for token in nested.tokens
         ):
-            nested = _Context(
-                nested.depth,
-                [_Token("WORD", -1, -1, word=_Word("env"))]
-                + nested.tokens
-                + [_Token("WORD", -1, -1, word=suffix_word) for suffix_word in suffix],
-            )
+            raise ScanFailure("ENV_SPLIT_STRING")
+        nested = _Context(
+            nested.depth,
+            [_Token("WORD", -1, -1, word=_Word("env"))]
+            + nested.tokens
+            + [_Token("WORD", -1, -1, word=suffix_word) for suffix_word in suffix],
+        )
         if not _scan_parsed_context(
             nested, budget, expected_base, inherited_stdin=inherited_stdin
         ):
@@ -2332,8 +2352,20 @@ _DYNAMIC_EXPORT = re.compile(
 _ENVIRONMENT_WRITERS = frozenset({"export", "declare", "typeset"})
 
 
-def _sets_trace_prompt(text: str) -> bool:
-    return text.startswith(("PS4=", "PS4+="))
+def _environment_after_assignment(
+    environment: _ShellEnvironment, text: str, *, unresolved: bool
+) -> _ShellEnvironment:
+    name, separator, value = text.partition("=")
+    if not separator:
+        return environment
+    variable = name.removesuffix("+")
+    if variable == "PS4":
+        return replace(environment, trace_prompt_set=True)
+    if variable == "SHELLOPTS" and (
+        unresolved or name.endswith("+") or "xtrace" in value.split(":")
+    ):
+        return replace(environment, startup_xtrace=True)
+    return environment
 
 
 def _environment_after_writer_argument(
@@ -2346,10 +2378,14 @@ def _environment_after_writer_argument(
     # The writers' flags take no separate value. Literal flags and the option
     # terminator leave the state alone; every subsequent word is still checked.
     if unresolved and not fixed_assignment:
-        return replace(environment, startup_file_unknown=True, trace_prompt_set=True)
-    if text == "PS4" or _sets_trace_prompt(text):
+        return replace(
+            environment, startup_file_unknown=True, trace_prompt_set=True, startup_xtrace=True
+        )
+    if text == "PS4":
         return replace(environment, trace_prompt_set=True)
-    return environment
+    if text == "SHELLOPTS":
+        return replace(environment, startup_xtrace=True)
+    return _environment_after_assignment(environment, text, unresolved=unresolved)
 
 
 def _is_exported_function_assignment(value: str) -> bool:
@@ -2364,12 +2400,12 @@ def _shell_environment(
 ) -> _ShellEnvironment:
     text = command.replace("\\\n", "")
     text = text.translate({ord(char): None for char in "'\"\\"})
-    return _ShellEnvironment(
+    return replace(
+        inherited,
         startup_file_unknown=(
             inherited.startup_file_unknown or "BASH_ENV" in text
             or _DYNAMIC_EXPORT.search(text) is not None
         ),
-        trace_prompt_set=inherited.trace_prompt_set,
     )
 
 
@@ -2854,6 +2890,7 @@ class _HintFrame:
     quoted: bool = False
     dynamic: bool = False
     unquoted_parameter: bool = False
+    shell_expansion: bool = False
     brace: bool = False
     groups: int = 0
     assignment: bool = False
@@ -2872,11 +2909,14 @@ class _HintFrame:
     inherited_stdin: bool = False
     shell_unknown: bool = False
     shell_script: str | None = None
+    env_split_text: str | None = None
+    env_split_arguments: list[_Word] = field(default_factory=list)
     shell_option: str = ""
     environment: _ShellEnvironment = _ShellEnvironment()
     entry_environment: _ShellEnvironment = _ShellEnvironment()
-    trace_prompt_assigned: bool = False
+    command_environment: _ShellEnvironment | None = None
     writer_environment: _ShellEnvironment | None = None
+    external_wrapper: bool = False
     # The last operator was `|` and no word has followed it yet.
     after_pipe: bool = False
     # Only a shell consumes startup files as part of command launch.
@@ -2892,6 +2932,7 @@ class _HintFrame:
         self.quoted = False
         self.dynamic = False
         self.unquoted_parameter = False
+        self.shell_expansion = False
         self.brace = False
         self.groups = 0
         self.assignment = False
@@ -2907,12 +2948,10 @@ _HINT_STDIN_SHELL_PHASES = frozenset(
 # Phases where a process substitution would be a shell's or source's script or
 # option value: a /dev/fd path another command writes.
 _HINT_SCRIPT_PHASES = _HINT_STDIN_SHELL_PHASES | {"SOURCE_OPERAND", "MULTI_CALL"}
-_HINT_EXECUTABLE_PHASES = frozenset(
-    {
-        "COMMAND", "COPROC", "COPROC_NAME", "ENV", "ENV_COMMAND", "EXEC",
-        "EXEC_OPTION", "MULTI_CALL", "TIME_OPTION", "WRAPPED_EXEC", "WRAPPER_ARGS",
-    }
-)
+_HINT_ASSIGNMENT_PHASES = frozenset({
+    "COMMAND", "COPROC", "EXEC", "EXEC_OPTION", "TIME_OPTION", "WRAPPED_EXEC", "WRAPPER_ARGS",
+})
+_HINT_EXECUTABLE_PHASES = _HINT_ASSIGNMENT_PHASES | {"COPROC_NAME", "ENV", "ENV_COMMAND", "MULTI_CALL"}
 # Phases whose word is a launcher's option value.
 _HINT_VALUE_PHASES = frozenset({"ENV_VALUE", "EXEC_VALUE", "TIME_VALUE"})
 
@@ -2925,6 +2964,7 @@ def _has_glob_character(text: str) -> bool:
 class _HintWork:
     pending: list[tuple[str, bool, _ShellEnvironment]] = field(default_factory=list)
     queued_bytes: int = 0
+    split_tokens: int = 0
 
     def add(
         self, script: str, *, inherited_stdin: bool = False,
@@ -3164,15 +3204,16 @@ class _StreamingHint:
         if char == ")":
             # A `)` that closes no frame ends a case pattern, or a line bash
             # refuses to run, so no shell before it reads stdin.
-            if self._finish_word(frame) or not self._queue_shell_script(frame):
+            if self._finish_word(frame) or not self._check_command_script(frame):
                 return True
             frame.fed = False
             frame.pipeline_stdin = False
             frame.shell_unknown = False
             frame.after_pipe = False
             frame.shell_command = False
-            frame.trace_prompt_assigned = False
+            frame.command_environment = None
             frame.writer_environment = None
+            frame.external_wrapper = False
             frame.gh_state = 0
             frame.gh_option = False
             frame.phase = "EXEC"
@@ -3224,6 +3265,7 @@ class _StreamingHint:
                     self._append(frame, piece)
                 self.index = end
                 return False
+        frame.shell_expansion |= char in "*?[{}"
         if char in "{}":
             frame.brace = True
         if char == "{":
@@ -3379,24 +3421,53 @@ class _StreamingHint:
         executable_gh = static and name == "gh"
         slot = frame.phase
         env_assignment = slot in {"ENV", "ENV_COMMAND"} and _ENV_ASSIGNMENT.match(text) is not None
-        if (slot == "EXEC" and frame.assignment) or env_assignment:
-            frame.trace_prompt_assigned |= _sets_trace_prompt(text)
+        if frame.env_split_text is not None:
+            self.work.split_tokens += 1
+            if frame.truncated or self.work.split_tokens > MAX_TOKENS:
+                return True
+            frame.env_split_arguments.append(
+                _Word(
+                    text,
+                    quoted=frame.quoted,
+                    dynamic=frame.dynamic,
+                    assignment=frame.assignment,
+                    shell_expansion=frame.shell_expansion,
+                    unquoted_parameter=frame.unquoted_parameter,
+                )
+            )
+        unresolved = not static or frame.shell_expansion
+        invocation_environment = frame.command_environment or frame.environment
+        prefix_assignment = frame.assignment and slot in _HINT_ASSIGNMENT_PHASES
+        if prefix_assignment or env_assignment:
+            environment = _environment_after_assignment(
+                invocation_environment, text, unresolved=unresolved
+            )
+            if environment != invocation_environment:
+                frame.command_environment = environment
+                invocation_environment = environment
         if frame.writer_environment is not None:
             frame.writer_environment = _environment_after_writer_argument(
                 frame.writer_environment,
                 text,
-                unresolved=not static or (not frame.quoted and _has_glob_character(text)),
+                unresolved=unresolved,
                 fixed_assignment=frame.assignment,
             )
-        trace_prompt_set = frame.environment.trace_prompt_set or frame.trace_prompt_assigned
+        trace_prompt_set = invocation_environment.trace_prompt_set
         if slot in {"ENV", "ENV_COMMAND"} and _is_exported_function_assignment(text):
             return True
-        if not static and not (frame.assignment or env_assignment) and slot in _HINT_EXECUTABLE_PHASES:
+        executable_slot = (
+            slot in _HINT_EXECUTABLE_PHASES and not (frame.assignment or env_assignment)
+        )
+        if executable_slot and unresolved and invocation_environment.startup_xtrace:
+            return True
+        if executable_slot and not static:
             if frame.unquoted_parameter or self.has_function_definition:
                 return True
             frame.shell_unknown = True
-        if frame.phase in {"EXEC", "WRAPPED_EXEC", "ENV_COMMAND"}:
-            if (frame.phase == "EXEC" and frame.assignment) or env_assignment:
+        if prefix_assignment:
+            pass
+        elif frame.phase in {"EXEC", "WRAPPED_EXEC", "ENV_COMMAND"}:
+            if env_assignment:
                 pass
             elif not static:
                 frame.phase = "UNKNOWN_WRAPPER"
@@ -3414,8 +3485,12 @@ class _StreamingHint:
             elif self._enter_executable(frame, name, executable_gh):
                 return True
         elif frame.phase == "ENV":
-            short_option = _env_short_option(text) if static else None
-            long_option = _env_long_option(text) if static else None
+            short_option = _env_short_option(text)
+            long_option = _env_long_option(text)
+            split_option = (
+                short_option is not None and short_option[0] == "S"
+                or long_option == _ENV_SPLIT_LONG_OPTION
+            )
             split_attached: str | None = None
             if (
                 short_option is not None
@@ -3437,12 +3512,12 @@ class _StreamingHint:
             ):
                 pass
             elif not static:
+                if split_option:
+                    return True
                 frame.phase = "UNKNOWN_WRAPPER"
             elif text == "--":
                 frame.phase = "ENV_COMMAND"
-            elif short_option is not None and short_option[0] == "S" or (
-                long_option == _ENV_SPLIT_LONG_OPTION
-            ):
+            elif split_option:
                 if split_attached is None:
                     frame.phase = "ENV_SPLIT_VALUE"
                 elif self._consume_env_split_hint(frame, split_attached):
@@ -3483,9 +3558,7 @@ class _StreamingHint:
         elif frame.phase == "EXEC_VALUE":
             frame.phase = "EXEC_OPTION"
         elif frame.phase == "TIME_OPTION":
-            if frame.assignment:
-                pass
-            elif not static:
+            if not static:
                 frame.phase = "UNKNOWN_WRAPPER"
             elif text in _TIME_FLAGS:
                 pass
@@ -3654,10 +3727,10 @@ class _StreamingHint:
     def _consume_env_split_hint(self, frame: _HintFrame, text: str) -> bool:
         if "\\c" in text:
             return True
-        script = text.replace("\\_", " ")
-        if script:
-            # Queue at the command boundary, after its redirections are read.
-            frame.shell_script = script
+        if text:
+            # Combine the split text and following arguments after this
+            # command's input redirections have been read.
+            frame.env_split_text = text
             frame.phase = "UNKNOWN_WRAPPER"
         else:
             frame.phase = "ENV"
@@ -3669,6 +3742,10 @@ class _StreamingHint:
     ) -> bool:
         if executable_gh:
             return True
+        if name in _EXTERNAL_ENV_WRAPPERS or name == "coproc" or (
+            name == "time" and (frame.quoted or "".join(frame.chars) != "time")
+        ):
+            frame.external_wrapper = True
         if name in _SHELL_CONTROL_PREFIXES:
             frame.phase = "EXEC"
         elif name == "command":
@@ -3693,22 +3770,26 @@ class _StreamingHint:
         elif name in _MULTI_CALL_BINARIES:
             frame.phase = "MULTI_CALL"
         else:
-            if name in _ENVIRONMENT_WRITERS:
+            if name in _ENVIRONMENT_WRITERS and not frame.external_wrapper:
                 frame.writer_environment = frame.environment
             # Data commands included: the command may redefine them.
             frame.phase = "UNKNOWN_WRAPPER"
         return False
 
     def _end_command(self, frame: _HintFrame) -> bool:
-        """Finish the command's last word, then refuse a shell left reading stdin."""
+        """Finish the command and check its shell input and starting environment."""
         if self._finish_word(frame):
             return True
         fed = frame.fed or frame.inherited_stdin
-        reads_stdin = (
+        environment = frame.command_environment or frame.environment
+        should_refuse = (
             frame.phase in _HINT_STDIN_SHELL_PHASES
             or (frame.shell_unknown and fed)
-            or (frame.shell_command and fed and frame.environment.startup_file_unknown)
-            or not self._queue_shell_script(frame)
+            or (
+                frame.shell_command
+                and (environment.startup_xtrace or (fed and environment.startup_file_unknown))
+            )
+            or not self._check_command_script(frame)
         )
         frame.fed = False
         frame.pipeline_stdin = False
@@ -3717,23 +3798,45 @@ class _StreamingHint:
         frame.shell_command = False
         if frame.writer_environment is not None:
             frame.environment = frame.writer_environment
-        if frame.phase == "EXEC" and frame.trace_prompt_assigned:
-            frame.environment = replace(frame.environment, trace_prompt_set=True)
-        frame.trace_prompt_assigned = False
+        if (
+            frame.phase == "EXEC"
+            and frame.command_environment is not None
+            and not frame.external_wrapper
+        ):
+            frame.environment = frame.command_environment
+        frame.command_environment = None
         frame.writer_environment = None
+        frame.external_wrapper = False
         frame.gh_state = 0
         frame.gh_option = False
-        return reads_stdin
+        return should_refuse
 
-    def _queue_shell_script(self, frame: _HintFrame) -> bool:
+    def _check_command_script(self, frame: _HintFrame) -> bool:
+        environment = frame.command_environment or frame.environment
+        fed = frame.fed or frame.inherited_stdin
+        if frame.env_split_text is not None:
+            budget = _Budget(count=self.work.split_tokens, environment=environment)
+            try:
+                _scan_env_split_string(
+                    _Word(frame.env_split_text),
+                    frame.env_split_arguments,
+                    0,
+                    budget,
+                    None,
+                    inherited_stdin=fed,
+                )
+            except (RecursionError, ScanFailure):
+                return False
+            finally:
+                self.work.split_tokens = budget.count
+                frame.env_split_text = None
+                frame.env_split_arguments.clear()
+            return True
+
         script = frame.shell_script
         frame.shell_script = None
-        environment = replace(
-            frame.environment,
-            trace_prompt_set=frame.environment.trace_prompt_set or frame.trace_prompt_assigned,
-        )
         return not script or self.work.add(
-            script, inherited_stdin=frame.fed or frame.inherited_stdin, environment=environment
+            script, inherited_stdin=fed, environment=environment
         )
 
     def _push_command(self, terminator: str, *, compound: bool = False) -> None:
@@ -3806,8 +3909,10 @@ class _StreamingHint:
             or frame.shell_unknown
             or frame.shell_script is not None
             or frame.environment != frame.entry_environment
-            or frame.trace_prompt_assigned
+            or frame.command_environment is not None
+            or frame.env_split_text is not None
             or frame.writer_environment is not None
+            or frame.external_wrapper
             or frame.after_pipe
             or frame.shell_command
             or frame.gh_state != 0
