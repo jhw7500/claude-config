@@ -1816,9 +1816,11 @@ def test_shells_reading_stdin_are_refused_even_without_gh(command):
     [
         "bash -c 'ls'",
         "bash ./run.sh",
-        'bash "$A/x.sh" arg',
-        'bash "$x" | cat',
+        "bash './scripts/task[1].sh'",
+        'bash -- "$A/x.sh" arg',
+        'bash -- "$x" | cat',
         "bash --version",
+        'bash --version "$query"',
         "source /dev/null",
         "bash -c 'source /dev/null'",
         'case "$c" in node|bash) echo hi ;; esac',
@@ -2161,9 +2163,9 @@ def test_stdin_shells_are_refused_by_name(command):
         "/usr/bin/time -o out.txt make",
         "busybox ls",
         "echo $a $b $c",
-        'nohup bash "$F/run.sh" > "$F/run.log" 2>&1 < /dev/null &',
+        'nohup bash -- "$F/run.sh" > "$F/run.log" 2>&1 < /dev/null &',
         "setsid nohup bash run-chain.sh > chain.log 2>&1 < /dev/null &",
-        'x=-s; bash "$x" < /dev/null',
+        'x=./run.sh; bash -- "$x" < /dev/null',
         'echo "cd=$(type -t cd) BASH_ENV=[${BASH_ENV-}] ENV=[${ENV-}]"',
         "env | grep -c -E '^(BASH_ENV|ENV)=.+'",
         "echo $BASH_ENV",
@@ -2826,20 +2828,18 @@ def test_unresolved_execution_context_is_refused_by_the_gate(command, tmp_path):
     assert decision.code is GateCode.COMMAND_AMBIGUOUS
 
 
-@pytest.mark.parametrize("unresolved", ["dynamic", "shell_expansion"])
-def test_unresolved_inline_script_is_refused_without_candidate_text(
-    unresolved, monkeypatch, tmp_path
-):
-    # Inject the parser's word roles rather than running an input command.
-    flags = {unresolved: True}
-    script = shell_scan._Word("", **flags)
-    if script.dynamic:
-        script.nested.append(shell_scan._Context(depth=1))
-    words = (shell_scan._Word("bash"), shell_scan._Word("-c"), script)
-    tokens = [
-        shell_scan._Token("WORD", index, index + 1, word=word)
+def _fixture_words(*words):
+    return [
+        shell_scan._Token(
+            "WORD", index, index + 1,
+            word=shell_scan._Word(word) if isinstance(word, str) else word,
+        )
         for index, word in enumerate(words)
     ]
+
+
+def _parsed_command_fixture(monkeypatch, tokens):
+    # Inject the parser's word roles rather than running an input command.
     command = "review-fixture"
     parse = shell_scan._Parser.parse
 
@@ -2849,6 +2849,18 @@ def test_unresolved_inline_script_is_refused_without_candidate_text(
         return parse(parser, depth, terminator)
 
     monkeypatch.setattr(shell_scan._Parser, "parse", parse_fixture)
+    return command
+
+
+@pytest.mark.parametrize("unresolved", ["dynamic", "shell_expansion"])
+def test_unresolved_inline_script_is_refused_without_candidate_text(
+    unresolved, monkeypatch, tmp_path
+):
+    flags = {unresolved: True}
+    script = shell_scan._Word("", **flags)
+    if script.dynamic:
+        script.nested.append(shell_scan._Context(depth=1))
+    command = _parsed_command_fixture(monkeypatch, _fixture_words("bash", "-c", script))
     expected = ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "DYNAMIC_SHELL_SCRIPT")
     for base in (None, "master"):
         assert scan_pr_create(command, expected_base=base) == expected
@@ -2860,6 +2872,100 @@ def test_unresolved_inline_script_is_refused_without_candidate_text(
     hint = shell_scan._StreamingHint("", shell_scan._HintWork(), inherited_stdin=False)
     frame = shell_scan._HintFrame(phase="SHELL_SCRIPT", started=True, **flags)
     assert hint._finish_word(frame)
+
+
+@pytest.mark.parametrize("unresolved", ["dynamic", "shell_expansion"])
+@pytest.mark.parametrize(
+    "value_option", [None, "--rcfile", "-o"], ids=["option", "file-option-value", "flag-value"]
+)
+def test_unresolved_shell_option_is_refused_before_script_classification(
+    unresolved, value_option, monkeypatch, tmp_path
+):
+    flags = {unresolved: True}
+    option = shell_scan._Word("review-option", **flags)
+    prefix = ("bash", value_option) if value_option else ("bash",)
+    command = _parsed_command_fixture(
+        monkeypatch, _fixture_words(*prefix, option, "review-operand")
+    )
+    expected = ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "DYNAMIC_SHELL_SCRIPT")
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base) == expected
+    decision = evaluate_gate(tmp_path, command)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+    assert decision.reason == "DYNAMIC_SHELL_SCRIPT"
+
+    hint = shell_scan._StreamingHint("", shell_scan._HintWork(), inherited_stdin=False)
+    frame = shell_scan._HintFrame(
+        phase="SHELL_OPTION_VALUE" if value_option else "SHELL_OPTION",
+        shell_option=value_option or "",
+        started=True,
+        **flags,
+    )
+    assert hint._finish_word(frame)
+
+
+@pytest.mark.parametrize("unresolved", ["dynamic", "shell_expansion"])
+@pytest.mark.parametrize(
+    ("wrapper", "boundary", "directory_unknown"),
+    [
+        pytest.param((), ";", True, id="same-shell"),
+        pytest.param(("command",), ";", True, id="command"),
+        pytest.param(("command", "--"), ";", True, id="command-terminator"),
+        pytest.param(("command", "-v"), ";", False, id="command-lookup"),
+        pytest.param(("builtin",), ";", True, id="builtin"),
+        pytest.param(("time",), ";", True, id="shell-time"),
+        pytest.param(("env", "--"), ";", False, id="external-env"),
+        pytest.param(("exec",), ";", False, id="exec"),
+        pytest.param(("busybox",), ";", False, id="external-applet"),
+        pytest.param((), "|", False, id="pipeline-left"),
+        pytest.param((), "&", False, id="background"),
+        pytest.param((), "subshell", False, id="subshell"),
+    ],
+)
+def test_unresolved_executable_directory_uncertainty_keeps_scope(
+    unresolved, wrapper, boundary, directory_unknown, monkeypatch, tmp_path
+):
+    flags = {unresolved: True}
+    producer = _fixture_words(*wrapper, shell_scan._Word("review-program", **flags))
+    if boundary == "subshell":
+        child = shell_scan._Context(depth=1, tokens=producer)
+        producer = [shell_scan._Token("NESTED", -1, -1, nested=child)]
+    else:
+        producer.append(shell_scan._Token("OP", -1, -1, value=boundary))
+    command = _parsed_command_fixture(
+        monkeypatch, producer + _fixture_words("bash", "./notes.sh")
+    )
+    expected = (
+        ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "SHELL_STDIN_SCRIPT")
+        if directory_unknown
+        else ScanResult(ScanKind.NO_MATCH)
+    )
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base) == expected
+    assert evaluate_gate(tmp_path, command).block == directory_unknown
+
+    work = shell_scan._HintWork()
+    hint = shell_scan._StreamingHint("", work, inherited_stdin=False)
+    if boundary == "subshell":
+        hint._push_command(")", compound=True)
+    frame = hint.frames[-1]
+    for word in wrapper:
+        frame.chars = list(word)
+        frame.started = True
+        assert not hint._finish_word(frame)
+    frame.chars = list("review-program")
+    frame.started = True
+    setattr(frame, unresolved, True)
+    assert not hint._end_command(frame, isolated=boundary in {"|", "&"})
+    if boundary == "subshell":
+        hint._pop_frame()
+    environment = hint.frames[-1].environment
+    assert environment.directory_unknown == directory_unknown
+    consumer = shell_scan._StreamingHint(
+        "bash ./notes.sh", work, inherited_stdin=boundary == "|", environment=environment
+    )
+    assert consumer.run() == directory_unknown
 
 
 def test_literal_ansi_escape_in_inline_script_stays_inspectable():

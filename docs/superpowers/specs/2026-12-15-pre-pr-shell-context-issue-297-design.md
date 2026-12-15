@@ -169,8 +169,12 @@ heredoc은 구분자 인용과 본문 입력 소비자를 함께 기록한다. �
 확정되지 않는다. 고정된 ANSI-C 이스케이프만 사용한 리터럴은 디코딩한 내용을
 검사한다. [GNU Bash ANSI-C 인용](https://www.gnu.org/software/bash/manual/bash.pdf?from=20423#page=13)
 
-작업 디렉터리를 변경할 수 있는 명령 뒤에는 같은 셸에서 상대 스크립트 경로와
-상대 시작 파일 경로를 확정할 수 없다고 본다. 래퍼에서 지정한 디렉터리의 영향은
+셸 옵션이나 옵션 값의 확장 때문에 인자 경계를 확정할 수 없으면 두 검사에서
+차단한다. `--`로 옵션의 끝을 명시한 뒤의 파일 인자에는 기존 입력 및 경로 검사
+규칙을 적용한다.
+
+작업 디렉터리를 바꿀 수 있는 명령이나 실행 대상이 미확정인 명령 뒤에는 같은 셸에서
+상대 스크립트와 시작 파일의 경로를 확정할 수 없다고 본다. 래퍼에서 지정한 디렉터리의 영향은
 해당 호출과 그 중첩 스크립트에만 적용한다. 서브셸에서 돌아올 때 부모 상태를
 복원한다. 파이프라인 앞 단계와 백그라운드에서 실행되는 단순 명령의 디렉터리
 변경도 부모 상태에 반영하지 않는다.
@@ -220,9 +224,10 @@ python3 -B -m pytest -q --tb=no -p no:cacheprovider tests/pre_pr_tribunal/test_g
 python3 -B -m pytest -q --tb=no -p no:cacheprovider tests/pre_pr_tribunal/test_installer.py tests/pre_pr_tribunal/test_install_integration.py tests/pre_pr_tribunal/test_skill_contract.py
 ```
 
-아래 비교 명령은 `eef9c4a`의 테스트 선언에서 정상 입력 87개를 고른다.
-두 base 모드에서 각 입력의 판정을 비교한다. 입력 문자열은 파이썬 스캐너의
-데이터로만 사용한다.
+아래 비교 명령은 `eef9c4a`의 테스트 선언에서 기준 입력 87개를 골라 두 base
+모드에서 판정을 비교한다. 옵션 종료가 확정되지 않은 4개 입력은 두 모드에서
+`DYNAMIC_SHELL_SCRIPT`로 차단된다. 나머지 166개 판정은 기준과 일치한다.
+입력 문자열은 파이썬 스캐너의 데이터로만 사용한다.
 
 ```bash
 python3 -B - <<'PY'
@@ -276,13 +281,21 @@ baseline.__package__ = "pre_pr_tribunal"
 sys.modules[baseline.__name__] = baseline
 source = read_baseline("hooks/pre_pr_tribunal/shell_scan.py")
 exec(compile(source, "baseline/shell_scan.py", "exec"), baseline.__dict__)
-changed = sum(
-    baseline.scan_pr_create(command, expected_base=expected_base).kind.value
-    != shell_scan.scan_pr_create(command, expected_base=expected_base).kind.value
+decisions = [
+    (
+        baseline.scan_pr_create(command, expected_base=expected_base),
+        shell_scan.scan_pr_create(command, expected_base=expected_base),
+    )
     for command in sorted(commands)
     for expected_base in (None, "master")
-)
-assert changed == 0, changed
-print(f"{len(commands)} input strings, {2 * len(commands)} matching decisions")
+]
+changes = [
+    (old.kind.value, new.kind.value, new.reason)
+    for old, new in decisions
+    if old.kind.value != new.kind.value
+]
+assert changes == [("no_match", "ambiguous_candidate", "DYNAMIC_SHELL_SCRIPT")] * 8, changes
+print(f"{len(commands)} input strings, {len(decisions) - len(changes)} matching decisions,"
+      f" {len(changes)} unresolved shell option decisions refused")
 PY
 ```

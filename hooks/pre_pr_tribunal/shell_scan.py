@@ -1194,18 +1194,7 @@ def _scan_simple_command(
             index += 1
             continue
         if executable.dynamic or executable.shell_expansion:
-            if _could_form_pr_create(words[index + 1 :]) or _could_contain_gh_pr_create(
-                words[index:]
-            ):
-                code = "ANSI_C_QUOTE" if executable.ansi_c else "DYNAMIC_PR_ARGUMENT"
-                raise ScanFailure(code)
-            if executable.unquoted_parameter:
-                raise ScanFailure("DYNAMIC_PR_ARGUMENT")
-            if fed:
-                raise ScanFailure("SHELL_STDIN_SCRIPT")
-            if invocation_environment.startup_xtrace:
-                raise ScanFailure("UNMODELED_EXPANSION")
-            return False
+            break
         name = _basename(executable.text)
         if not executable.quoted and name in _SHELL_CONTROL_PREFIXES:
             control_context = True
@@ -1289,6 +1278,7 @@ def _scan_simple_command(
         return False
     executable = words[index]
     arguments = words[index + 1 :]
+    caller_directory_can_change = not (external_wrapper or coproc_context or isolated)
     if executable.dynamic or executable.shell_expansion:
         if _could_form_pr_create(arguments) or _could_contain_gh_pr_create(
             words[index:]
@@ -1301,6 +1291,8 @@ def _scan_simple_command(
             raise ScanFailure("SHELL_STDIN_SCRIPT")
         if invocation_environment.startup_xtrace:
             raise ScanFailure("UNMODELED_EXPANSION")
+        if caller_directory_can_change:
+            budget.environment = replace(budget.environment, directory_unknown=True)
         return False
     name = _basename(executable.text)
     if name == "gh":
@@ -1344,7 +1336,7 @@ def _scan_simple_command(
         arguments, fed, directory_unknown=invocation_environment.directory_unknown
     ):
         raise ScanFailure("SHELL_STDIN_SCRIPT")
-    if name in _DIRECTORY_MUTATORS and not (external_wrapper or coproc_context or isolated):
+    if name in _DIRECTORY_MUTATORS and caller_directory_can_change:
         budget.environment = replace(budget.environment, directory_unknown=True)
     if name == "eval":
         return False
@@ -1450,18 +1442,17 @@ def _shell_command_string(arguments: list[_Word]) -> _Word | None:
     while index < len(arguments):
         word = arguments[index]
         if word.dynamic or word.shell_expansion:
-            if (
-                word.shell_expansion and _has_unquoted_candidate_hint(word.text)
-            ) or any(
-                _has_unquoted_candidate_hint(candidate.text)
-                for candidate in arguments[index + 1 :]
-            ):
-                raise ScanFailure("DYNAMIC_SHELL_SCRIPT")
+            # The scanner cannot distinguish an option from a file operand.
+            raise ScanFailure("DYNAMIC_SHELL_SCRIPT")
+        if word.text in _SHELL_EXIT_OPTIONS:
             return None
         action = _shell_option_action(word.text)
         if action == "value":
             if index + 1 >= len(arguments):
                 return None
+            operand = arguments[index + 1]
+            if operand.dynamic or operand.shell_expansion:
+                raise ScanFailure("DYNAMIC_SHELL_SCRIPT")
             index += 2
             continue
         if action == "option":
@@ -1657,12 +1648,7 @@ def _skip_command(words: list[_Word], index: int) -> int:
     while index < len(words):
         word = words[index]
         if word.dynamic or word.shell_expansion:
-            if _could_form_pr_create(
-                words[index + 1 :]
-            ) or _could_contain_gh_pr_create(words[index:]):
-                code = "ANSI_C_QUOTE" if word.ansi_c else "DYNAMIC_PR_ARGUMENT"
-                raise ScanFailure(code)
-            return len(words)
+            return index
         value = word.text
         if value == "--":
             return index + 1
@@ -1716,12 +1702,7 @@ def _skip_time(words: list[_Word], index: int) -> int:
     while index < len(words):
         word = words[index]
         if word.dynamic or word.shell_expansion:
-            if _could_form_pr_create(
-                words[index + 1 :]
-            ) or _could_contain_gh_pr_create(words[index:]):
-                code = "ANSI_C_QUOTE" if word.ansi_c else "DYNAMIC_PR_ARGUMENT"
-                raise ScanFailure(code)
-            return len(words)
+            return index
         value = word.text
         if value in _TIME_FLAGS:
             index += 1
@@ -1760,10 +1741,7 @@ def _skip_builtin(words: list[_Word], index: int) -> int:
     while index < len(words):
         word = words[index]
         if word.dynamic or word.shell_expansion:
-            if _could_contain_gh_pr_create(words[index + 1 :]):
-                code = "ANSI_C_QUOTE" if word.ansi_c else "DYNAMIC_PR_ARGUMENT"
-                raise ScanFailure(code)
-            return len(words)
+            return index
         value = word.text
         if value == "--":
             index += 1
@@ -3508,11 +3486,13 @@ class _StreamingHint:
         executable_slot = (
             slot in _HINT_EXECUTABLE_PHASES and not (frame.assignment or env_assignment)
         )
-        if executable_slot and unresolved and invocation_environment.startup_xtrace:
-            return True
-        if executable_slot and not static:
-            if frame.unquoted_parameter or self.has_function_definition:
+        if executable_slot and unresolved:
+            if invocation_environment.startup_xtrace or (
+                not static and (frame.unquoted_parameter or self.has_function_definition)
+            ):
                 return True
+            if not frame.external_wrapper and slot != "MULTI_CALL":
+                frame.changes_directory = True
             frame.shell_unknown = True
         if prefix_assignment:
             pass
@@ -3643,14 +3623,9 @@ class _StreamingHint:
             ):
                 frame.fed = True
         elif frame.phase == "SHELL_OPTION":
-            # The parser's rule: a shell left without an operand reads stdin,
-            # and a word of unknown value is taken for its script unless the
-            # command feeds its stdin.
-            if unresolved or _has_glob_character(text):
-                if trace_prompt_set or directory_unknown:
-                    return True
-                frame.shell_unknown = True
-                frame.phase = "UNKNOWN_WRAPPER"
+            if unresolved:
+                # An unresolved option can change how the shell reads its code.
+                return True
             elif text in _SHELL_EXIT_OPTIONS:
                 frame.phase = "UNKNOWN_WRAPPER"
             elif _has_stdin_option(text) or _shell_option_reads_descriptor(
@@ -3680,20 +3655,16 @@ class _StreamingHint:
                     frame.shell_option = text
                     frame.phase = "SHELL_OPTION_VALUE"
         elif frame.phase == "SHELL_OPTION_VALUE":
-            unknown_path = unresolved and frame.shell_option in _SHELL_LONG_VALUE_OPTIONS
             if (
-                executable_gh
-                or (directory_unknown and unknown_path)
+                unresolved
+                or executable_gh
                 or _shell_option_reads_descriptor(
                     frame.shell_option, text, directory_unknown=directory_unknown
                 )
-                or trace_prompt_set and (
-                    _has_trace_option(frame.shell_option, text)
-                    or (frame.shell_option == "-o" and not static)
-                )
+                or trace_prompt_set and _has_trace_option(frame.shell_option, text)
             ):
                 return True
-            if unknown_path or _shell_option_reads_descriptor(frame.shell_option, text, fed=True):
+            if _shell_option_reads_descriptor(frame.shell_option, text, fed=True):
                 frame.shell_unknown = True
             frame.shell_option = ""
             frame.phase = "SHELL_OPTION"
