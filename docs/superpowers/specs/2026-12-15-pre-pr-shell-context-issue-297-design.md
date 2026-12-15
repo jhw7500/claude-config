@@ -229,6 +229,19 @@ heredoc은 구분자 인용과 본문 입력 소비자를 함께 기록한다. �
   `SCAN_FAILURE`도 동일한 차단 사유로 전달한다.
   [게이트 회귀 테스트](../../../tests/pre_pr_tribunal/test_gate_adapters.py)
 
+### PR #301 호환성 검토
+
+`*.md`, `notes-[ab].txt`처럼 확장자가 고정된 단순 파일명 패턴은 매칭된 인자마다
+확장자를 보존한다. 정규 검사는 이 인자의 실행 이름과 하위 명령 역할을 제외하고,
+인자 개수의 변화와 옵션 가능성은 계속 계산한다. 힌트 검사는 앞서 실행 후보를
+찾지 않은 일반 인자 위치에서 같은 파일명 조건을 사용한다.
+[GNU Bash 파일명 확장](https://www.gnu.org/software/bash/manual/bash.pdf#page=45)
+
+디렉터리 변경 뒤 상대 경로 스크립트는 실행 파일을 가리키는 실제 경로를 확인할
+수 없으므로 차단한다. 리터럴 절대 디렉터리로 이동하는 구문도 실행 시점의 현재
+디렉터리를 증명하지 못한다. 일반 절대 스크립트 경로는 디렉터리 변경 이후에도
+독립적으로 판정한다.
+
 ### 검증 재현
 
 저장소 루트에서 아래 명령을 실행한다. 스캐너, 게이트·어댑터, 설치·스킬 계약
@@ -241,10 +254,10 @@ python3 -B -m pytest -q --tb=no -p no:cacheprovider tests/pre_pr_tribunal/test_i
 ```
 
 아래 비교 명령은 `eef9c4a`의 테스트 선언에서 기준 입력 87개를 골라 두 base
-모드에서 174개 판정을 비교한다. 132개 판정은 기준과 일치하며, 21개 입력은
+모드에서 174개 판정을 비교한다. 136개 판정은 기준과 일치하며, 19개 입력은
 두 모드에서 차단된다. 옵션 종료를 확정할 수 없는 입력 4개와 실행 인자 수를
-확정할 수 없는 입력 17개가 해당한다. 인자 수가 미확정인 입력은
-`UNKNOWN_LAUNCHER` 15개, `UNSAFE_PR_CONTEXT` 1개, 힌트 경로의 `PARSE_ERROR`
+확정할 수 없는 입력 15개가 해당한다. 인자 수가 미확정인 입력은
+`UNKNOWN_LAUNCHER` 13개, `UNSAFE_PR_CONTEXT` 1개, 힌트 경로의 `PARSE_ERROR`
 1개다. 입력 문자열은 파이썬 스캐너의 데이터로만 사용한다.
 
 ```bash
@@ -315,7 +328,7 @@ changes = [
 ]
 assert Counter(changes) == {
     ("no_match", "ambiguous_candidate", "DYNAMIC_SHELL_SCRIPT"): 8,
-    ("no_match", "ambiguous_candidate", "UNKNOWN_LAUNCHER"): 30,
+    ("no_match", "ambiguous_candidate", "UNKNOWN_LAUNCHER"): 26,
     ("no_match", "ambiguous_candidate", "UNSAFE_PR_CONTEXT"): 2,
     ("no_match", "ambiguous_candidate", "PARSE_ERROR"): 2,
 }, changes

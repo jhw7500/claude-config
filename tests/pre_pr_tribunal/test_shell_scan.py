@@ -1262,10 +1262,10 @@ def test_braces_that_only_print_or_stay_literal_are_no_match(command):
         "rg -l gh *.md *.py",
     ],
 )
-def test_pathname_expansion_may_change_argument_count(command):
+def test_fixed_suffix_globs_do_not_supply_execution_roles(command):
     for base in (None, "master"):
         result = scan_pr_create(command, expected_base=base)
-        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
 
 
 @pytest.mark.parametrize(
@@ -2910,8 +2910,11 @@ def test_word_splitting_guard_respects_argument_role(
         pytest.param('"`printf note`"', False, id="quoted-backquote-substitution"),
         pytest.param("$((1+2))", True, id="arithmetic-expansion"),
         pytest.param('"$((1+2))"', False, id="quoted-arithmetic-expansion"),
-        pytest.param("notes-*.txt", True, id="pathname-expansion"),
-        pytest.param("notes-[ab].txt", True, id="bracket-pattern"),
+        pytest.param("*", True, id="unrestricted-pathname-expansion"),
+        pytest.param("*.txt", False, id="literal-extension"),
+        pytest.param("docs/**/notes-?.md", False, id="literal-extension-with-directories"),
+        pytest.param("notes-[ab].txt", False, id="literal-extension-bracket-pattern"),
+        pytest.param("${review_value}.txt", True, id="field-splitting-with-extension"),
         pytest.param('"notes-*.txt"', False, id="quoted-pattern"),
         pytest.param(r"notes-\*.txt", False, id="escaped-pattern"),
         pytest.param("notes[", False, id="literal-bracket"),
@@ -2932,6 +2935,42 @@ def test_expansion_cardinality_reaches_public_gate(fragment, denied, force_hint,
         assert shell_scan._scan_own(command, expected_base=base).kind is kind
         assert scan_pr_create(command, expected_base=base).kind is kind
     assert evaluate_gate(tmp_path, command).block == denied
+
+
+def test_fixed_suffix_glob_summary_keeps_option_and_cardinality():
+    parser = shell_scan._Parser("notes-*.txt", shell_scan._Budget())
+    word, _, _ = parser._parse_word(0)
+
+    assert shell_scan._compute_word_traits(word) == (
+        shell_scan._TRAIT_OPTION | shell_scan._TRAIT_SEVERAL
+    )
+    suffix = shell_scan._summary_step(word, shell_scan._REACH_G)
+    assert suffix & shell_scan._REACH_G
+    assert suffix & shell_scan._REACH_GV
+    assert not suffix & shell_scan._REACH_P
+
+
+def test_fixed_suffix_glob_does_not_clear_pending_hint_state():
+    frame = shell_scan._HintFrame(
+        phase="COMMAND_ARGUMENTS",
+        started=True,
+        command_word_seen=True,
+        shell_expansion=True,
+        may_expand_to_multiple_words=True,
+        gh_state=1,
+        chars=list("notes-*.txt"),
+    )
+    hint = shell_scan._StreamingHint("", shell_scan._HintWork(), inherited_stdin=False)
+    assert hint._finish_word(frame)
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["bash -c notes-*.txt", "eval notes-*.txt", "source notes-*.txt"],
+)
+def test_fixed_suffix_glob_keeps_script_operand_refusal(command):
+    assert shell_scan._has_unquoted_candidate_hint(command)
+    assert scan_pr_create(command).kind is ScanKind.AMBIGUOUS_CANDIDATE
 
 
 def test_leading_assignment_list_cannot_supply_command_arguments(monkeypatch):
@@ -3115,6 +3154,9 @@ def test_literal_ansi_escape_in_inline_script_stays_inspectable():
     "command",
     [
         pytest.param("cd ./project; bash ./notes.sh", id="directory-change"),
+        pytest.param(
+            "cd /workspace/project && source ./settings", id="absolute-directory-relative-source"
+        ),
         pytest.param("command pushd ./project; source ./settings", id="builtin-wrapper"),
         pytest.param("builtin popd; bash --rcfile=./settings -c ':'", id="startup-option"),
         pytest.param("env --chdir ./project bash ./notes.sh", id="env-long-option"),
@@ -3150,6 +3192,10 @@ def test_relative_interpreter_path_requires_known_directory(command, tmp_path):
         pytest.param("env -C ./project true; bash ./notes.sh", id="wrapper-local"),
         pytest.param("env -C ./project -S 'printf notes'; bash ./notes.sh", id="split-wrapper-local"),
         pytest.param("cd ./project; bash /workspace/notes.sh", id="absolute-operand"),
+        pytest.param(
+            "cd /workspace/project && source /workspace/project/settings",
+            id="absolute-directory-absolute-source",
+        ),
         pytest.param("env --unset FIELD bash ./notes.sh", id="unchanged-directory"),
         pytest.param("eval 'printf notes'", id="literal-eval-data"),
     ],

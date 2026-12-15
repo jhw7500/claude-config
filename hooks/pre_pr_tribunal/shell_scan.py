@@ -1365,10 +1365,13 @@ def _scan_simple_command(
             _scan_eval(arguments, depth, budget, inherited_stdin=fed)
         finally:
             budget.environment = environment
-    if name in _SOURCE_COMMANDS and _source_reads_stdin(
-        arguments, fed, directory_unknown=invocation_environment.directory_unknown
-    ):
-        raise ScanFailure("SHELL_STDIN_SCRIPT")
+    if name in _SOURCE_COMMANDS:
+        if _source_reads_stdin(
+            arguments, fed, directory_unknown=invocation_environment.directory_unknown
+        ):
+            raise ScanFailure("SHELL_STDIN_SCRIPT")
+        if any(word.may_expand_to_multiple_words for word in arguments):
+            raise ScanFailure("UNKNOWN_LAUNCHER")
     if name in _DIRECTORY_MUTATORS and not isolated:
         budget.environment = replace(budget.environment, directory_unknown=True)
     if name == "cd" and any(word.may_expand_to_multiple_words for word in arguments):
@@ -2391,6 +2394,9 @@ _TRAIT_NEW = 16
 # The lexical word can produce more than one argument.
 _TRAIT_SEVERAL = 32
 _ROLE_TRAITS = _TRAIT_PR | _TRAIT_CREATE | _TRAIT_NEW
+_FILENAME_GLOB_WITH_EXTENSION = re.compile(
+    r"[A-Za-z0-9_./*?+-]*(?:\[[A-Za-z0-9_-]+\][A-Za-z0-9_./*?+-]*)*\.[A-Za-z0-9_]+"
+)
 _VALUE_TRAITS = {"pr": _TRAIT_PR, "create": _TRAIT_CREATE, "new": _TRAIT_NEW}
 
 # Parse states of `[launcher args] gh [options] pr [options] create|new`.
@@ -2686,7 +2692,16 @@ def _word_traits(word: _Word) -> int:
 
 def _compute_word_traits(word: _Word) -> int:
     if word.may_expand_to_multiple_words:
-        # An expansion with unknown cardinality can supply several argument roles.
+        if (
+            word.shell_expansion
+            and not word.dynamic
+            and not word.quoted
+            and _FILENAME_GLOB_WITH_EXTENSION.fullmatch(word.text)
+        ):
+            # Every result retains the extension and cannot name an execution
+            # role. A leading dash can still make a match an option.
+            return _TRAIT_OPTION | _TRAIT_SEVERAL
+        # Other multiword expansions can fill arbitrary argument roles.
         return _TRAIT_GH | _TRAIT_OPTION | _ROLE_TRAITS | _TRAIT_SEVERAL
     text = word.text
     if not word.dynamic and not word.shell_expansion:
@@ -3038,6 +3053,7 @@ _HINT_ASSIGNMENT_PHASES = frozenset({
 _HINT_EXECUTABLE_PHASES = _HINT_ASSIGNMENT_PHASES | {"COPROC_NAME", "ENV", "ENV_COMMAND", "MULTI_CALL"}
 # Phases whose word is a launcher's option value.
 _HINT_VALUE_PHASES = frozenset({"ENV_VALUE", "EXEC_VALUE", "TIME_VALUE"})
+_HINT_ARGUMENT_PHASES = frozenset({"COMMAND_ARGUMENTS", "UNKNOWN_WRAPPER"})
 
 
 def _has_glob_character(text: str) -> bool:
@@ -3521,11 +3537,23 @@ class _StreamingHint:
         executable_gh = static and name == "gh"
         slot = frame.phase
         prefix_assignment = frame.assignment and slot in _HINT_ASSIGNMENT_PHASES
-        # Only a leading shell assignment keeps its value outside argv.
+        # A leading shell assignment keeps its value outside argv.
         if frame.may_expand_to_multiple_words and (
             frame.command_word_seen or not prefix_assignment
         ):
-            return True
+            if (
+                slot != "COMMAND_ARGUMENTS"
+                or not static
+                or not frame.shell_expansion
+                or frame.quoted
+                or frame.gh_state
+                or not _FILENAME_GLOB_WITH_EXTENSION.fullmatch(text)
+            ):
+                return True
+            # There is no earlier executable candidate, and this argument
+            # cannot introduce one even if it becomes several arguments.
+            frame.reset_word()
+            return False
         frame.command_word_seen |= not prefix_assignment
         env_assignment = slot in {"ENV", "ENV_COMMAND"} and _ENV_ASSIGNMENT.match(text) is not None
         if frame.env_split_text is not None:
@@ -3693,7 +3721,7 @@ class _StreamingHint:
                 return True
         elif frame.phase == "TIME_VALUE":
             frame.phase = "TIME_OPTION"
-        elif frame.phase == "UNKNOWN_WRAPPER":
+        elif frame.phase in _HINT_ARGUMENT_PHASES:
             if executable_gh:
                 return True
             if frame.shell_script is not None and static and _is_device_path(
@@ -3793,7 +3821,7 @@ class _StreamingHint:
                 frame.phase = "UNKNOWN_WRAPPER"
             elif self._enter_executable(frame, name, executable_gh):
                 return True
-            elif frame.phase == "UNKNOWN_WRAPPER":
+            elif frame.phase in _HINT_ARGUMENT_PHASES:
                 # The word may name the coprocess of a compound command.
                 frame.phase = "COPROC_NAME"
         elif frame.phase == "COPROC_NAME":
@@ -3824,7 +3852,7 @@ class _StreamingHint:
         standing as a launcher's option value or as an argument of unknown
         value, may not be followed by `pr create` (options may come between)."""
         if (slot in _HINT_VALUE_PHASES and (executable_gh or not static)) or (
-            slot == "UNKNOWN_WRAPPER" and not static
+            slot in _HINT_ARGUMENT_PHASES and not static
         ):
             frame.gh_state = 1
             frame.gh_option = False
@@ -3907,11 +3935,15 @@ class _StreamingHint:
         elif name == "eval":
             frame.eval_arguments = []
             frame.phase = "EVAL_ARGUMENTS"
-        else:
-            if name in _ENVIRONMENT_WRITERS:
-                frame.writer_environment = frame.environment
-            # Data commands included: the command may redefine them.
+        elif name in _ENVIRONMENT_WRITERS:
+            frame.writer_environment = frame.environment
             frame.phase = "UNKNOWN_WRAPPER"
+        elif frame.changes_directory:
+            frame.phase = "UNKNOWN_WRAPPER"
+        else:
+            # A resolved name still does not establish what its command does
+            # with its arguments.
+            frame.phase = "COMMAND_ARGUMENTS"
         return False
 
     def _end_command(self, frame: _HintFrame, *, isolated: bool = False) -> bool:
