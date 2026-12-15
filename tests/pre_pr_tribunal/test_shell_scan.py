@@ -2661,6 +2661,7 @@ def test_heredoc_hint_visits_each_active_substitution(monkeypatch, tmp_path):
         pytest.param("export PS4=trace", True, False, False, id="trace-export"),
         pytest.param("PS4=trace", True, False, False, id="trace-assignment"),
         pytest.param("export SHELLOPTS", False, False, True, id="options-export"),
+        pytest.param("env export SHELLOPTS", False, False, True, id="wrapped-options-export"),
         pytest.param('export -- "$setting"', True, True, True, id="export"),
         pytest.param('declare -x -- "$setting"', True, True, True, id="declare"),
         pytest.param('typeset -x -- "$setting"', True, True, True, id="typeset"),
@@ -2748,13 +2749,13 @@ def test_public_hint_preserves_input_for_each_pending_heredoc(monkeypatch):
 
 def test_env_split_child_receives_inherited_input(monkeypatch):
     inherited_input = []
-    original = shell_scan._scan_parsed_context
+    original = shell_scan._scan_simple_command
 
-    def record_input(context, *args, **kwargs):
-        inherited_input.append(kwargs["inherited_stdin"])
-        return original(context, *args, **kwargs)
+    def record_input(tokens, *args, **kwargs):
+        inherited_input.append(kwargs["piped"])
+        return original(tokens, *args, **kwargs)
 
-    monkeypatch.setattr(shell_scan, "_scan_parsed_context", record_input)
+    monkeypatch.setattr(shell_scan, "_scan_simple_command", record_input)
     budget = shell_scan._Budget()
 
     shell_scan._scan_env_split_string(
@@ -2772,9 +2773,9 @@ def test_hint_env_split_preserves_arguments_and_trailing_file_input(monkeypatch)
     calls = []
     original = shell_scan._scan_env_split_string
 
-    def record_split(word, suffix, *args, inherited_stdin):
+    def record_split(word, suffix, *args, inherited_stdin, **kwargs):
         calls.append((word.text, [arg.text for arg in suffix], inherited_stdin))
-        return original(word, suffix, *args, inherited_stdin=inherited_stdin)
+        return original(word, suffix, *args, inherited_stdin=inherited_stdin, **kwargs)
 
     monkeypatch.setattr(shell_scan, "_scan_env_split_string", record_split)
     work = shell_scan._HintWork()
@@ -2915,9 +2916,20 @@ def test_unresolved_shell_option_is_refused_before_script_classification(
         pytest.param(("command", "-v"), ";", False, id="command-lookup"),
         pytest.param(("builtin",), ";", True, id="builtin"),
         pytest.param(("time",), ";", True, id="shell-time"),
-        pytest.param(("env", "--"), ";", False, id="external-env"),
-        pytest.param(("exec",), ";", False, id="exec"),
-        pytest.param(("busybox",), ";", False, id="external-applet"),
+        pytest.param(("env", "--"), ";", True, id="env"),
+        pytest.param(("env", "-S", "--"), ";", True, id="split-env"),
+        pytest.param(
+            ("env", "-C", "./project", "-S", "--"), ";", True, id="split-env-with-directory"
+        ),
+        pytest.param(("/usr/bin/env", "-S", "--"), "subshell", False, id="isolated-split-env"),
+        pytest.param(("exec",), ";", True, id="exec"),
+        pytest.param(("nice",), ";", True, id="nice"),
+        pytest.param(("busybox",), ";", True, id="applet"),
+        pytest.param(("coproc",), ";", True, id="coproc-word"),
+        pytest.param(("/usr/bin/env", "--"), ";", True, id="path-env"),
+        pytest.param(("command", "/usr/bin/env", "--"), ";", True, id="nested-path-env"),
+        pytest.param(("/usr/bin/env", "--"), "subshell", False, id="isolated-path-env"),
+        pytest.param(("exec",), "&", False, id="background-exec"),
         pytest.param((), "|", False, id="pipeline-left"),
         pytest.param((), "&", False, id="background"),
         pytest.param((), "subshell", False, id="subshell"),
@@ -3011,6 +3023,7 @@ def test_relative_interpreter_path_requires_known_directory(command, tmp_path):
         pytest.param("cd ./project | true; bash ./notes.sh", id="pipeline-local"),
         pytest.param("cd ./project & bash ./notes.sh", id="background-local"),
         pytest.param("env -C ./project true; bash ./notes.sh", id="wrapper-local"),
+        pytest.param("env -C ./project -S 'printf notes'; bash ./notes.sh", id="split-wrapper-local"),
         pytest.param("cd ./project; bash /workspace/notes.sh", id="absolute-operand"),
         pytest.param("env --unset FIELD bash ./notes.sh", id="unchanged-directory"),
         pytest.param("eval 'printf notes'", id="literal-eval-data"),
@@ -3190,7 +3203,7 @@ def test_unresolved_startup_trace_is_refused(
         "printf 'SHELLOPTS=xtrace'; bash ./notes.sh",
         "env SHELLOPTS=xtrace printf notes; bash ./notes.sh",
         "env -S 'SHELLOPTS=xtrace' printf notes; bash ./notes.sh",
-        "env export SHELLOPTS; bash ./notes.sh",
+        "(env export SHELLOPTS); bash ./notes.sh",
         "(export SHELLOPTS); bash ./notes.sh",
     ],
 )
