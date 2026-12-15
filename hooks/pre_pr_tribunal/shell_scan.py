@@ -131,7 +131,8 @@ class _Word:
     heredoc_body: list["_Context"] = field(default_factory=list)
     # An unquoted brace group opened in the word and did not close in it.
     split_brace: bool = False
-    unquoted_parameter: bool = False
+    # Expansion can remove this word or produce several arguments.
+    may_expand_to_multiple_words: bool = False
 
 
 @dataclass
@@ -351,9 +352,25 @@ _DOUBLE_QUOTED_EXTRA_CHARS = frozenset(" \t;|&<>()")
 _PARAMETER_SPECIALS = frozenset("?$!#*@-")
 
 
-def _starts_parameter_expansion(text: str, dollar: int) -> bool:
+_ARRAY_ALL_ELEMENTS = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\[@\]")
+
+
+def _starts_field_splitting_expansion(text: str, dollar: int) -> bool:
     following = text[dollar + 1 : dollar + 2]
-    return following in _NAME_CHARS or following in _PARAMETER_SPECIALS or following == "{"
+    return following in _NAME_CHARS or following in _PARAMETER_SPECIALS or following in {"{", "["}
+
+
+def _quoted_parameter_expands_to_multiple_words(
+    text: str, dollar: int, region_end: int | None
+) -> bool:
+    following = text[dollar + 1 : dollar + 2]
+    if following == "@":
+        return True
+    if following != "{" or region_end is None:
+        return False
+    parameter = text[dollar + 2 : region_end - 1]
+    # Positional lists, indirect parameters and array elements may supply argv.
+    return parameter.startswith(("@", "!")) or _ARRAY_ALL_ELEMENTS.match(parameter) is not None
 
 
 def _is_simple_region(content: str, opening: str, quoted: bool) -> bool:
@@ -575,6 +592,7 @@ class _Parser:
         assignment_prefix_valid = True
         literal_escape = False
         ansi_escapes = False
+        glob_bracket_open = False
         groups = 0
         while self.index < self.length:
             char = self.command[self.index]
@@ -626,28 +644,28 @@ class _Parser:
                 self._parse_double_quoted(word, pieces, depth)
                 continue
             if char == "$" and self.command.startswith("$((", self.index):
-                word.dynamic = True
+                word.dynamic = word.may_expand_to_multiple_words = True
                 self.index += 3
                 word.nested.extend(self._parse_arithmetic(depth))
                 continue
             if char == "$" and self._peek(1) == "(":
                 if not word.assignment:
                     assignment_prefix_valid = False
-                word.dynamic = True
+                word.dynamic = word.may_expand_to_multiple_words = True
                 self.index += 2
                 word.nested.append(self.parse(depth + 1, ")"))
                 continue
             if char == "`":
                 if not word.assignment:
                     assignment_prefix_valid = False
-                word.dynamic = True
+                word.dynamic = word.may_expand_to_multiple_words = True
                 word.nested.append(self._parse_backquote(depth))
                 continue
             if char == "$":
                 if not word.assignment:
                     assignment_prefix_valid = False
                 word.dynamic = True
-                word.unquoted_parameter |= _starts_parameter_expansion(
+                word.may_expand_to_multiple_words |= _starts_field_splitting_expansion(
                     self.command, self.index
                 )
                 end = _dollar_region_end(self.command, self.index, quoted=False)
@@ -656,8 +674,13 @@ class _Parser:
                     pieces.append(self.command[self.index : end])
                     self.index = end
                     continue
+            if char in "?*+@!" and self._peek(1) == "(":
+                raise ScanFailure("UNMODELED_EXPANSION")
             if char in "*?[{}":
                 word.shell_expansion = True
+            if char in "*?" or (char == "]" and glob_bracket_open):
+                word.may_expand_to_multiple_words = True
+            glob_bracket_open |= char == "["
             if char == "{":
                 groups += 1
             elif char == "}" and groups:
@@ -825,6 +848,10 @@ class _Parser:
             if char == "$":
                 word.dynamic = True
                 end = _dollar_region_end(self.command, self.index, quoted=True)
+                if not heredoc:
+                    word.may_expand_to_multiple_words |= _quoted_parameter_expands_to_multiple_words(
+                        self.command, self.index, end
+                    )
                 if end is not None:
                     pieces.append(self.command[self.index : end])
                     self.index = end
@@ -1153,7 +1180,7 @@ def _scan_simple_command(
         while assignment_end < len(words) and _is_assignment(words[assignment_end]):
             assignment_end += 1
         for assignment in words[index:assignment_end]:
-            if assignment.unquoted_parameter and (
+            if assignment.may_expand_to_multiple_words and (
                 execution_wrapper or control_context or coproc_context
             ):
                 raise ScanFailure("DYNAMIC_PR_ARGUMENT")
@@ -1282,23 +1309,25 @@ def _scan_simple_command(
     # Wrapper names guide argument parsing. Only a syntax boundary proves
     # isolation from the caller, including when the executable spells a path.
     if executable.dynamic or executable.shell_expansion:
+        if invocation_environment.startup_xtrace:
+            raise ScanFailure("UNMODELED_EXPANSION")
         if _could_form_pr_create(arguments) or _could_contain_gh_pr_create(
             words[index:]
         ):
             code = "ANSI_C_QUOTE" if executable.ansi_c else "DYNAMIC_PR_ARGUMENT"
             raise ScanFailure(code)
-        if executable.unquoted_parameter:
+        if executable.may_expand_to_multiple_words:
             raise ScanFailure("DYNAMIC_PR_ARGUMENT")
         if fed:
             raise ScanFailure("SHELL_STDIN_SCRIPT")
-        if invocation_environment.startup_xtrace:
-            raise ScanFailure("UNMODELED_EXPANSION")
         if not isolated:
             budget.environment = replace(budget.environment, directory_unknown=True)
         return False
     name = _basename(executable.text)
     if name == "gh":
         matched = _scan_gh(arguments, expected_base=expected_base, resolved=True)
+        if any(word.may_expand_to_multiple_words for word in arguments):
+            raise ScanFailure("DYNAMIC_PR_ARGUMENT")
         if matched and (
             coproc_context or control_context or unsafe_wrapper_context
         ):
@@ -1328,7 +1357,7 @@ def _scan_simple_command(
                 fixed_assignment=word.assignment,
             )
     if name == "eval":
-        if any(word.unquoted_parameter for word in arguments):
+        if any(word.may_expand_to_multiple_words for word in arguments):
             raise ScanFailure("DYNAMIC_PR_ARGUMENT")
         environment = budget.environment
         budget.environment = invocation_environment
@@ -1342,7 +1371,7 @@ def _scan_simple_command(
         raise ScanFailure("SHELL_STDIN_SCRIPT")
     if name in _DIRECTORY_MUTATORS and not isolated:
         budget.environment = replace(budget.environment, directory_unknown=True)
-    if name == "cd" and any(word.unquoted_parameter for word in arguments):
+    if name == "cd" and any(word.may_expand_to_multiple_words for word in arguments):
         # The gate requires a literal path before considering a cd prefix.
         raise ScanFailure(_CD_SPLIT_REASON)
     if name == "eval":
@@ -2141,7 +2170,7 @@ def _scan_gh(
     while index < len(arguments):
         word = arguments[index]
         if word.dynamic or word.shell_expansion:
-            if (resolved and word.unquoted_parameter) or _suffix_summary(arguments[index:]) & (
+            if (resolved and word.may_expand_to_multiple_words) or _suffix_summary(arguments[index:]) & (
                 _PAIR | _REACH_G
             ):
                 code = "ANSI_C_QUOTE" if word.ansi_c else "DYNAMIC_PR_ARGUMENT"
@@ -2170,7 +2199,7 @@ def _scan_gh(
     while index < len(arguments):
         word = arguments[index]
         if word.dynamic or word.shell_expansion:
-            if (resolved and word.unquoted_parameter) or _suffix_summary(arguments[index:]) & (
+            if (resolved and word.may_expand_to_multiple_words) or _suffix_summary(arguments[index:]) & (
                 _ANY_CREATE | _REACH_R
             ):
                 code = "ANSI_C_QUOTE" if word.ansi_c else "DYNAMIC_PR_ARGUMENT"
@@ -2213,7 +2242,7 @@ def _gh_global_option(arguments: list[_Word], index: int) -> tuple[int, bool] | 
     if value in _GH_VALUE_OPTIONS:
         if index + 1 >= len(arguments):
             raise ScanFailure("INCOMPLETE_GH_OPTION")
-        if arguments[index + 1].unquoted_parameter:
+        if arguments[index + 1].may_expand_to_multiple_words:
             raise ScanFailure("DYNAMIC_PR_ARGUMENT")
         return index + 2, True
     if (
@@ -2656,8 +2685,8 @@ def _word_traits(word: _Word) -> int:
 
 
 def _compute_word_traits(word: _Word) -> int:
-    if word.unquoted_parameter:
-        # Field splitting may supply several argument roles from one word.
+    if word.may_expand_to_multiple_words:
+        # An expansion with unknown cardinality can supply several argument roles.
         return _TRAIT_GH | _TRAIT_OPTION | _ROLE_TRAITS | _TRAIT_SEVERAL
     text = word.text
     if not word.dynamic and not word.shell_expansion:
@@ -2940,8 +2969,9 @@ class _HintFrame:
     started: bool = False
     quoted: bool = False
     dynamic: bool = False
-    unquoted_parameter: bool = False
+    may_expand_to_multiple_words: bool = False
     shell_expansion: bool = False
+    glob_bracket_open: bool = False
     brace: bool = False
     groups: int = 0
     assignment: bool = False
@@ -2984,8 +3014,9 @@ class _HintFrame:
         self.started = False
         self.quoted = False
         self.dynamic = False
-        self.unquoted_parameter = False
+        self.may_expand_to_multiple_words = False
         self.shell_expansion = False
+        self.glob_bracket_open = False
         self.brace = False
         self.groups = 0
         self.assignment = False
@@ -3123,6 +3154,9 @@ class _StreamingHint:
                     end = _dollar_region_end(self.command, self.index, quoted=True)
                 except ScanFailure:
                     return True
+                frame.may_expand_to_multiple_words |= _quoted_parameter_expands_to_multiple_words(
+                    self.command, self.index, end
+                )
                 if end is not None:
                     for piece in self.command[self.index : end]:
                         self._append(frame, piece)
@@ -3222,19 +3256,19 @@ class _StreamingHint:
             return False
         if self.command.startswith("$((", self.index):
             frame.started = True
-            frame.dynamic = True
+            frame.dynamic = frame.may_expand_to_multiple_words = True
             self.index += 3
             self._push_arithmetic()
             return False
         if self.command.startswith("$(", self.index):
             frame.started = True
-            frame.dynamic = True
+            frame.dynamic = frame.may_expand_to_multiple_words = True
             self.index += 2
             self._push_command(")")
             return False
         if char == "`":
             frame.started = True
-            frame.dynamic = True
+            frame.dynamic = frame.may_expand_to_multiple_words = True
             return self._scan_backquote()
         if char == "(" and self._peek(1) == "(" and not frame.started:
             self.index += 2
@@ -3309,7 +3343,7 @@ class _StreamingHint:
             return self._read_ansi_script_word(frame)
         if char == "$":
             frame.dynamic = True
-            frame.unquoted_parameter |= _starts_parameter_expansion(
+            frame.may_expand_to_multiple_words |= _starts_field_splitting_expansion(
                 self.command, self.index
             )
             if not frame.assignment:
@@ -3326,7 +3360,12 @@ class _StreamingHint:
                     self._append(frame, piece)
                 self.index = end
                 return False
+        if char in "?*+@!" and self._peek(1) == "(":
+            return True
         frame.shell_expansion |= char in "*?[{}"
+        if char in "*?" or (char == "]" and frame.glob_bracket_open):
+            frame.may_expand_to_multiple_words = True
+        frame.glob_bracket_open |= char == "["
         if char in "{}":
             frame.brace = True
         if char == "{":
@@ -3483,7 +3522,9 @@ class _StreamingHint:
         slot = frame.phase
         prefix_assignment = frame.assignment and slot in _HINT_ASSIGNMENT_PHASES
         # Only a leading shell assignment keeps its value outside argv.
-        if frame.unquoted_parameter and (frame.command_word_seen or not prefix_assignment):
+        if frame.may_expand_to_multiple_words and (
+            frame.command_word_seen or not prefix_assignment
+        ):
             return True
         frame.command_word_seen |= not prefix_assignment
         env_assignment = slot in {"ENV", "ENV_COMMAND"} and _ENV_ASSIGNMENT.match(text) is not None
@@ -3498,7 +3539,7 @@ class _StreamingHint:
                     dynamic=frame.dynamic,
                     assignment=frame.assignment,
                     shell_expansion=frame.shell_expansion,
-                    unquoted_parameter=frame.unquoted_parameter,
+                    may_expand_to_multiple_words=frame.may_expand_to_multiple_words,
                 )
             )
         unresolved = not static or frame.shell_expansion
@@ -4007,6 +4048,8 @@ class _StreamingHint:
             or frame.quote is not None
             or frame.phase != "EXEC"
             or frame.assignment
+            or frame.may_expand_to_multiple_words
+            or frame.glob_bracket_open
             or frame.skip_operand is not None
             or bool(frame.heredocs)
             or frame.fed

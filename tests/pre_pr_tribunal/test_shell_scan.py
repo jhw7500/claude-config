@@ -201,25 +201,23 @@ def test_transparent_execution_launcher_argument_data_remains_unrelated(
 
 
 @pytest.mark.parametrize(
-    "command",
+    ("command", "reason"),
     [
-        "rtk gh pr create --base master",
-        "rtk proxy gh pr create --base master",
-        "rtk /usr/bin/gh pr create --base master",
-        "xargs -0 gh pr create --base master",
-        "npx gh pr create --base master",
-        "unbuffer gh pr create --base master",
-        "nohup rtk gh pr create --base master",
-        '"FOO=1" gh pr create',
-        "bash script.sh gh pr create",
-        "bash -c '\"$@\"' _ gh pr create",
-        "sh -c 'exec \"$@\"' sh gh pr create",
+        ("rtk gh pr create --base master", "UNKNOWN_LAUNCHER"),
+        ("rtk proxy gh pr create --base master", "UNKNOWN_LAUNCHER"),
+        ("rtk /usr/bin/gh pr create --base master", "UNKNOWN_LAUNCHER"),
+        ("xargs -0 gh pr create --base master", "UNKNOWN_LAUNCHER"),
+        ("npx gh pr create --base master", "UNKNOWN_LAUNCHER"),
+        ("unbuffer gh pr create --base master", "UNKNOWN_LAUNCHER"),
+        ("nohup rtk gh pr create --base master", "UNKNOWN_LAUNCHER"),
+        ('"FOO=1" gh pr create', "UNKNOWN_LAUNCHER"),
+        ("bash script.sh gh pr create", "UNKNOWN_LAUNCHER"),
+        ("bash -c '\"$@\"' _ gh pr create", "DYNAMIC_PR_ARGUMENT"),
+        ("sh -c 'exec \"$@\"' sh gh pr create", "DYNAMIC_PR_ARGUMENT"),
     ],
 )
-def test_unknown_launcher_candidates_are_ambiguous(command):
-    assert scan_pr_create(command) == ScanResult(
-        ScanKind.AMBIGUOUS_CANDIDATE, "UNKNOWN_LAUNCHER"
-    )
+def test_unknown_launcher_candidates_are_ambiguous(command, reason):
+    assert scan_pr_create(command) == ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, reason)
     assert scan_pr_create(command, expected_base="master").kind is (
         ScanKind.AMBIGUOUS_CANDIDATE
     )
@@ -902,15 +900,15 @@ def test_malformed_executable_substitution_with_candidate_is_ambiguous(command):
 
 
 @pytest.mark.parametrize(
-    "command",
+    ("command", "kind"),
     [
-        "echo $('gh pr create'",
-        "echo `printf '%s' 'gh pr create'",
-        "cat <<EOF\ngh pr create",
+        ("echo $('gh pr create'", ScanKind.AMBIGUOUS_CANDIDATE),
+        ("echo `printf '%s' 'gh pr create'", ScanKind.AMBIGUOUS_CANDIDATE),
+        ("cat <<EOF\ngh pr create", ScanKind.NO_MATCH),
     ],
 )
-def test_malformed_data_without_unquoted_command_candidate_is_no_match(command):
-    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+def test_incomplete_input_respects_expansion_context(command, kind):
+    assert scan_pr_create(command).kind is kind
 
 
 def test_command_byte_limit_is_exact_and_utf8_based():
@@ -969,9 +967,7 @@ def test_recursion_depth_17_is_bounded_not_executed():
     at_limit = "$(" * MAX_RECURSION + "gh pr create" + ")" * MAX_RECURSION
     too_deep = "$(" + at_limit + ")"
     unrelated = "$(" * (MAX_RECURSION + 1) + "printf x" + ")" * (MAX_RECURSION + 1)
-    quoted_data = (
-        "$(" * (MAX_RECURSION + 1) + "printf 'gh pr create'" + ")" * (MAX_RECURSION + 1)
-    )
+    quoted_data = '"$(' * (MAX_RECURSION + 1) + "printf notes" + ')"' * (MAX_RECURSION + 1)
 
     assert scan_pr_create(at_limit) == ScanResult(
         ScanKind.AMBIGUOUS_CANDIDATE, "UNSAFE_PR_CONTEXT"
@@ -980,7 +976,7 @@ def test_recursion_depth_17_is_bounded_not_executed():
     assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE
     assert result.reason == "RECURSION_LIMIT"
     result = scan_pr_create(unrelated)
-    assert result.kind is ScanKind.NO_MATCH
+    assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE
     assert result.reason == "RECURSION_LIMIT"
     result = scan_pr_create(quoted_data)
     assert result.kind is ScanKind.NO_MATCH
@@ -998,7 +994,7 @@ def test_candidate_hint_is_bounded_for_extreme_depth_and_token_volume():
     assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE
     assert result.reason == "RECURSION_LIMIT"
     result = scan_pr_create(deep_data)
-    assert result.kind is ScanKind.NO_MATCH
+    assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE
     assert result.reason == "RECURSION_LIMIT"
     result = scan_pr_create(token_heavy_candidate)
     assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE
@@ -1013,7 +1009,7 @@ def test_deep_hint_preserves_parent_state_after_quoted_substitution():
     prefix = "$(" * nesting
     suffix = ")" * nesting
     candidate = prefix + 'FOO="$(printf x)" gh pr create' + suffix
-    quoted_data = prefix + 'echo "$(printf x) gh pr create"' + suffix
+    quoted_data = '"$(' * nesting + 'echo "$(printf x)"' + ')"' * nesting
     command_shell = prefix + 'FOO="$(printf x)" bash' + suffix
 
     result = scan_pr_create(candidate)
@@ -1046,9 +1042,9 @@ def test_token_limited_hint_skips_numeric_fd_redirection(redirection):
 def test_deep_backtick_child_preserves_outer_argument_context():
     command = (
         "echo "
-        + "$(" * (MAX_RECURSION + 1)
-        + "`$(printf x)`"
-        + ")" * (MAX_RECURSION + 1)
+        + '"$(' * (MAX_RECURSION + 1)
+        + '"`printf "%s" "$(printf x)"`"'
+        + ')"' * (MAX_RECURSION + 1)
         + " bash"
     )
 
@@ -1097,7 +1093,7 @@ def test_command_after_bash_compound_redirection_is_unsafe_context():
 @pytest.mark.parametrize(
     "command",
     [
-        "echo $((gh pr create))",
+        'echo "$((gh pr create))"',
         "((gh pr create))",
     ],
 )
@@ -1266,10 +1262,10 @@ def test_braces_that_only_print_or_stay_literal_are_no_match(command):
         "rg -l gh *.md *.py",
     ],
 )
-def test_globs_that_cannot_name_pr_or_create_are_not_candidates(command):
+def test_pathname_expansion_may_change_argument_count(command):
     for base in (None, "master"):
         result = scan_pr_create(command, expected_base=base)
-        assert result.kind is ScanKind.NO_MATCH, (base, result)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
 
 
 @pytest.mark.parametrize(
@@ -1297,14 +1293,14 @@ def test_expansions_that_can_name_pr_create_stay_ambiguous(command):
     [
         "rtk gh pr list --label new",
         "grep -n gh README.md",
-        'grep -n "$PAT" docs/*.md skills/*/SKILL.md',
-        'rg "$Q" src/*.rs tests/*.rs',
-        'cat "$D"/a* "$D"/b* "$D"/c*',
-        "cat $(ls) $(ls) $(ls)",
-        "cat *",
-        "ls -la *",
-        "du -sh *",
-        "ls *.c *.h *.txt",
+        'grep -n "$PAT" "docs/*.md" "skills/*/SKILL.md"',
+        'rg "$Q" "src/*.rs" "tests/*.rs"',
+        'cat "$D/a*" "$D/b*" "$D/c*"',
+        'cat "$(ls)" "$(ls)" "$(ls)"',
+        'cat "*"',
+        'ls -la "*"',
+        'du -sh "*"',
+        'ls "*.c" "*.h" "*.txt"',
     ],
 )
 def test_ordinary_expansion_commands_stay_no_match(command):
@@ -1448,9 +1444,9 @@ def test_brace_group_after_an_empty_quote_is_ambiguous(command):
         'b="${spec%% *}"; want="${spec#* }"',
         'ls "${dir:-/tmp}" | head',
         'echo "${x:-}}"',
-        'echo "${HOME}/x"; echo "${#arr[@]}"; echo "${arr[@]}"; echo "${@:2}"; '
+        'echo "${HOME}/x"; echo "${#arr[@]}"; echo "${arr[*]}"; '
         'echo "${x//a/b}"; echo "${x:-$HOME}"',
-        'echo $[1+2] "$[ 1 + 2 ]"',
+        'echo "$[1+2]" "$[ 1 + 2 ]"',
         'echo "${x:-a b; c|d}"',
         "echo '$${x}'",
         'echo "${x[0]}" "${a[i+1]}"',
@@ -1682,9 +1678,9 @@ def test_brace_words_outside_data_commands_are_refused_even_without_gh(command):
 @pytest.mark.parametrize(
     ("command", "kind"),
     [
-        pytest.param("gh pr " + "*" * 200 + "z", ScanKind.NO_MATCH, id="gh-pr-200-stars-z"),
+        pytest.param("gh pr " + "*" * 200 + "z", ScanKind.AMBIGUOUS_CANDIDATE, id="gh-pr-200-stars-z"),
         pytest.param(
-            "rtk gh pr " + "*" * 200 + "z", ScanKind.NO_MATCH, id="rtk-gh-pr-200-stars-z"
+            "rtk gh pr " + "*" * 200 + "z", ScanKind.AMBIGUOUS_CANDIDATE, id="rtk-gh-pr-200-stars-z"
         ),
         pytest.param(
             "rtk " + "gh $a " * 2000,
@@ -1695,7 +1691,7 @@ def test_brace_words_outside_data_commands_are_refused_even_without_gh(command):
         pytest.param("A=$x " * 4000 + "true", ScanKind.NO_MATCH, id="4000-dynamic-assignments"),
         pytest.param(
             "rtk " + ("x" + "*" * 4090 + "z ") * 60,
-            ScanKind.NO_MATCH,
+            ScanKind.AMBIGUOUS_CANDIDATE,
             id="rtk-60-long-star-runs",
         ),
         pytest.param(
@@ -1715,17 +1711,16 @@ def test_brace_words_outside_data_commands_are_refused_even_without_gh(command):
             ScanKind.AMBIGUOUS_CANDIDATE,
             id="rtk-60-wide-braced-star-runs",
         ),
-        # Forty star-first words spend the whole step budget, and the words left
-        # unmatched are then assumed to match anything. Twenty stay within it.
+        # Repeated long path patterns remain bounded at both input sizes.
         pytest.param(
             "rtk " + "".join("*" * 4000 + f"{n:03d} " for n in range(20)),
-            ScanKind.NO_MATCH,
-            id="star-first-words-within-match-budget",
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            id="20-long-path-patterns",
         ),
         pytest.param(
             "rtk " + "".join("*" * 4000 + f"{n:03d} " for n in range(40)),
             ScanKind.AMBIGUOUS_CANDIDATE,
-            id="exhausted-match-budget-fails-safe",
+            id="40-long-path-patterns",
         ),
     ],
 )
@@ -2027,8 +2022,8 @@ def test_quoted_shell_script_still_reaches_the_pr_create_judgment():
         "/bin/echo hello",
         "f() { :; }; echo hello",
         "./launch/echo hello",
-        "$(echo ls) -l",
-        "$(echo git) status",
+        '"$(echo ls)" -l',
+        '"$(echo git)" status',
     ],
 )
 def test_data_commands_without_pr_create_words_stay_no_match(command):
@@ -2555,9 +2550,9 @@ def test_parser_refuses_a_paren_after_a_word_in_a_group(command):
         "case a in a) echo hi;; esac\n",
         "f() { echo hi; }; f\n",
         "x=$(echo 'case')\n",
-        "echo $((1+2))\n",
+        'echo "$((1+2))"\n',
         "x=$(( (a+b) * 2 ))\n",
-        "echo $(( $((1)) + 1 ))\n",
+        'echo "$(( $((1)) + 1 ))"\n',
         'for ((i=0;i<3;i++)); do echo "$i"; done\n',
         "(( (1) )) && echo ok\n",
         "n=$((n + $(echo 2)))\n",
@@ -2872,7 +2867,7 @@ def test_word_splitting_guard_respects_argument_role(
 ):
     text = "REVIEW_FIELD=value" if assignment else "review-value"
     word = shell_scan._Word(
-        text, quoted=True, dynamic=True, assignment=assignment, unquoted_parameter=True
+        text, quoted=True, dynamic=True, assignment=assignment, may_expand_to_multiple_words=True
     )
     token = _fixture_words(word)[0]
     tokens = _fixture_words(*prefix)
@@ -2897,7 +2892,7 @@ def test_word_splitting_guard_respects_argument_role(
     if redirected:
         frame.skip_operand = "REDIR"
         frame.saved_phase = frame.phase
-    frame.started = frame.quoted = frame.dynamic = frame.unquoted_parameter = True
+    frame.started = frame.quoted = frame.dynamic = frame.may_expand_to_multiple_words = True
     frame.assignment = assignment
     frame.chars = list(text)
     assert hint._finish_word(frame) == denied
@@ -2909,9 +2904,24 @@ def test_word_splitting_guard_respects_argument_role(
     [
         pytest.param('"prefix"$review_value', True, id="unquoted-fragment"),
         pytest.param('"prefix$review_value"', False, id="quoted-value"),
+        pytest.param("$(printf note)", True, id="command-substitution"),
+        pytest.param('"$(printf note)"', False, id="quoted-command-substitution"),
+        pytest.param("`printf note`", True, id="backquote-substitution"),
+        pytest.param('"`printf note`"', False, id="quoted-backquote-substitution"),
+        pytest.param("$((1+2))", True, id="arithmetic-expansion"),
+        pytest.param('"$((1+2))"', False, id="quoted-arithmetic-expansion"),
+        pytest.param("notes-*.txt", True, id="pathname-expansion"),
+        pytest.param("notes-[ab].txt", True, id="bracket-pattern"),
+        pytest.param('"notes-*.txt"', False, id="quoted-pattern"),
+        pytest.param(r"notes-\*.txt", False, id="escaped-pattern"),
+        pytest.param("notes[", False, id="literal-bracket"),
+        pytest.param("@(note|draft)", True, id="extended-pattern"),
+        pytest.param('"$@"', True, id="quoted-positional-list"),
+        pytest.param('"$*"', False, id="quoted-positional-scalar"),
+        pytest.param('"${review_values[@]}"', True, id="quoted-array-list"),
     ],
 )
-def test_mixed_quoting_reaches_public_gate(fragment, denied, force_hint, monkeypatch, tmp_path):
+def test_expansion_cardinality_reaches_public_gate(fragment, denied, force_hint, monkeypatch, tmp_path):
     command = "review-data " + fragment
     if force_hint:
         monkeypatch.setattr(shell_scan, "MAX_COMMAND_BYTES", len(command.encode()) - 1)
@@ -2919,13 +2929,14 @@ def test_mixed_quoting_reaches_public_gate(fragment, denied, force_hint, monkeyp
     assert shell_scan._has_unquoted_candidate_hint(command) == denied
     kind = ScanKind.AMBIGUOUS_CANDIDATE if denied else ScanKind.NO_MATCH
     for base in (None, "master"):
+        assert shell_scan._scan_own(command, expected_base=base).kind is kind
         assert scan_pr_create(command, expected_base=base).kind is kind
     assert evaluate_gate(tmp_path, command).block == denied
 
 
 def test_leading_assignment_list_cannot_supply_command_arguments(monkeypatch):
     words = [
-        shell_scan._Word(text, dynamic=True, assignment=True, unquoted_parameter=True)
+        shell_scan._Word(text, dynamic=True, assignment=True, may_expand_to_multiple_words=True)
         for text in ("FIRST=value", "SECOND=value")
     ]
     command = _parsed_command_fixture(monkeypatch, _fixture_words(*words))
@@ -2934,7 +2945,7 @@ def test_leading_assignment_list_cannot_supply_command_arguments(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("fragment", "unquoted_parameter"),
+    ("fragment", "may_expand_to_multiple_words"),
     [
         pytest.param("$name", True, id="unbraced"),
         pytest.param("${name}", True, id="braced"),
@@ -2942,28 +2953,29 @@ def test_leading_assignment_list_cannot_supply_command_arguments(monkeypatch):
         pytest.param('"$name"', False, id="quoted"),
         pytest.param(r"\$name", False, id="escaped"),
         pytest.param("price$", False, id="literal-dollar"),
-        pytest.param("$[1+2]", False, id="legacy-arithmetic"),
+        pytest.param("$[1+2]", True, id="legacy-arithmetic"),
+        pytest.param('"$[1+2]"', False, id="quoted-legacy-arithmetic"),
     ],
 )
-def test_unquoted_parameter_marker_matches_in_both_lexers(
-    fragment, unquoted_parameter, monkeypatch
+def test_expansion_marker_matches_in_both_lexers(
+    fragment, may_expand_to_multiple_words, monkeypatch
 ):
     parser = shell_scan._Parser(fragment, shell_scan._Budget())
     word, _, _ = parser._parse_word(0)
-    assert word.unquoted_parameter == unquoted_parameter
+    assert word.may_expand_to_multiple_words == may_expand_to_multiple_words
 
     markers = []
     hint = shell_scan._StreamingHint(fragment, shell_scan._HintWork(), inherited_stdin=False)
 
     def record_word(frame):
         if frame.started:
-            markers.append(frame.unquoted_parameter)
+            markers.append(frame.may_expand_to_multiple_words)
         frame.reset_word()
         return False
 
     monkeypatch.setattr(hint, "_finish_word", record_word)
     assert not hint.run()
-    assert markers == [unquoted_parameter]
+    assert markers == [may_expand_to_multiple_words]
 
 
 @pytest.mark.parametrize("unresolved", ["dynamic", "shell_expansion"])

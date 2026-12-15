@@ -86,11 +86,15 @@ heredoc은 구분자 인용과 본문 입력 소비자를 함께 기록한다. �
 [GNU Bash heredoc](https://www.gnu.org/software/bash/manual/bash.pdf#page=50),
 [힌트 경로 보고](https://github.com/jhw7500/claude-config/issues/297#issuecomment-7697998906)
 
-인용되지 않은 매개변수 확장 결과는 Bash의 단어 분할을 거쳐 여러 인자가 될 수
-있다. 정규 검사는 해당 단어가 실행 인자에서 여러 역할을 맡을 수 있다고 본다.
-힌트 검사도 인자 수가 확정되지 않으면 차단하며, 단어 일부만 인용된 경우에도
-인용 밖 확장을 확인한다. 명령 앞 셸 대입과 리다이렉션 피연산자는 해당 구문
-역할에서 검사한다. [GNU Bash 단어 분할](https://www.gnu.org/software/bash/manual/bash.pdf#page=44)
+인용되지 않은 매개변수·명령 치환·산술 확장 결과는 단어 분할을 거칠 수 있다.
+인용되지 않은 경로 패턴은 파일 목록으로 바뀔 수 있고, 인용된 위치 매개변수나
+배열도 목록 형태로 확장될 수 있다. 정규 검사는 인자 수가 확정되지 않은 단어가
+여러 실행 역할을 맡을 수 있다고 본다. 힌트 검사도 같은 문맥에서 차단한다.
+명령 앞 셸 대입과 리다이렉션 피연산자는 해당 구문 역할에서 검사하며, 치환
+내부의 명령은 별도로 검사한다.
+[GNU Bash 단어 분할](https://www.gnu.org/software/bash/manual/bash.pdf#page=44),
+[경로명 확장](https://www.gnu.org/software/bash/manual/bash.pdf#page=45),
+[위치 매개변수](https://www.gnu.org/software/bash/manual/bash.pdf#page=30)
 
 ### 이관된 16개 사례의 적용 문맥
 
@@ -237,12 +241,11 @@ python3 -B -m pytest -q --tb=no -p no:cacheprovider tests/pre_pr_tribunal/test_i
 ```
 
 아래 비교 명령은 `eef9c4a`의 테스트 선언에서 기준 입력 87개를 골라 두 base
-모드에서 174개 판정을 비교한다. 148개 판정은 기준과 일치한다. 옵션 종료가
-확정되지 않은 4개 입력은 두 모드에서 `DYNAMIC_SHELL_SCRIPT`로 차단된다.
-인용되지 않은 확장이 있는 9개 입력도 두 모드에서 차단된다. 정규 검사는 7개를
-`UNKNOWN_LAUNCHER`로, 디렉터리 경로를 확정할 수 없는 1개를 `UNSAFE_PR_CONTEXT`로
-판정한다. 나머지 1개는 힌트 검사에서 `PARSE_ERROR`로 차단된다. 입력 문자열은
-파이썬 스캐너의 데이터로만 사용한다.
+모드에서 174개 판정을 비교한다. 132개 판정은 기준과 일치하며, 21개 입력은
+두 모드에서 차단된다. 옵션 종료를 확정할 수 없는 입력 4개와 실행 인자 수를
+확정할 수 없는 입력 17개가 해당한다. 인자 수가 미확정인 입력은
+`UNKNOWN_LAUNCHER` 15개, `UNSAFE_PR_CONTEXT` 1개, 힌트 경로의 `PARSE_ERROR`
+1개다. 입력 문자열은 파이썬 스캐너의 데이터로만 사용한다.
 
 ```bash
 python3 -B - <<'PY'
@@ -312,7 +315,7 @@ changes = [
 ]
 assert Counter(changes) == {
     ("no_match", "ambiguous_candidate", "DYNAMIC_SHELL_SCRIPT"): 8,
-    ("no_match", "ambiguous_candidate", "UNKNOWN_LAUNCHER"): 14,
+    ("no_match", "ambiguous_candidate", "UNKNOWN_LAUNCHER"): 30,
     ("no_match", "ambiguous_candidate", "UNSAFE_PR_CONTEXT"): 2,
     ("no_match", "ambiguous_candidate", "PARSE_ERROR"): 2,
 }, changes
