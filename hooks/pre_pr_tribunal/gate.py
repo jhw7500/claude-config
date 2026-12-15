@@ -368,7 +368,7 @@ def evaluate_gate(
     try:
         scan = scan_pr_create(command)
     except Exception:
-        return _decision(False, GateCode.NOT_PR_CREATE)
+        return _decision(True, GateCode.COMMAND_AMBIGUOUS, "SCAN_FAILURE")
     if scan.kind is ScanKind.NO_MATCH:
         return _decision(False, GateCode.NOT_PR_CREATE)
     if scan.kind is ScanKind.AMBIGUOUS_CANDIDATE:
