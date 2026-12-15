@@ -52,8 +52,8 @@ Use `git rev-parse --show-toplevel` to find the repo root. From here on, "the ha
 ## Rules
 
 - Trust the handoff as a *starting point*, not as ground truth. The code is ground truth — always reconcile with `git status` and direct file reads before acting.
-- Don't modify the handoff file from this command. That's `/handoff`'s job. (Exception: if the task you executed completes a "Next Step" item, you may suggest running `/handoff <same-session>` at the end of the work — but only if the user agrees.)
-- Preserve the session name when chaining: if the user resumed from `HANDOFF.kafka-dlq.md`, any follow-up `/handoff` should target the same session unless the user says otherwise.
+- Leave the handoff file unchanged when resuming. If a Next Step is complete, you may offer to update the checkpoint through the current tool's handoff workflow. Get the user's agreement before updating it.
+- Keep the same session name for follow-up checkpoints. A session resumed from `HANDOFF.kafka-dlq.md` uses that filename for its next checkpoint unless the user requests a different name.
 - If "Next Steps" is empty or vague, ask the user to clarify rather than guessing.
 - If "Open Questions" contains items that block the next step, surface them and ask the user before proceeding.
 - Read the "Context for the next tool" section carefully — it's the previous AI's best attempt to brief you. Use it to interpret ambiguous file references.

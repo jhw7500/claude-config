@@ -39,6 +39,7 @@ Use `git rev-parse --show-toplevel` to find the repo root. From here on, "the ha
 - After saving, run `git check-ignore -q <handoff file>`. If the file is not ignored, append `(not git-ignored: add its pattern to <exclude file>)` after the path in the saved line, where `<exclude file>` is what `git rev-parse --git-path info/exclude` prints (in a linked worktree `.git` is a file, so `.git/info/exclude` cannot be written there) — an untracked snapshot at the repo root blocks clean-worktree gates such as the pre-PR Tribunal.
 - If you genuinely have no new information to add (e.g. ran twice in a row), update the timestamp and skip the rest.
 - Write the file content in English so any tool (Codex, Cursor, fresh Claude) can consume it without translation friction.
+- When giving instructions for the next session, say “Read the repository-root `HANDOFF.<session>.md` and continue the work.” Use the actual filename, including `HANDOFF.md` for the default session.
 - One handoff = one session. Do not merge unrelated sessions into the same file. If the current work doesn't match the existing file's "Active Task", warn the user once and ask whether to overwrite or pick a different session name — do not silently clobber another session's state.
 
 ## Template (use exactly this structure when creating from scratch)

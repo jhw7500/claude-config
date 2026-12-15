@@ -61,6 +61,47 @@ def test_installs_with_deterministic_modes(home: Path) -> None:
     assert not guidance.stat().st_mode & stat.S_IXUSR      # 실행 비트 없음
 
 
+
+def test_installs_codex_handoff_resume_with_shared_procedure(home: Path) -> None:
+    skills = home / ".codex" / "skills"
+    skills.mkdir(parents=True)
+    other_skill = home / "other-skill"
+    other_skill.mkdir()
+    other_link = skills / "other-skill"
+    other_link.symlink_to(other_skill)
+
+    for _ in range(2):
+        result = run_install(home)
+        assert result.returncode == 0, result.stderr
+
+    installed = skills / "handoff-resume"
+    assert installed.is_symlink()
+    assert installed.resolve() == REPO / "codex-skills" / "handoff-resume"
+    assert "name: handoff-resume" in (installed / "SKILL.md").read_text(encoding="utf-8")
+    claude_resume = home / ".claude" / "commands" / "resume.md"
+    assert (installed / "references" / "resume.md").samefile(claude_resume)
+    assert other_link.readlink() == other_skill
+    assert not (home / ".claude" / "skills" / "handoff-resume").exists()
+
+
+@pytest.mark.parametrize("symlink", [False, True], ids=["directory", "symlink"])
+def test_codex_handoff_resume_preserves_existing_skill(home: Path, symlink: bool) -> None:
+    link = home / ".codex" / "skills" / "handoff-resume"
+    link.parent.mkdir(parents=True)
+    existing = home / "my-handoff-skill" if symlink else link
+    existing.mkdir()
+    (existing / "SKILL.md").write_text("Custom handoff instructions\n", encoding="utf-8")
+    if symlink:
+        link.symlink_to(existing)
+
+    result = run_install(home)
+
+    assert result.returncode != 0
+    assert "Codex handoff-resume 링크 설치 실패" in result.stderr
+    assert link.is_symlink() == symlink
+    assert (link / "SKILL.md").read_text(encoding="utf-8") == "Custom handoff instructions\n"
+
+
 def test_fresh_install_creates_private_settings_with_all_non_notion_hooks(home: Path) -> None:
     settings = home / ".claude" / "settings.json"
     assert not settings.exists()
