@@ -2826,6 +2826,95 @@ def test_unresolved_execution_context_is_refused_by_the_gate(command, tmp_path):
     assert decision.code is GateCode.COMMAND_AMBIGUOUS
 
 
+@pytest.mark.parametrize("unresolved", ["dynamic", "shell_expansion"])
+def test_unresolved_inline_script_is_refused_without_candidate_text(
+    unresolved, monkeypatch, tmp_path
+):
+    # Inject the parser's word roles rather than running an input command.
+    flags = {unresolved: True}
+    script = shell_scan._Word("", **flags)
+    if script.dynamic:
+        script.nested.append(shell_scan._Context(depth=1))
+    words = (shell_scan._Word("bash"), shell_scan._Word("-c"), script)
+    tokens = [
+        shell_scan._Token("WORD", index, index + 1, word=word)
+        for index, word in enumerate(words)
+    ]
+    command = "review-fixture"
+    parse = shell_scan._Parser.parse
+
+    def parse_fixture(parser, depth, terminator=None):
+        if parser.command == command:
+            return shell_scan._Context(depth=depth, tokens=tokens)
+        return parse(parser, depth, terminator)
+
+    monkeypatch.setattr(shell_scan._Parser, "parse", parse_fixture)
+    expected = ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "DYNAMIC_SHELL_SCRIPT")
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base) == expected
+    decision = evaluate_gate(tmp_path, command)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+    assert decision.reason == "DYNAMIC_SHELL_SCRIPT"
+
+    hint = shell_scan._StreamingHint("", shell_scan._HintWork(), inherited_stdin=False)
+    frame = shell_scan._HintFrame(phase="SHELL_SCRIPT", started=True, **flags)
+    assert hint._finish_word(frame)
+
+
+def test_literal_ansi_escape_in_inline_script_stays_inspectable():
+    command = r"bash -c $'printf\nnotes'"
+    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+    assert not shell_scan._has_unquoted_candidate_hint(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("cd ./project; bash ./notes.sh", id="directory-change"),
+        pytest.param("command pushd ./project; source ./settings", id="builtin-wrapper"),
+        pytest.param("builtin popd; bash --rcfile=./settings -c ':'", id="startup-option"),
+        pytest.param("env --chdir ./project bash ./notes.sh", id="env-long-option"),
+        pytest.param("env -C./project bash ./notes.sh", id="env-short-attached"),
+        pytest.param("nice env -C ./project bash ./notes.sh", id="nested-wrapper"),
+        pytest.param(
+            "env --chdir=./project -S 'bash ./notes.sh'", id="env-split-arguments"
+        ),
+        pytest.param("cd ./project; bash -c 'source ./settings'", id="inline-script"),
+        pytest.param("cd ./project; eval 'bash ./notes.sh'", id="eval-invocation"),
+        pytest.param("eval 'cd ./project; bash ./notes.sh'", id="eval-body"),
+        pytest.param("source ./settings; bash ./notes.sh", id="sourced-directory-state"),
+    ],
+)
+def test_relative_interpreter_path_requires_known_directory(command, tmp_path):
+    # These strings are parsed as data. Their paths name ordinary fixture files.
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base).kind is (
+            ScanKind.AMBIGUOUS_CANDIDATE
+        )
+    assert shell_scan._has_unquoted_candidate_hint(command)
+    decision = evaluate_gate(tmp_path, command)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("(cd ./project); bash ./notes.sh", id="subshell-local"),
+        pytest.param("cd ./project | true; bash ./notes.sh", id="pipeline-local"),
+        pytest.param("cd ./project & bash ./notes.sh", id="background-local"),
+        pytest.param("env -C ./project true; bash ./notes.sh", id="wrapper-local"),
+        pytest.param("cd ./project; bash /workspace/notes.sh", id="absolute-operand"),
+        pytest.param("env --unset FIELD bash ./notes.sh", id="unchanged-directory"),
+        pytest.param("eval 'printf notes'", id="literal-eval-data"),
+    ],
+)
+def test_relative_interpreter_directory_scope_preserves_known_paths(command):
+    assert scan_pr_create(command).kind is ScanKind.NO_MATCH
+    assert not shell_scan._has_unquoted_candidate_hint(command)
+
+
 @pytest.mark.parametrize(
     "command",
     [

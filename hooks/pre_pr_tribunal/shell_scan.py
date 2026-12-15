@@ -99,6 +99,7 @@ class _ShellEnvironment:
     startup_file_unknown: bool = False
     trace_prompt_set: bool = False
     startup_xtrace: bool = False
+    directory_unknown: bool = False
 
 
 @dataclass
@@ -123,6 +124,7 @@ class _Word:
     quoted: bool = False
     dynamic: bool = False
     ansi_c: bool = False
+    literal_ansi_escapes: bool = False
     assignment: bool = False
     shell_expansion: bool = False
     nested: list["_Context"] = field(default_factory=list)
@@ -224,6 +226,8 @@ _MODELED_SHELLS = frozenset({"sh", "bash", "dash"})
 # Multi-call binaries that run the applet their first word names.
 _MULTI_CALL_BINARIES = frozenset({"busybox", "toybox"})
 _SOURCE_COMMANDS = frozenset({"source", "."})
+_DIRECTORY_MUTATORS = _SOURCE_COMMANDS | {"cd", "pushd", "popd", "eval"}
+_ISOLATED_COMMAND_OPERATORS = frozenset({"|", "&"})
 # Options with which a shell only prints and exits.
 _SHELL_EXIT_OPTIONS = frozenset({"--help", "--version"})
 _SHELL_LONG_VALUE_OPTIONS = {"--init-file", "--rcfile"}
@@ -567,6 +571,7 @@ class _Parser:
         word = _Word("")
         assignment_prefix_valid = True
         literal_escape = False
+        ansi_escapes = False
         groups = 0
         while self.index < self.length:
             char = self.command[self.index]
@@ -593,7 +598,7 @@ class _Parser:
                     assignment_prefix_valid = False
                 word.quoted = True
                 word.ansi_c = True
-                self._parse_ansi_c_quoted(word, pieces)
+                ansi_escapes |= self._parse_ansi_c_quoted(word, pieces)
                 continue
             if char == "'":
                 if not word.assignment:
@@ -665,6 +670,11 @@ class _Parser:
             pieces.append(char)
             self.index += 1
         word.text = "".join(pieces)
+        if ansi_escapes:
+            word.literal_ansi_escapes = not word.dynamic
+            # The other word consumers still treat escaped ANSI-C arguments
+            # conservatively, even when their characters could be decoded.
+            word.dynamic = True
         if (
             not self.tolerant
             and _unquoted_case(
@@ -703,23 +713,26 @@ class _Parser:
                 raise ScanFailure("UNMODELED_EXPANSION") from error
             raise
 
-    def _parse_ansi_c_quoted(self, word: _Word, pieces: list[str]) -> None:
+    def _parse_ansi_c_quoted(self, word: _Word, pieces: list[str]) -> bool:
+        literal_escapes = False
         self.index += 2
         while self.index < self.length:
             char = self.command[self.index]
             if char == "'":
                 self.index += 1
-                return
+                return literal_escapes
             if char == "\\":
-                word.dynamic = True
                 self.index += 1
                 if self.index >= self.length:
+                    word.dynamic = True
                     break
                 escape = self.command[self.index]
                 if escape in _ANSI_C_SIMPLE_ESCAPES:
+                    literal_escapes = True
                     pieces.append(_ANSI_C_SIMPLE_ESCAPES[escape])
                     self.index += 1
                     continue
+                word.dynamic = True
                 if escape == "\n":
                     self.index += 1
                     continue
@@ -767,6 +780,8 @@ class _Parser:
             self.index += 1
         if not self.tolerant:
             raise ScanFailure("PARSE_ERROR")
+        word.dynamic |= literal_escapes
+        return False
 
     def _parse_double_quoted(
         self, word: _Word, pieces: list[str], depth: int, *, heredoc: bool = False
@@ -1046,7 +1061,12 @@ def _scan_parsed_context(
                 segment_count += 1
                 try:
                     if _scan_simple_command(
-                        segment, context.depth, budget, expected_base, piped=fed
+                        segment,
+                        context.depth,
+                        budget,
+                        expected_base,
+                        piped=fed,
+                        isolated=token.kind == "OP" and token.value in _ISOLATED_COMMAND_OPERATORS,
                     ):
                         if candidate is not None:
                             raise ScanFailure("UNSAFE_PR_CONTEXT")
@@ -1088,6 +1108,7 @@ def _scan_simple_command(
     expected_base: str | None = None,
     *,
     piped: bool = False,
+    isolated: bool = False,
 ) -> bool:
     words = [
         token.word
@@ -1313,7 +1334,19 @@ def _scan_simple_command(
                 fixed_assignment=word.assignment,
             )
     if name == "eval":
-        _scan_eval(arguments, depth, budget, inherited_stdin=fed)
+        environment = budget.environment
+        budget.environment = invocation_environment
+        try:
+            _scan_eval(arguments, depth, budget, inherited_stdin=fed)
+        finally:
+            budget.environment = environment
+    if name in _SOURCE_COMMANDS and _source_reads_stdin(
+        arguments, fed, directory_unknown=invocation_environment.directory_unknown
+    ):
+        raise ScanFailure("SHELL_STDIN_SCRIPT")
+    if name in _DIRECTORY_MUTATORS and not (external_wrapper or coproc_context or isolated):
+        budget.environment = replace(budget.environment, directory_unknown=True)
+    if name == "eval":
         return False
     modeled_shell = name in _MODELED_SHELLS
     if name in _MULTI_CALL_BINARIES and arguments:
@@ -1326,8 +1359,6 @@ def _scan_simple_command(
         elif _basename(applet.text) in _SHELLS:
             name = _basename(applet.text)
             arguments = arguments[1:]
-    if name in _SOURCE_COMMANDS and _source_reads_stdin(arguments, fed):
-        raise ScanFailure("SHELL_STDIN_SCRIPT")
     if name in _SHELLS:
         if fed and invocation_environment.startup_file_unknown:
             raise ScanFailure("SHELL_STDIN_SCRIPT")
@@ -1335,9 +1366,7 @@ def _scan_simple_command(
             # Startup tracing can expand a prompt from the environment or
             # from a startup file before the script we inspected begins.
             raise ScanFailure("UNMODELED_EXPANSION")
-        if _shell_reads_stdin(
-            arguments, fed, trace_prompt_set=invocation_environment.trace_prompt_set
-        ):
+        if _shell_reads_stdin(arguments, fed, environment=invocation_environment):
             raise ScanFailure("SHELL_STDIN_SCRIPT")
         if not modeled_shell:
             # Its options are not modeled here, so its words are judged as any
@@ -1348,36 +1377,31 @@ def _scan_simple_command(
         if script is None:
             _reject_launched_pr_create(positional)
             return False
-        if script.dynamic:
-            if script.ansi_c and _has_unquoted_candidate_hint(script.text):
-                raise ScanFailure("ANSI_C_QUOTE")
-            if not script.ansi_c and _has_unquoted_candidate_hint(script.text):
-                raise ScanFailure("DYNAMIC_SHELL_SCRIPT")
+        if (
+            (script.dynamic and not script.literal_ansi_escapes)
+            or script.shell_expansion
+            or script.nested
+        ):
+            # The literal remainder does not say what code the shell will read.
+            raise ScanFailure("ANSI_C_QUOTE" if script.ansi_c else "DYNAMIC_SHELL_SCRIPT")
+        if script.literal_ansi_escapes and _has_unquoted_candidate_hint(script.text):
+            raise ScanFailure("ANSI_C_QUOTE")
+        parser = _Parser(script.text, budget)
+        nested = parser.parse(depth + 1)
+        descriptor_argument = any(_is_device_path(word.text) for word in positional)
+        environment = budget.environment
+        budget.environment = invocation_environment
+        try:
+            matched = _scan_parsed_context(
+                nested, budget, inherited_stdin=fed or descriptor_argument
+            )
+        finally:
+            budget.environment = environment
+        if matched and (coproc_context or expected_base is not None):
+            raise ScanFailure("UNSAFE_PR_CONTEXT")
+        if not matched:
             _reject_launched_pr_create(positional)
-            if fed:
-                raise ScanFailure("SHELL_STDIN_SCRIPT")
-            return False
-        if not script.dynamic and not script.nested:
-            parser = _Parser(script.text, budget)
-            nested = parser.parse(depth + 1)
-            descriptor_argument = any(_is_device_path(word.text) for word in positional)
-            environment = budget.environment
-            budget.environment = invocation_environment
-            try:
-                matched = _scan_parsed_context(
-                    nested, budget, inherited_stdin=fed or descriptor_argument
-                )
-            finally:
-                budget.environment = environment
-            if matched and coproc_context:
-                raise ScanFailure("UNSAFE_PR_CONTEXT")
-            if matched and expected_base is not None:
-                raise ScanFailure("UNSAFE_PR_CONTEXT")
-            if matched and expected_base is not None and target_assignment:
-                raise ScanFailure("TARGET_OVERRIDE")
-            if not matched:
-                _reject_launched_pr_create(positional)
-            return matched
+        return matched
     # Data commands get no exemption here: a function, an alias, a definition
     # imported from the environment or sourced, or `enable` can make them run
     # their words, and those ways cannot all be listed.
@@ -1476,7 +1500,7 @@ def _redirects_stdin(tokens: list[_Token]) -> bool:
 
 
 def _shell_reads_stdin(
-    arguments: list[_Word], fed: bool, *, trace_prompt_set: bool = False
+    arguments: list[_Word], fed: bool, *, environment: _ShellEnvironment
 ) -> bool:
     """Whether a shell started with these arguments reads its commands from stdin.
 
@@ -1485,14 +1509,16 @@ def _shell_reads_stdin(
     shell is refused whatever feeds it. A word whose value is unknown may be
     `-s` or a stdin path, and so may a script operand the scanner cannot place
     (see _names_unknown_file); either is taken for a script unless the command
-    visibly feeds the shell's stdin."""
+    visibly feeds stdin or changes the directory used to resolve the path."""
+    directory_unknown = environment.directory_unknown
+    trace_prompt_set = environment.trace_prompt_set
     index = 0
     while index < len(arguments):
         word = arguments[index]
         if word.dynamic or word.shell_expansion:
             if trace_prompt_set:
                 raise ScanFailure("UNMODELED_EXPANSION")
-            return fed
+            return fed or directory_unknown
         if word.text in _SHELL_EXIT_OPTIONS:
             return False
         value = arguments[index + 1] if index + 1 < len(arguments) else None
@@ -1504,10 +1530,14 @@ def _shell_reads_stdin(
         ):
             raise ScanFailure("UNMODELED_EXPANSION")
         if _has_stdin_option(word.text) or _shell_option_reads_descriptor(
-            word.text, option_value, fed=fed
+            word.text, option_value, fed=fed, directory_unknown=directory_unknown
         ):
             return True
-        if word.text in _SHELL_LONG_VALUE_OPTIONS and value is not None and fed:
+        if (
+            word.text in _SHELL_LONG_VALUE_OPTIONS
+            and value is not None
+            and (fed or directory_unknown)
+        ):
             if value.dynamic or value.shell_expansion:
                 return True
         action = _shell_option_action(word.text)
@@ -1522,13 +1552,15 @@ def _shell_reads_stdin(
         return True
     operand = arguments[index]
     if operand.dynamic or operand.shell_expansion:
-        return fed
-    if _is_device_path(operand.text, fed=fed):
+        return fed or directory_unknown
+    if _is_device_path(operand.text, fed=fed, directory_unknown=directory_unknown):
         return True
     return fed and _names_unknown_file(operand.text)
 
 
-def _source_reads_stdin(arguments: list[_Word], fed: bool) -> bool:
+def _source_reads_stdin(
+    arguments: list[_Word], fed: bool, *, directory_unknown: bool = False
+) -> bool:
     """Whether `source` or `.` with these arguments may read stdin as commands."""
     index = 0
     if (
@@ -1542,16 +1574,20 @@ def _source_reads_stdin(arguments: list[_Word], fed: bool) -> bool:
         return False
     operand = arguments[index]
     if operand.dynamic or operand.shell_expansion:
-        return fed
-    if operand.text.startswith("-") or _is_device_path(operand.text, fed=fed):
+        return fed or directory_unknown
+    if operand.text.startswith("-") or _is_device_path(
+        operand.text, fed=fed, directory_unknown=directory_unknown
+    ):
         return True
     return fed and _names_unknown_file(operand.text)
 
 
-def _shell_option_reads_descriptor(option: str, operand: str = "", *, fed: bool = False) -> bool:
+def _shell_option_reads_descriptor(
+    option: str, operand: str = "", *, fed: bool = False, directory_unknown: bool = False
+) -> bool:
     name, separator, value = option.partition("=")
     return name in _SHELL_LONG_VALUE_OPTIONS and _is_device_path(
-        value if separator else operand, fed=fed
+        value if separator else operand, fed=fed, directory_unknown=directory_unknown
     )
 
 
@@ -1579,11 +1615,15 @@ def _names_unknown_file(text: str) -> bool:
     return text.startswith("~") or "/" not in text or _is_device_path(text, fed=True)
 
 
-def _is_device_path(text: str, *, fed: bool = False) -> bool:
-    """Recognize device paths and possible device paths with supplied input."""
+def _is_device_path(
+    text: str, *, fed: bool = False, directory_unknown: bool = False
+) -> bool:
+    """Recognize paths that could refer to a device under the known context."""
     normalized = posixpath.normpath(text)
     if normalized.startswith("/"):
         path = "/" + normalized.lstrip("/")
+    elif text and directory_unknown:
+        return True
     elif fed and normalized.startswith("../"):
         start = 0
         while normalized.startswith("../", start):
@@ -1961,10 +2001,10 @@ def _skip_env(
                     if index + 1 >= len(words):
                         raise ScanFailure("INCOMPLETE_ENV_OPTION")
                     next_index = index + 2
-                if long_option == "--chdir" and _could_contain_gh_pr_create(
-                    words[next_index:]
-                ):
-                    raise ScanFailure("UNSAFE_PR_CONTEXT")
+                if long_option == "--chdir":
+                    if _could_contain_gh_pr_create(words[next_index:]):
+                        raise ScanFailure("UNSAFE_PR_CONTEXT")
+                    budget.environment = replace(budget.environment, directory_unknown=True)
                 index = next_index
                 continue
             index += 1
@@ -2002,8 +2042,10 @@ def _skip_env(
                     inherited_stdin=inherited_stdin,
                 )
                 return len(words)
-            if option == "C" and _could_contain_gh_pr_create(words[next_index:]):
-                raise ScanFailure("UNSAFE_PR_CONTEXT")
+            if option == "C":
+                if _could_contain_gh_pr_create(words[next_index:]):
+                    raise ScanFailure("UNSAFE_PR_CONTEXT")
+                budget.environment = replace(budget.environment, directory_unknown=True)
             index = next_index
             continue
         if word.dynamic or word.shell_expansion:
@@ -2909,6 +2951,7 @@ class _HintFrame:
     inherited_stdin: bool = False
     shell_unknown: bool = False
     shell_script: str | None = None
+    eval_arguments: list[str] | None = None
     env_split_text: str | None = None
     env_split_arguments: list[_Word] = field(default_factory=list)
     shell_option: str = ""
@@ -2916,6 +2959,7 @@ class _HintFrame:
     entry_environment: _ShellEnvironment = _ShellEnvironment()
     command_environment: _ShellEnvironment | None = None
     writer_environment: _ShellEnvironment | None = None
+    changes_directory: bool = False
     external_wrapper: bool = False
     # The last operator was `|` and no word has followed it yet.
     after_pipe: bool = False
@@ -3158,7 +3202,7 @@ class _StreamingHint:
                 # `|&` pipes stderr too; the next command is still fed.
                 self.index += 1
                 return False
-            if self._end_command(frame):
+            if self._end_command(frame, isolated=operator in _ISOLATED_COMMAND_OPERATORS):
                 return True
             frame.phase = "EXEC"
             frame.skip_operand = None
@@ -3213,6 +3257,7 @@ class _StreamingHint:
             frame.shell_command = False
             frame.command_environment = None
             frame.writer_environment = None
+            frame.changes_directory = False
             frame.external_wrapper = False
             frame.gh_state = 0
             frame.gh_option = False
@@ -3247,6 +3292,10 @@ class _StreamingHint:
             frame.quote = "DOUBLE"
             self.index += 1
             return False
+        if frame.phase in {"SHELL_SCRIPT", "EVAL_ARGUMENTS"} and self.command.startswith(
+            "$'", self.index
+        ):
+            return self._read_ansi_script_word(frame)
         if char == "$":
             frame.dynamic = True
             if self._peek(1) not in {"'", '"'}:
@@ -3453,6 +3502,7 @@ class _StreamingHint:
                 fixed_assignment=frame.assignment,
             )
         trace_prompt_set = invocation_environment.trace_prompt_set
+        directory_unknown = invocation_environment.directory_unknown
         if slot in {"ENV", "ENV_COMMAND"} and _is_exported_function_assignment(text):
             return True
         executable_slot = (
@@ -3487,6 +3537,12 @@ class _StreamingHint:
         elif frame.phase == "ENV":
             short_option = _env_short_option(text)
             long_option = _env_long_option(text)
+            if long_option == "--chdir" or (
+                short_option is not None and short_option[0] == "C"
+            ):
+                if unresolved:
+                    return True
+                frame.command_environment = replace(invocation_environment, directory_unknown=True)
             split_option = (
                 short_option is not None and short_option[0] == "S"
                 or long_option == _ENV_SPLIT_LONG_OPTION
@@ -3590,14 +3646,16 @@ class _StreamingHint:
             # The parser's rule: a shell left without an operand reads stdin,
             # and a word of unknown value is taken for its script unless the
             # command feeds its stdin.
-            if not static or _has_glob_character(text):
-                if trace_prompt_set:
+            if unresolved or _has_glob_character(text):
+                if trace_prompt_set or directory_unknown:
                     return True
                 frame.shell_unknown = True
                 frame.phase = "UNKNOWN_WRAPPER"
             elif text in _SHELL_EXIT_OPTIONS:
                 frame.phase = "UNKNOWN_WRAPPER"
-            elif _has_stdin_option(text) or _shell_option_reads_descriptor(text):
+            elif _has_stdin_option(text) or _shell_option_reads_descriptor(
+                text, directory_unknown=directory_unknown
+            ):
                 return True
             elif trace_prompt_set and _has_trace_option(text):
                 return True
@@ -3608,11 +3666,13 @@ class _StreamingHint:
                 if action == "script":
                     frame.phase = "SHELL_SCRIPT"
                 elif action == "end":
-                    if executable_gh or _is_device_path(text):
-                        return True
                     if text in {"--", "-", "+"}:
                         frame.phase = "SHELL_OPERAND"
                     else:
+                        if executable_gh or _is_device_path(
+                            text, directory_unknown=directory_unknown
+                        ):
+                            return True
                         if _names_unknown_file(text):
                             frame.shell_unknown = True
                         frame.phase = "UNKNOWN_WRAPPER"
@@ -3620,25 +3680,29 @@ class _StreamingHint:
                     frame.shell_option = text
                     frame.phase = "SHELL_OPTION_VALUE"
         elif frame.phase == "SHELL_OPTION_VALUE":
+            unknown_path = unresolved and frame.shell_option in _SHELL_LONG_VALUE_OPTIONS
             if (
                 executable_gh
-                or _shell_option_reads_descriptor(frame.shell_option, text)
+                or (directory_unknown and unknown_path)
+                or _shell_option_reads_descriptor(
+                    frame.shell_option, text, directory_unknown=directory_unknown
+                )
                 or trace_prompt_set and (
                     _has_trace_option(frame.shell_option, text)
                     or (frame.shell_option == "-o" and not static)
                 )
             ):
                 return True
-            if (not static and frame.shell_option in _SHELL_LONG_VALUE_OPTIONS) or (
-                _shell_option_reads_descriptor(frame.shell_option, text, fed=True)
-            ):
+            if unknown_path or _shell_option_reads_descriptor(frame.shell_option, text, fed=True):
                 frame.shell_unknown = True
             frame.shell_option = ""
             frame.phase = "SHELL_OPTION"
         elif frame.phase == "SHELL_OPERAND":
-            if not static or _has_glob_character(text):
+            if unresolved or _has_glob_character(text):
+                if directory_unknown:
+                    return True
                 frame.shell_unknown = True
-            elif executable_gh or _is_device_path(text):
+            elif executable_gh or _is_device_path(text, directory_unknown=directory_unknown):
                 return True
             elif _names_unknown_file(text):
                 frame.shell_unknown = True
@@ -3646,10 +3710,14 @@ class _StreamingHint:
         elif frame.phase == "SOURCE_OPERAND":
             if static and text == "--":
                 pass
-            elif not static or _has_glob_character(text):
+            elif unresolved or _has_glob_character(text):
+                if directory_unknown:
+                    return True
                 frame.shell_unknown = True
                 frame.phase = "UNKNOWN_WRAPPER"
-            elif executable_gh or text.startswith("-") or _is_device_path(text):
+            elif executable_gh or text.startswith("-") or _is_device_path(
+                text, directory_unknown=directory_unknown
+            ):
                 return True
             else:
                 if _names_unknown_file(text):
@@ -3667,10 +3735,10 @@ class _StreamingHint:
                 frame.phase = "SHELL_OPTION" if name in _SHELLS else "UNKNOWN_WRAPPER"
         elif frame.phase == "WRAPPER_ARGS":
             # A wrapper's options and their values come before the command it
-            # runs; a shell word among them is taken to be that command.
+            # runs; a shell or environment wrapper may be that command.
             if executable_gh:
                 return True
-            if static and (name in _SHELLS or name in _SOURCE_COMMANDS):
+            if static and (name == "env" or name in _SHELLS or name in _SOURCE_COMMANDS):
                 self._enter_executable(frame, name, False)
         elif frame.phase == "COPROC":
             if not static:
@@ -3687,11 +3755,14 @@ class _StreamingHint:
                 "EXEC" if text == "{" and not frame.quoted else "UNKNOWN_WRAPPER"
             )
         elif frame.phase == "SHELL_SCRIPT":
-            if static:
-                frame.shell_script = text
-            else:
-                frame.shell_unknown = True
+            if unresolved:
+                return True
+            frame.shell_script = text
             frame.phase = "UNKNOWN_WRAPPER"
+        elif frame.eval_arguments is not None:
+            if unresolved or len(frame.eval_arguments) >= MAX_TOKENS:
+                return True
+            frame.eval_arguments.append(text)
         if self._track_launched_gh(frame, slot, text, static, executable_gh):
             return True
         frame.reset_word()
@@ -3736,6 +3807,24 @@ class _StreamingHint:
             frame.phase = "ENV"
         return False
 
+    def _read_ansi_script_word(self, frame: _HintFrame) -> bool:
+        parser = _Parser(self.command, _Budget())
+        parser.index = self.index
+        word = _Word("")
+        pieces: list[str] = []
+        try:
+            parser._parse_ansi_c_quoted(word, pieces)
+        except ScanFailure:
+            return True
+        if word.dynamic:
+            return True
+        self.index = parser.index
+        frame.started = frame.quoted = True
+        frame.assignment_prefix_valid = False
+        for char in pieces:
+            self._append(frame, char)
+        return frame.truncated
+
     @staticmethod
     def _enter_executable(
         frame: _HintFrame, name: str, executable_gh: bool
@@ -3746,6 +3835,8 @@ class _StreamingHint:
             name == "time" and (frame.quoted or "".join(frame.chars) != "time")
         ):
             frame.external_wrapper = True
+        if name in _DIRECTORY_MUTATORS and not frame.external_wrapper:
+            frame.changes_directory = True
         if name in _SHELL_CONTROL_PREFIXES:
             frame.phase = "EXEC"
         elif name == "command":
@@ -3769,6 +3860,9 @@ class _StreamingHint:
             frame.phase = "SOURCE_OPERAND"
         elif name in _MULTI_CALL_BINARIES:
             frame.phase = "MULTI_CALL"
+        elif name == "eval":
+            frame.eval_arguments = []
+            frame.phase = "EVAL_ARGUMENTS"
         else:
             if name in _ENVIRONMENT_WRITERS and not frame.external_wrapper:
                 frame.writer_environment = frame.environment
@@ -3776,7 +3870,7 @@ class _StreamingHint:
             frame.phase = "UNKNOWN_WRAPPER"
         return False
 
-    def _end_command(self, frame: _HintFrame) -> bool:
+    def _end_command(self, frame: _HintFrame, *, isolated: bool = False) -> bool:
         """Finish the command and check its shell input and starting environment."""
         if self._finish_word(frame):
             return True
@@ -3804,8 +3898,11 @@ class _StreamingHint:
             and not frame.external_wrapper
         ):
             frame.environment = frame.command_environment
+        if frame.changes_directory and not isolated:
+            frame.environment = replace(frame.environment, directory_unknown=True)
         frame.command_environment = None
         frame.writer_environment = None
+        frame.changes_directory = False
         frame.external_wrapper = False
         frame.gh_state = 0
         frame.gh_option = False
@@ -3835,6 +3932,12 @@ class _StreamingHint:
 
         script = frame.shell_script
         frame.shell_script = None
+        if frame.eval_arguments is not None:
+            arguments = frame.eval_arguments
+            frame.eval_arguments = None
+            if arguments and arguments[0] == "--":
+                arguments = arguments[1:]
+            script = " ".join(arguments)
         return not script or self.work.add(
             script, inherited_stdin=fed, environment=environment
         )
@@ -3912,6 +4015,7 @@ class _StreamingHint:
             or frame.command_environment is not None
             or frame.env_split_text is not None
             or frame.writer_environment is not None
+            or frame.changes_directory
             or frame.external_wrapper
             or frame.after_pipe
             or frame.shell_command
