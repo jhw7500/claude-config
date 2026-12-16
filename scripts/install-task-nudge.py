@@ -45,6 +45,9 @@ ARTIFACT_OUTBOX_END = "<!-- claude-config:artifact-outbox:END -->"
 ARTIFACT_OUTBOX_COMMAND = "/usr/bin/python3 $HOME/.claude/scripts/artifact-outbox.py"
 PR_REVIEW_START = "<!-- claude-config:pr-review:START -->"
 PR_REVIEW_END = "<!-- claude-config:pr-review:END -->"
+FILE_LINKS_START = "<!-- claude-config:file-links:START -->"
+FILE_LINKS_END = "<!-- claude-config:file-links:END -->"
+GLOBAL_GUIDANCE = Path("claude-md") / "global-guidance.md"
 CLAUDE_MATCHER = "Edit|Write|NotebookEdit"
 CLAUDE_COMMAND = "$HOME/.claude/hooks/task-nudge.sh"
 CODEX_MATCHER = "apply_patch|Edit|Write"
@@ -142,7 +145,7 @@ def merge_artifact_outbox_block(original: str, policy: str) -> str:
     )
 
 
-def merge_guidance_blocks(original: str) -> str:
+def merge_guidance_blocks(original: str, *, claude_guidance: bytes | None = None) -> str:
     """Reject overlapping managed policies before replacing any of them."""
     spans = [
         span
@@ -155,6 +158,7 @@ def merge_guidance_blocks(original: str) -> str:
                 original, ARTIFACT_OUTBOX_START, ARTIFACT_OUTBOX_END, "artifact-outbox"
             ),
             _managed_block_span(original, PR_REVIEW_START, PR_REVIEW_END, "pr-review"),
+            _managed_block_span(original, FILE_LINKS_START, FILE_LINKS_END, "file-links"),
         )
         if span
     ]
@@ -169,9 +173,35 @@ def merge_guidance_blocks(original: str) -> str:
         ),
         artifact_outbox_policy_block(),
     )
-    return _merge_managed_block(
+    updated = _merge_managed_block(
         updated, pr_review_policy_block(), PR_REVIEW_START, PR_REVIEW_END, "pr-review"
     )
+    if claude_guidance is None:
+        claude_guidance = _read_regular_source(REPO / GLOBAL_GUIDANCE)
+    return _merge_managed_block(
+        updated,
+        file_links_policy_block(claude_guidance),
+        FILE_LINKS_START,
+        FILE_LINKS_END,
+        "file-links",
+    )
+
+
+def file_links_policy_block(claude_guidance: bytes) -> str:
+    try:
+        source = claude_guidance.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise InstallError("global-guidance.md is not UTF-8") from error
+    span = _managed_block_span(source, FILE_LINKS_START, FILE_LINKS_END, "file-links source")
+    if span is None:
+        raise InstallError("file-links block is missing from global-guidance.md")
+    start, end = span
+    body_start = start + len(FILE_LINKS_START)
+    body_end = end - len(FILE_LINKS_END)
+    policy = source[body_start:body_end].strip("\r\n")
+    if not policy.strip():
+        raise InstallError("file-links block in global-guidance.md is empty")
+    return policy
 
 
 def agents_policy_block() -> str:
@@ -338,7 +368,8 @@ def build_plan(
         agents_original = "" if agents_raw is None else agents_raw.decode("utf-8")
     except UnicodeDecodeError as error:
         raise InstallError("active AGENTS file is not UTF-8") from error
-    agents_data = merge_guidance_blocks(agents_original).encode("utf-8")
+    claude_guidance = _read_regular_source(repo / GLOBAL_GUIDANCE)
+    agents_data = merge_guidance_blocks(agents_original, claude_guidance=claude_guidance).encode("utf-8")
 
     installed = home / ".local" / "share" / "claude-config" / "hooks"
     plans = [
@@ -364,6 +395,7 @@ def build_plan(
         ),
         PlannedWrite(claude_config, render_json_config(claude_value), 0o600, True),
         PlannedWrite(codex_config, render_json_config(codex_value), 0o600, True),
+        PlannedWrite(home / ".claude" / "global-guidance.md", claude_guidance, 0o644, True),
         PlannedWrite(agents_path, agents_data, 0o600, True),
     ]
     build_snapshots = {

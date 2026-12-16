@@ -38,6 +38,25 @@ This file (`~/.claude/global-guidance.md`) is imported from `~/.claude/CLAUDE.md
 
 ---
 
+<!-- claude-config:file-links:START -->
+## File links
+
+Keep the usual absolute-path file link first. For a build-server file with a verified host-specific mapping, place the Windows link beside it on the same line for every viewer. Use the default link alone when the mapping is unverified.
+
+- For editable files, use the label `VS Code로 열기` with `vscode://vscode-remote/ssh-remote+HOST/ENCODED_PATH:LINE:COLUMN#open`. Use the verified SSH alias and absolute path. Append the requested line and column, and use `1` for each unavailable position. Keep the final `#open` for the terminal click behavior observed in #300.
+- For PDF, Word and PowerPoint files, use `Windows 기본 앱으로 열기` with `file://HOST/SHARE/ENCODED_PATH` when a verified SMB mapping covers the file. Use the file's path relative to the mapped root under its confirmed share. Windows uses the file's associated app.
+- Percent-encode each URI path component as UTF-8. Encode spaces, parentheses, and literal `%`, `#`, and `?`. Preserve the `/` separators and the editor position suffix.
+
+The fictional examples use SSH alias `build.example.invalid` and map `/build/output` to `\\files.example.invalid\build-share`.
+
+```markdown
+[최종 정리본](</build/output/한 글(1).md:1>) · [VS Code로 열기](vscode://vscode-remote/ssh-remote+build.example.invalid/build/output/%ED%95%9C%20%EA%B8%80%281%29.md:1:1#open)
+[결과 PDF](</build/output/한 글(1).pdf>) · [Windows 기본 앱으로 열기](file://files.example.invalid/build-share/%ED%95%9C%20%EA%B8%80%281%29.pdf)
+```
+<!-- claude-config:file-links:END -->
+
+---
+
 ## Change Evidence 작성 활성화 (전역)
 
 커밋 생성 또는 PR 본문 생성·갱신을 실제로 준비할 때만 적용한다. 조회·설명·코드 편집만 하는 작업에는 적용하지 않는다.

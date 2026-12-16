@@ -281,6 +281,14 @@ def _source_repo(tmp_path, *, canary="source-canary"):
     }
     for name, body in files.items():
         (hooks / name).write_text(body, encoding="utf-8")
+    guidance = source / "claude-md" / "global-guidance.md"
+    guidance.parent.mkdir()
+    guidance.write_text(
+        "<!-- claude-config:file-links:START -->\n"
+        f"Use the file link policy from {canary}.\n"
+        "<!-- claude-config:file-links:END -->\n",
+        encoding="utf-8",
+    )
     return source, files
 
 
@@ -303,7 +311,11 @@ def test_build_plan_uses_explicit_repo_and_exact_targets(installer, tmp_path, ho
     assert by_path[home / ".codex" / "hooks.json"].mode == 0o600
     agents = by_path[home / ".codex" / "AGENTS.md"]
     assert agents.mode == 0o600 and installer.AGENTS_START.encode() in agents.data
-    assert len(plans) == 7
+    assert b"Use the file link policy from explicit-repo." in agents.data
+    guidance = by_path[home / ".claude" / "global-guidance.md"]
+    assert guidance.data == (source / "claude-md" / "global-guidance.md").read_bytes()
+    assert guidance.mode == 0o644
+    assert len(plans) == 8
 
 
 def test_build_plan_preserves_configs_and_uses_active_agents(installer, tmp_path, home):
