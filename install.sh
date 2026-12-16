@@ -167,7 +167,7 @@ echo '[install] Codex 스킬 링크: ~/.codex/skills/handoff-resume'
 # 4) 전역 지침 머지 (env-aware) — 항상 global-guidance, 환경에 있는 것만 추가 import.
 #    OMC 블록(inline/file-split 무관)은 절대 건드리지 않고 claude-config:START/END 블록만 관리.
 CLAUDE_MD="$HOME/.claude/CLAUDE.md"
-install_doc "$REPO_DIR/claude-md/global-guidance.md" ~/.claude/global-guidance.md
+# global-guidance.md는 아래 task-nudge 설치에서 Codex 지침과 함께 갱신한다.
 # 위반 사례 아카이브: append-only 로그라 cp 로 덮으면 로컬 추가분이 유실된다.
 # 심볼릭 링크로 저장소 파일을 직접 가리켜 드리프트 자체를 없앤다.
 private_dir ~/.claude/archive

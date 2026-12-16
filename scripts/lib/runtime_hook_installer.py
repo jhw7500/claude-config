@@ -627,10 +627,20 @@ def _transaction_phase(
     _validate_source_handles(handles)
 
 
+def _valid_write_mode(plan: PlannedWrite) -> bool:
+    if plan.mode in {0o600, 0o700}:
+        return True
+    return (
+        plan.mode == 0o644
+        and plan.path.name == "global-guidance.md"
+        and plan.path.parent.name == ".claude"
+    )
+
+
 def inspect_target(entry: PlannedEntry) -> TargetSnapshot:
     if not entry.path.is_absolute():
         raise InstallError("planned target must be absolute")
-    if isinstance(entry, PlannedWrite) and entry.mode not in {0o600, 0o700}:
+    if isinstance(entry, PlannedWrite) and not _valid_write_mode(entry):
         raise InstallError("planned target mode is not owner-only")
     if isinstance(entry, PlannedSymlink) and not entry.target.is_absolute():
         raise InstallError("planned symlink target must be absolute")
@@ -1019,7 +1029,7 @@ def _apply_transaction_with_source_handles(
     for plan in ordered:
         if not plan.path.is_absolute():
             raise InstallError("invalid planned target")
-        if isinstance(plan, PlannedWrite) and plan.mode not in {0o600, 0o700}:
+        if isinstance(plan, PlannedWrite) and not _valid_write_mode(plan):
             raise InstallError("invalid planned target")
         if isinstance(plan, PlannedSymlink) and not plan.target.is_absolute():
             raise InstallError("invalid planned symlink target")
