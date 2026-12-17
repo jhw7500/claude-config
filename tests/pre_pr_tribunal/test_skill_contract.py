@@ -505,9 +505,11 @@ def test_codex_reviewer_b_runs_the_capture_helper_like_a_claude_one():
         assert retired not in skill
     codex = numbered_steps(skill)[5].split("On Codex use native `collaboration.spawn_agent` calls", 1)[1]
     assert (
-        "Spawn Reviewer B with no agent role, so no host-local role instruction, such as one that forbids "
-        "writing files, competes with the capture record the helper writes for it."
+        "When role selection is optional, spawn Reviewer B with no agent role."
     ) in codex
+    assert "native dispatch surface exposes the installed `tribunal-reviewer-b` role" in codex
+    assert "its fixed model matches the policy-selected B model" in codex
+    assert "stop before begin" in codex
     reviewer_b = " ".join(text("references/reviewer-b.md").split())
     assert "In a Claude round" not in reviewer_b and "Bash tool" not in reviewer_b
     assert (
