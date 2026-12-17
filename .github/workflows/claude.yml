@@ -17,6 +17,6 @@ jobs:
       id-token: write
       issues: read
       pull-requests: write
-    uses: jhw7500/automation/.github/workflows/claude.yml@b475dd382347f35a3f7a4ffb1a84e75de74e2561
+    uses: jhw7500/automation/.github/workflows/claude.yml@d4d53be187b2e16c3fb29d022f7a895a8ec06a18
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
