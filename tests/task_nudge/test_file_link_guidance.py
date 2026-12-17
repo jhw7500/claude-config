@@ -1,3 +1,8 @@
+import json
+import os
+import socket
+import subprocess
+import sys
 from urllib.parse import quote
 
 import pytest
@@ -27,6 +32,8 @@ def test_file_link_policy_installs_on_both_tools_without_duplicate_blocks(
 
     result = run_install(home)
     assert result.returncode == 0, result.stderr
+    helper = home / ".claude/scripts/windows-file-link.py"
+    assert helper.is_file()
     installed = active.read_bytes()
     claude = (home / ".claude" / "global-guidance.md").read_bytes()
     assert installed.startswith(old_text)
@@ -37,6 +44,23 @@ def test_file_link_policy_installs_on_both_tools_without_duplicate_blocks(
     assert result.returncode == 0, result.stderr
     assert active.read_bytes() == installed
     assert other.read_bytes() == other_bytes
+
+
+def test_installed_helper_reads_host_mapping_across_processes(home, run_install):
+    result = run_install(home)
+    assert result.returncode == 0, result.stderr
+    helper = home / ".claude/scripts/windows-file-link.py"
+    config = home / ".config/claude-config/windows-file-links.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(json.dumps({socket.gethostname(): {"ssh_alias": "build.example.invalid"}}))
+    source = home / "편집 파일(1).md"
+    source.touch()
+    for _ in range(2):
+        output = subprocess.check_output(
+            [sys.executable, str(helper), "--copy", str(source)],
+            env={**os.environ, "HOME": str(home)}, text=True,
+        )
+        assert output.strip() == f"vscode://vscode-remote/ssh-remote+build.example.invalid{quote(str(source))}:1:1#open"
 
 
 def test_failed_codex_update_preserves_both_installed_guidance_files(home, run_install):
