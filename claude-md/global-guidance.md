@@ -41,7 +41,15 @@ This file (`~/.claude/global-guidance.md`) is imported from `~/.claude/CLAUDE.md
 <!-- claude-config:file-links:START -->
 ## File links
 
-Keep the usual absolute-path file link first. For a build-server file with a verified host-specific mapping, place the Windows link beside it on the same line for every viewer. Use the default link alone when the mapping is unverified.
+Keep the document title as the usual clickable absolute-path link for the terminal. When a Windows action is requested, put it beside the title as a separate action. Check the host mapping in `~/.config/claude-config/windows-file-links.json` with the installed helper; offer only the terminal link for an unverified target.
+
+In Codex CLI over Windows Terminal SSH, direct Markdown `vscode://` links display the full URI and can break on wrapping. Retain the terminal title link. Offer a separate short Windows link only when its destination and click behavior are verified for this viewer. If no such link exists, say so. Provide the verified PowerShell fallback when requested. When the operator has enabled the Windows document receiver, register requested PDF, Word or PowerPoint originals with the installed helper (`--register`) and use its returned loopback URL for the separate Windows action. During setup, identify such links as tests until the Windows app launch is confirmed. For the original Markdown trial use the ID loaded by the receiver.
+
+- For PDF, Word and PowerPoint, set the UNC share and relative directory in short variables, build the exact document path with `Join-Path`, then use `Get-Item -LiteralPath` and `Invoke-Item -LiteralPath $file.FullName`. For several documents in one directory reuse the directory and open only the requested filenames.
+- For editable files, set `$remote` to the verified `ssh-remote+TARGET`, build the absolute Linux path in `$path`, then use `code --remote $remote --goto "${path}:LINE:COLUMN"`. Default each unspecified position to 1.
+- Use PowerShell literal strings for filename data and split long paths at directory boundaries. Keep expanded URIs out of the answer. If Windows reports a missing document, inspect the share with `Get-Item -LiteralPath` and the parent directory with `Get-ChildItem -LiteralPath`.
+
+For other viewers, place the Windows Markdown link beside the default link on the same line.
 
 - For editable files, use the label `VS Code로 열기` with `vscode://vscode-remote/ssh-remote+HOST/ENCODED_PATH:LINE:COLUMN#open`. Use the verified SSH alias and absolute path. Append the requested line and column, and use `1` for each unavailable position. Keep the final `#open` for the terminal click behavior observed in #300.
 - For PDF, Word and PowerPoint files, use `Windows 기본 앱으로 열기` with `file://HOST/SHARE/ENCODED_PATH` when a verified SMB mapping covers the file. Use the file's path relative to the mapped root under its confirmed share. Windows uses the file's associated app.
