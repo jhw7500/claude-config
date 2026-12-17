@@ -199,7 +199,9 @@ def test_runtime_dispatch_is_native_parallel_and_does_not_invent_omx_authority()
     assert "Claude" in skill and "Agent" in skill
     assert "Codex" in skill and "collaboration.spawn_agent" in skill
     assert "foreground" in skill
-    assert "agent_type" not in skill
+    selector = '`agent_type="tribunal-reviewer-b"`'
+    assert selector in numbered_steps(skill)[5]
+    assert "agent_type" not in skill.replace(selector, "")
     assert "OMX" not in skill
 
 
