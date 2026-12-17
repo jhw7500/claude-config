@@ -16,11 +16,6 @@ $settings = (Get-Item -LiteralPath "$PSScriptRoot\documents.json").FullName
 $configPath = Join-Path $dir 'documents.json'
 if ($source -eq $scriptPath) { throw 'Run the update from a separate staging folder.' }
 
-# Restore the previous file pair if either copy fails.
-$oldScript = [IO.File]::ReadAllBytes($scriptPath)
-$hadConfig = [IO.File]::Exists($configPath)
-if ($hadConfig) { $oldConfig = [IO.File]::ReadAllBytes($configPath) }
-
 function Test-PortAvailable {
     $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $listenPort)
     try {
@@ -52,47 +47,87 @@ function Get-InstalledListener {
     }
 }
 
+function Stop-Receiver($process) {
+    if ($process.HasExited) { return }
+    try { $process.Kill() }
+    catch { if (-not $process.HasExited) { throw } }
+    if (-not $process.WaitForExit(5000)) { throw 'Receiver termination timed out.' }
+}
+
+function Start-Receiver {
+    $info = New-Object Diagnostics.ProcessStartInfo
+    $info.FileName = $exe
+    $info.Arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File `"$scriptPath`" -Record `"$recordPath`" -ListenPort $listenPort"
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $child = [Diagnostics.Process]::Start($info)
+    try {
+        $read = $child.StandardOutput.ReadLineAsync()
+        if (-not $read.Wait(10000) -or $read.Result -notlike 'Windows report link is ready: *' -or $child.HasExited) {
+            throw 'Receiver did not report readiness.'
+        }
+    }
+    catch {
+        Stop-Receiver $child
+        throw
+    }
+    finally { $child.Dispose() }
+}
+
 $exe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+$lockPath = Join-Path $dir 'update.lock'
+$lock = [IO.FileStream]::new($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite,
+    [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
+$backup = Join-Path $dir ('rollback-' + [guid]::NewGuid().ToString('N'))
 $previous = $null
-if (-not (Test-PortAvailable)) {
-    try { $previous = Get-InstalledListener }
-    catch { Write-Verbose "Listener identity unavailable: $_" }
-}
+$filesChanged = $false
+$keepBackup = $false
 try {
-    Copy-Item -LiteralPath $settings -Destination $configPath -Force
-    Copy-Item -LiteralPath $source -Destination $scriptPath -Force
-}
-catch {
-    [IO.File]::WriteAllBytes($scriptPath, $oldScript)
-    if ($hadConfig) { [IO.File]::WriteAllBytes($configPath, $oldConfig) }
-    elseif ([IO.File]::Exists($configPath)) { [IO.File]::Delete($configPath) }
-    throw
-}
-
-if ($null -ne $previous -and -not $previous.HasExited) {
-    try { $previous.Kill() }
-    catch { if (-not $previous.HasExited) { throw } }
-    if (-not $previous.WaitForExit(5000)) { throw 'Update installed. Previous receiver is still running.' }
-}
-if (-not (Test-PortAvailable)) {
-    Write-Output "Update installed. Port $listenPort is unavailable. The startup shortcut will retry at sign-in."
-    return
-}
-
-# Only the child that actually bound the port may announce readiness.
-$info = New-Object Diagnostics.ProcessStartInfo
-$info.FileName = $exe
-$info.Arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File `"$scriptPath`" -Record `"$recordPath`" -ListenPort $listenPort"
-$info.UseShellExecute = $false
-$info.CreateNoWindow = $true
-$info.RedirectStandardOutput = $true
-$child = [Diagnostics.Process]::Start($info)
-try {
-    $read = $child.StandardOutput.ReadLineAsync()
-    if ($read.Wait(10000) -and $read.Result -like 'Windows report link is ready: *' -and -not $child.HasExited) {
+    if (-not (Test-PortAvailable)) {
+        try { $previous = Get-InstalledListener }
+        catch { Write-Verbose "Listener identity unavailable: $_" }
+    }
+    $null = [IO.Directory]::CreateDirectory($backup)
+    $savedScript = Join-Path $backup 'open.ps1'
+    $savedConfig = Join-Path $backup 'documents.json'
+    [IO.File]::Copy($scriptPath, $savedScript)
+    $hadConfig = [IO.File]::Exists($configPath)
+    if ($hadConfig) { [IO.File]::Copy($configPath, $savedConfig) }
+    try {
+        if ($null -ne $previous) { Stop-Receiver $previous }
+        $filesChanged = $true
+        Copy-Item -LiteralPath $settings -Destination $configPath -Force
+        Copy-Item -LiteralPath $source -Destination $scriptPath -Force
+        if ($null -eq $previous -and -not (Test-PortAvailable)) {
+            Write-Output "Update installed. Port $listenPort is unavailable. The startup shortcut will retry at sign-in."
+            $keepBackup = $true
+            Write-Output "Previous files saved in $backup"
+            return
+        }
+        Start-Receiver
         Write-Output 'Windows document links are ready.'
-    } else {
-        throw 'Update installed, but the new receiver did not report readiness. Check the startup shortcut.'
+    }
+    catch {
+        $updateError = $_
+        try {
+            if ($filesChanged) {
+                [IO.File]::Copy($savedScript, $scriptPath, $true)
+                if ($hadConfig) { [IO.File]::Copy($savedConfig, $configPath, $true) }
+                else { [IO.File]::Delete($configPath) }
+            }
+            if ($null -ne $previous -and $previous.HasExited) { Start-Receiver }
+        }
+        catch {
+            $keepBackup = $true
+            throw "Update failed ($updateError). Recovery failed ($_). Previous files saved in $backup"
+        }
+        throw $updateError
     }
 }
-finally { $child.Dispose() }
+finally {
+    try {
+        if (-not $keepBackup -and [IO.Directory]::Exists($backup)) { [IO.Directory]::Delete($backup, $true) }
+    }
+    finally { $lock.Dispose() }
+}
