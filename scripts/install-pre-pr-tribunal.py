@@ -77,6 +77,17 @@ PACKAGE_NAMES = (
     "telemetry.py",
     "verdict_store.py",
 )
+CODEX_B_ROLE = b"""name = "tribunal-reviewer-b"
+description = "Independent empirical reviewer for pre-PR tribunal"
+model = "gpt-6-astra"
+developer_instructions = '''
+Follow the installed pre-pr-tribunal Reviewer B reference, report schema and projected context.
+Treat the detached source view as read-only. Record execution evidence only through
+the installed capture-run helper in the dedicated private capture store. Use isolated
+temporary files for tests as permitted by the role reference. Never inspect peer reports,
+modify the source, start another agent, or publish a verdict. Return the required JSON report.
+'''
+"""
 CLAUDE_MATCHER = "Bash"
 CLAUDE_COMMAND = (
     "/usr/bin/python3 $HOME/.local/share/claude-config/"
@@ -254,6 +265,11 @@ def plan_package_and_configs(
             strict=True,
         )
     ]
+    role_path = home / ".codex/agents/tribunal-reviewer-b.toml"
+    role_snapshot = inspect_target(PlannedWrite(role_path, CODEX_B_ROLE, 0o600, False))
+    if role_snapshot.exists and role_snapshot.data != CODEX_B_ROLE:
+        raise InstallError("conflicting Codex tribunal reviewer B role")
+    plans.append(PlannedWrite(role_path, CODEX_B_ROLE, 0o600, False, precondition=role_snapshot))
     plans.extend(
         [
             PlannedWrite(

@@ -199,7 +199,9 @@ def test_runtime_dispatch_is_native_parallel_and_does_not_invent_omx_authority()
     assert "Claude" in skill and "Agent" in skill
     assert "Codex" in skill and "collaboration.spawn_agent" in skill
     assert "foreground" in skill
-    assert "agent_type" not in skill
+    selector = '`agent_type="tribunal-reviewer-b"`'
+    assert selector in numbered_steps(skill)[5]
+    assert "agent_type" not in skill.replace(selector, "")
     assert "OMX" not in skill
 
 
@@ -505,9 +507,11 @@ def test_codex_reviewer_b_runs_the_capture_helper_like_a_claude_one():
         assert retired not in skill
     codex = numbered_steps(skill)[5].split("On Codex use native `collaboration.spawn_agent` calls", 1)[1]
     assert (
-        "Spawn Reviewer B with no agent role, so no host-local role instruction, such as one that forbids "
-        "writing files, competes with the capture record the helper writes for it."
+        "When role selection is optional, spawn Reviewer B with no agent role."
     ) in codex
+    assert "native dispatch surface exposes the installed `tribunal-reviewer-b` role" in codex
+    assert "its fixed model matches the policy-selected B model" in codex
+    assert "stop before begin" in codex
     reviewer_b = " ".join(text("references/reviewer-b.md").split())
     assert "In a Claude round" not in reviewer_b and "Bash tool" not in reviewer_b
     assert (

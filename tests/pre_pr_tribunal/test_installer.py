@@ -69,6 +69,7 @@ def _targets(home: Path) -> list[Path]:
         *(package / name for name in PACKAGE_NAMES),
         home / ".claude/settings.json",
         home / ".codex/hooks.json",
+        home / ".codex/agents/tribunal-reviewer-b.toml",
         *(home / relative for relative in SKILL_TARGETS),
     ]
 
@@ -161,9 +162,15 @@ def test_build_plan_installs_one_shared_package_two_hooks_and_two_skill_links(in
         *(package / name for name in PACKAGE_NAMES),
         home / ".claude/settings.json",
         home / ".codex/hooks.json",
+        home / ".codex/agents/tribunal-reviewer-b.toml",
         home / ".claude/skills/pre-pr-tribunal",
         home / ".codex/skills/pre-pr-tribunal",
     }
+    role = by_path[home / ".codex/agents/tribunal-reviewer-b.toml"]
+    assert role.mode == 0o600
+    assert b'name = "tribunal-reviewer-b"' in role.data.splitlines()
+    assert b'model = "gpt-6-astra"' in role.data.splitlines()
+    assert b"installed capture-run helper" in role.data
     assert all(by_path[package / name].mode == 0o600 for name in PACKAGE_NAMES)
     assert {"attempt_store.py", "policy.py", "review_context.py"}.issubset(PACKAGE_NAMES)
     for name in PACKAGE_NAMES:
@@ -1153,3 +1160,11 @@ def test_main_gives_no_verdict_for_an_installed_entry_it_cannot_inspect(
     assert capsys.readouterr().err.splitlines() == [
         "install-pre-pr-tribunal: symlink target conflicts with planned target",
     ]
+
+def test_existing_unrelated_codex_reviewer_role_is_preserved(installer, home):
+    path = home / ".codex/agents/tribunal-reviewer-b.toml"
+    path.parent.mkdir(parents=True)
+    path.write_text("custom role")
+    with pytest.raises(installer.InstallError, match="conflicting Codex"):
+        installer.build_plan(REPO, home)
+    assert path.read_text() == "custom role"
