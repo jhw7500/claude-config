@@ -3,6 +3,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import selectors
 import shutil
 import socket
 import subprocess
@@ -30,14 +31,21 @@ def browser_request(port, method, path, headers):
 
 
 def wait_for_receiver(proc, port):
-    for _ in range(100):
-        assert proc.poll() is None, proc.stdout.read()
-        try:
-            browser_request(port, "GET", "/", {})
-            return
-        except ConnectionRefusedError:
-            time.sleep(0.05)
-    pytest.fail("receiver did not start")
+    expected = f"Windows report link is ready: http://127.0.0.1:{port}/r/".encode()
+    output = bytearray()
+    deadline = time.monotonic() + 30
+    with selectors.DefaultSelector() as selector:
+        selector.register(proc.stdout, selectors.EVENT_READ)
+        while selector.select(max(0, deadline - time.monotonic())):
+            chunk = os.read(proc.stdout.fileno(), 4096)
+            if not chunk:
+                break
+            output.extend(chunk)
+            if expected in output:
+                return
+            if time.monotonic() >= deadline:
+                break
+    pytest.fail(f"receiver did not announce readiness (exit={proc.poll()}): {output.decode(errors='replace')}")
 
 
 NAVIGATION_HEADERS = {
