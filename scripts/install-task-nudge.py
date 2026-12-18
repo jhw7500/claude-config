@@ -47,6 +47,24 @@ PR_REVIEW_START = "<!-- claude-config:pr-review:START -->"
 PR_REVIEW_END = "<!-- claude-config:pr-review:END -->"
 FILE_LINKS_START = "<!-- claude-config:file-links:START -->"
 FILE_LINKS_END = "<!-- claude-config:file-links:END -->"
+CODEX_CORE_START = "<!-- claude-config:codex-core:START -->"
+CODEX_CORE_END = "<!-- claude-config:codex-core:END -->"
+CODEX_CORE_SOURCE_MARKERS = tuple(
+    (
+        f"<!-- claude-config:codex-core-{index}:START -->",
+        f"<!-- claude-config:codex-core-{index}:END -->",
+    )
+    for index in (1, 2, 3)
+)
+CODEX_CORE_PREFACE = (
+    "Copied verbatim by the claude-config installer from the tool-neutral sections of the "
+    "Claude global guidance. Edit the source `claude-md/global-guidance.md` in the claude-config "
+    "repository and reinstall; install overwrites this block and the installed copy "
+    "`~/.claude/global-guidance.md`. "
+    "Here a Claude skill `/jhw:<name>` means the Codex skill `$jhw-<name>`, and a Claude tool "
+    "name (such as `AskUserQuestion`, `WebFetch`, `Bash` or `Edit`) means the Codex tool with "
+    "the same role."
+)
 GLOBAL_GUIDANCE = Path("claude-md") / "global-guidance.md"
 CLAUDE_MATCHER = "Edit|Write|NotebookEdit"
 CLAUDE_COMMAND = "$HOME/.claude/hooks/task-nudge.sh"
@@ -159,6 +177,7 @@ def merge_guidance_blocks(original: str, *, claude_guidance: bytes | None = None
             ),
             _managed_block_span(original, PR_REVIEW_START, PR_REVIEW_END, "pr-review"),
             _managed_block_span(original, FILE_LINKS_START, FILE_LINKS_END, "file-links"),
+            _managed_block_span(original, CODEX_CORE_START, CODEX_CORE_END, "codex-core"),
         )
         if span
     ]
@@ -178,13 +197,42 @@ def merge_guidance_blocks(original: str, *, claude_guidance: bytes | None = None
     )
     if claude_guidance is None:
         claude_guidance = _read_regular_source(REPO / GLOBAL_GUIDANCE)
-    return _merge_managed_block(
+    updated = _merge_managed_block(
         updated,
         file_links_policy_block(claude_guidance),
         FILE_LINKS_START,
         FILE_LINKS_END,
         "file-links",
     )
+    return _merge_managed_block(
+        updated,
+        codex_core_policy_block(claude_guidance),
+        CODEX_CORE_START,
+        CODEX_CORE_END,
+        "codex-core",
+    )
+
+
+def codex_core_policy_block(claude_guidance: bytes) -> str:
+    """Copy the marked tool-neutral guidance spans unchanged; only the preface is installer text."""
+    try:
+        source = claude_guidance.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise InstallError("global-guidance.md is not UTF-8") from error
+    sections = []
+    for index, (start_marker, end_marker) in enumerate(CODEX_CORE_SOURCE_MARKERS, 1):
+        label = f"codex-core-{index}"
+        span = _managed_block_span(source, start_marker, end_marker, f"{label} source")
+        if span is None:
+            raise InstallError(f"{label} block is missing from global-guidance.md")
+        start, end = span
+        body = source[start + len(start_marker):end - len(end_marker)].strip("\r\n")
+        if not body.strip():
+            raise InstallError(f"{label} block in global-guidance.md is empty")
+        if "<!-- claude-config:" in body:
+            raise InstallError(f"{label} block in global-guidance.md contains another managed marker")
+        sections.append(body)
+    return CODEX_CORE_PREFACE + "\n\n" + "\n\n---\n\n".join(sections)
 
 
 def file_links_policy_block(claude_guidance: bytes) -> str:
