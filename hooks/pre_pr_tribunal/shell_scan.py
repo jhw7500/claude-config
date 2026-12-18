@@ -133,6 +133,8 @@ class _Word:
     split_brace: bool = False
     # Expansion can remove this word or produce several arguments.
     may_expand_to_multiple_words: bool = False
+    # The word's source is exactly `$?`, `$#`, `$$` or `$!` (#312).
+    digit_parameter: bool = False
 
 
 @dataclass
@@ -714,6 +716,8 @@ class _Parser:
             raise ScanFailure("UNMODELED_EXPANSION")
         # A lone `{` is a reserved word.
         word.split_brace = groups > 0 and word.text != "{"
+        # The source, not the text: arithmetic expansion leaves no text.
+        word.digit_parameter = self.command[start : self.index] in _DIGIT_PARAMETERS
         return word, start, self.index
 
     def _parse_backquote(self, depth: int, *, allow_unclosed: bool = False) -> _Context:
@@ -2398,6 +2402,8 @@ _FILENAME_GLOB_WITH_EXTENSION = re.compile(
     r"[A-Za-z0-9_./*?+-]*(?:\[[A-Za-z0-9_-]+\][A-Za-z0-9_./*?+-]*)*\.[A-Za-z0-9_]+"
 )
 _VALUE_TRAITS = {"pr": _TRAIT_PR, "create": _TRAIT_CREATE, "new": _TRAIT_NEW}
+# Special parameters whose unquoted expansion holds only digits.
+_DIGIT_PARAMETERS = frozenset({"$?", "$#", "$$", "$!"})
 
 # Parse states of `[launcher args] gh [options] pr [options] create|new`.
 _REACH_P = 1
@@ -2701,6 +2707,25 @@ def _compute_word_traits(word: _Word) -> int:
             # Every result retains the extension and cannot name an execution
             # role. A leading dash can still make a match an option.
             return _TRAIT_OPTION | _TRAIT_SEVERAL
+        if (
+            word.shell_expansion
+            and not word.dynamic
+            and not word.quoted
+            and not word.nested
+            and not word.split_brace
+            and not word.ansi_c
+            and not _is_brace_text(word.text)
+            and "~" not in word.text
+        ):
+            # Issue #312: every word pathname expansion yields matches the
+            # pattern, so the automata a single glob word uses bound each of
+            # them; only their number stays open.
+            return _pattern_traits(word) | _TRAIT_SEVERAL
+        if word.digit_parameter:
+            # Digits only: no word for `$!` without a background job, or
+            # several digit or empty words when IFS holds a digit, but never
+            # gh, pr, create, new or an option.
+            return _TRAIT_SEVERAL
         # Other multiword expansions can fill arbitrary argument roles.
         return _TRAIT_GH | _TRAIT_OPTION | _ROLE_TRAITS | _TRAIT_SEVERAL
     text = word.text
@@ -2724,6 +2749,11 @@ def _compute_word_traits(word: _Word) -> int:
         return _TRAIT_GH | _TRAIT_OPTION | _ROLE_TRAITS | several
     if word.nested or several:
         return _TRAIT_GH | _TRAIT_OPTION | role_traits | several
+    return _pattern_traits(word)
+
+
+def _pattern_traits(word: _Word) -> int:
+    text = word.text
     candidates = [(_TRAIT_GH, _GH_AUTOMATON)]
     if not word.dynamic:
         candidates.append((_TRAIT_OPTION, _OPTION_AUTOMATON))

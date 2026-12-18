@@ -1288,6 +1288,221 @@ def test_expansions_that_can_name_pr_create_stay_ambiguous(command):
         assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
 
 
+# Issue #312: every word pathname expansion yields matches its pattern, so a
+# static glob is judged by the role automata a single glob word uses, which
+# assume nocaseglob and globstar; only the number of words stays open.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ls -d /x/*/ ; grep -n import f",
+        "ls commitlint.config.* .commitlintrc* 2>/dev/null",
+        'd=$(ls -d /x/*/ 2>/dev/null | tail -1); echo "plugin=$d"',
+        "ls -d /tmp/x/issue.* 2>&1 | head -2",
+        'for d in /x/archives/*/; do echo "== $d"; ls -la "$d" | head -6; done',
+        "ls src/*",
+        "cat docs/*",
+        "grep -n create src/*",
+        "ls [g]h",
+        "ls p* c*",
+    ],
+)
+def test_static_globs_that_cannot_form_pr_create_are_no_match(command, tmp_path):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+    assert not evaluate_gate(tmp_path, command).block
+    # The streaming hint stays conservative: a parse failure elsewhere in the
+    # same command, such as a function definition, an array or the byte limit,
+    # is still refused.
+    assert shell_scan._has_unquoted_candidate_hint(command)
+
+
+# Each of these holds words that can become gh, pr and create in that order.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ls *",
+        "ls g* p* c*",
+        "ls G* P[R] C*",
+        "ls /usr/bin/?h ?r cr*",
+        "ls ~/g* p? c?eate",
+        "ls [[:alpha:]]h pr create",
+        "ls **/gh pr create",
+        "xargs gh pr c*",
+        "xargs gh -* pr create",
+        "xargs gh x* pr create",
+        # bash expands `~-` after `:` in an assignment-like argument to
+        # $OLDPWD, which may be /usr/bin/gh.
+        "OLDPWD=/usr/bin/gh; echo a=*:~- pr create",
+    ],
+)
+def test_static_globs_that_can_form_pr_create_stay_refused(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is not ScanKind.NO_MATCH, (base, result)
+        # The floor scanner refuses most of these on its own; pin the
+        # scanner this change relaxed.
+        own = shell_scan._scan_own(command, expected_base=base)
+        assert own.kind is not ScanKind.NO_MATCH, (base, own)
+
+
+# A glob among a launcher's own options cannot hide the gh that follows it.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env -u x* gh pr create --base master",
+        "exec -a x* gh pr create --base master",
+        "time -o x* gh pr create --base master",
+        "PATH=/usr/bin:/bin env -u x* /usr/bin/gh pr create --base master",
+    ],
+)
+def test_globs_among_launcher_options_never_pass(command, tmp_path):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is not ScanKind.NO_MATCH, (base, result)
+        own = shell_scan._scan_own(command, expected_base=base)
+        assert own.kind is not ScanKind.NO_MATCH, (base, own)
+    assert evaluate_gate(tmp_path, command).block
+
+
+# /jhw:task contract blocks, verbatim from jhw-notion release r-54b2253dfa54
+# (skills/claude/task.md): the gate lines with the formal start, and the
+# temporary start.
+_TASK_FORMAL_START_BLOCK = r""""$HOME/.local/bin/jhw-control-host" preflight >/dev/null || exit $?
+REPOSITORY_PATH="$(git rev-parse --show-toplevel)" || exit $?
+test -n "$REPOSITORY_PATH" || exit 1
+"$HOME/.local/bin/jhw-control-host" task start \
+  --resolve-from-checkout true \
+  --repo-path "$REPOSITORY_PATH" \
+  --issue-url 'https://github.com/<owner>/<repo>/issues/<number>' \
+  --origin-adapter '<claude|codex|gemini|opencode>' --session '<session-id>'
+"""
+_TASK_TEMPORARY_START_BLOCK = r"""done_count="${JHW_DONE_COUNT-}"
+scope_count="${JHW_SCOPE_COUNT-}"
+case "$done_count" in ""|0*|*[!0-9]*) exit 1 ;; esac
+case "$scope_count" in ""|0*|*[!0-9]*) exit 1 ;; esac
+test -n "${JHW_TEMP_ALIAS-}" || exit 1
+test -n "${JHW_TEMP_GOAL-}" || exit 1
+test -n "${JHW_ORIGIN_ADAPTER-}" || exit 1
+test -n "${JHW_SESSION_VALUE-}" || exit 1
+
+temporary_start_args=(
+  task start --resolve-from-checkout true --repo-path "$REPOSITORY_PATH"
+  --temp-alias "$JHW_TEMP_ALIAS" --goal "$JHW_TEMP_GOAL"
+)
+for ((index = 1; index <= done_count; index++)); do
+  key="JHW_DONE_$index"
+  declare -p "$key" >/dev/null 2>&1 || exit 1
+  value="${!key}"
+  test -n "$value" || exit 1
+  temporary_start_args+=(--done "$value")
+done
+for ((index = 1; index <= scope_count; index++)); do
+  key="JHW_SCOPE_$index"
+  declare -p "$key" >/dev/null 2>&1 || exit 1
+  value="${!key}"
+  test -n "$value" || exit 1
+  temporary_start_args+=(--scope "$value")
+done
+temporary_start_args+=(
+  --origin-adapter "$JHW_ORIGIN_ADAPTER" --session "$JHW_SESSION_VALUE"
+)
+"$HOME/.local/bin/jhw-control-host" "${temporary_start_args[@]}"
+"""
+
+
+# Issue #312: `$?`, `$#`, `$$` and `$!` expand to digits only. `$!` with no
+# background job gives no word, and digits in IFS split one into several digit
+# or empty words, but none can be gh, pr, create, new or an option.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "exit $?",
+        "echo $?",
+        "true || exit $?",
+        "echo $# $$ $!",
+        pytest.param(_TASK_FORMAL_START_BLOCK, id="task-formal-start-block"),
+    ],
+)
+def test_digit_parameters_name_no_role(command, tmp_path):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+    assert not evaluate_gate(tmp_path, command).block
+
+
+# Only those four whole words: with a digit in IFS `$?gh` can leave `gh`, and
+# the other parameters can hold any text. Arithmetic expansion leaves no text
+# behind but can print a negative number, and bash evaluates a variable's
+# value there as an expression, which can hold a command substitution.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo $?gh",
+        "echo ${?}",
+        "echo $_",
+        "echo $0",
+        "echo $-",
+        "echo $1",
+        "echo $*",
+        "echo $@",
+        "echo $((x))$?",
+        "echo $((-1))$?",
+        "echo $?$((x))",
+    ],
+)
+def test_other_unquoted_parameters_stay_ambiguous(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+# Issue #312 commands that stay refused, with the expansion that can still form
+# gh pr create.
+@pytest.mark.parametrize(
+    ("command", "reason"),
+    [
+        # `$f` and `$a` are unquoted words of unknown value (`$a` holds command
+        # output): `a='gh pr create'` splits into those three words for a
+        # command the gate does not model.
+        pytest.param(
+            "for f in a b; do a=$(sha256sum $f | cut -c1-16); echo $a; done",
+            "UNKNOWN_LAUNCHER",
+            id="unquoted-unknown-parameters",
+        ),
+        # Bash expands an alias on `do` before it reads the reserved word, so
+        # with `alias do='do env'` the assignment becomes an argument and its
+        # command substitution can split into `x=1 gh pr create`.
+        pytest.param(
+            'for n in a.py b.py; do s=$(git ls-files | grep -E "(^|/)$n$" | head -1); echo "$s"; done',
+            "DYNAMIC_PR_ARGUMENT",
+            id="assignment-after-do",
+        ),
+        # `$L` may be `+n`, which turns noexec back off; with no script operand
+        # the shell then runs what its stdin carries, which the gate never
+        # reads (#294).
+        pytest.param('L=/tmp/x.sh; bash -n "$L"', "DYNAMIC_SHELL_SCRIPT", id="dynamic-shell-operand"),
+    ],
+)
+def test_issue_312_commands_that_can_still_form_pr_create(command, reason):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, reason), (base, result)
+
+
+# The scanner does not parse the temporary block's array assignment or `((`
+# loop, and the hint cannot rule out a candidate: its last line alone passes
+# "${temporary_start_args[@]}", any number of words of unknown value, to a
+# command the gate does not model. The skill has to run it as a script file.
+def test_task_temporary_start_block_stays_refused():
+    result = scan_pr_create(_TASK_TEMPORARY_START_BLOCK, expected_base="master")
+    assert (result.kind, result.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR")
+    last_line = _TASK_TEMPORARY_START_BLOCK.splitlines()[-1]
+    assert last_line.endswith('"${temporary_start_args[@]}"')
+    result = scan_pr_create(last_line, expected_base="master")
+    assert (result.kind, result.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, "DYNAMIC_PR_ARGUMENT")
+
+
 @pytest.mark.parametrize(
     "command",
     [
@@ -1679,8 +1894,9 @@ def test_brace_words_outside_data_commands_are_refused_even_without_gh(command):
     ("command", "kind"),
     [
         pytest.param("gh pr " + "*" * 200 + "z", ScanKind.AMBIGUOUS_CANDIDATE, id="gh-pr-200-stars-z"),
+        # Issue #312: every match ends in z, so none is create or new.
         pytest.param(
-            "rtk gh pr " + "*" * 200 + "z", ScanKind.AMBIGUOUS_CANDIDATE, id="rtk-gh-pr-200-stars-z"
+            "rtk gh pr " + "*" * 200 + "z", ScanKind.NO_MATCH, id="rtk-gh-pr-200-stars-z"
         ),
         pytest.param(
             "rtk " + "gh $a " * 2000,
@@ -1689,9 +1905,11 @@ def test_brace_words_outside_data_commands_are_refused_even_without_gh(command):
         ),
         pytest.param("rtk gh " + "-R " * 2046 + "x", ScanKind.NO_MATCH, id="rtk-gh-2046-repo-options"),
         pytest.param("A=$x " * 4000 + "true", ScanKind.NO_MATCH, id="4000-dynamic-assignments"),
+        # Issue #312: every match starts with x and ends in z, so none fills a
+        # role.
         pytest.param(
             "rtk " + ("x" + "*" * 4090 + "z ") * 60,
-            ScanKind.AMBIGUOUS_CANDIDATE,
+            ScanKind.NO_MATCH,
             id="rtk-60-long-star-runs",
         ),
         pytest.param(
@@ -1711,10 +1929,12 @@ def test_brace_words_outside_data_commands_are_refused_even_without_gh(command):
             ScanKind.AMBIGUOUS_CANDIDATE,
             id="rtk-60-wide-braced-star-runs",
         ),
-        # Repeated long path patterns remain bounded at both input sizes.
+        # Repeated long path patterns remain bounded at both input sizes. Every
+        # match ends in three digits (#312), so 20 of them fill no role; 40
+        # exhaust the match budget, which then assumes any word.
         pytest.param(
             "rtk " + "".join("*" * 4000 + f"{n:03d} " for n in range(20)),
-            ScanKind.AMBIGUOUS_CANDIDATE,
+            ScanKind.NO_MATCH,
             id="20-long-path-patterns",
         ),
         pytest.param(
