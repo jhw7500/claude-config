@@ -1391,8 +1391,10 @@ def _scan_simple_command(
                 raise ScanFailure("SHELL_STDIN_SCRIPT")
             if invocation_environment.startup_xtrace:
                 raise ScanFailure("UNMODELED_EXPANSION")
-            if not isolated:
-                budget.environment = replace(budget.environment, directory_unknown=True)
+            # The gate cannot tell which applet runs: a glob may match a
+            # shell's name, and a word that may vanish lets the next word name
+            # the applet (#312).
+            raise ScanFailure("UNKNOWN_LAUNCHER")
         elif _basename(applet.text) in _SHELLS:
             name = _basename(applet.text)
             arguments = arguments[1:]
@@ -2904,12 +2906,17 @@ def _reject_launcher_values(
     words: list[_Word], consumed: list[tuple[int, int]]
 ) -> None:
     """Refuse a launcher's own words that, with the words after them, may form
-    `gh ... pr create`: a function named like the launcher may run them."""
+    `gh ... pr create`: a function named like the launcher may run them.
+
+    Also refuse any of them that may become no word or several (#312): the
+    launcher takes a fixed number of words, so a later word, such as a shell
+    given `-c`, may become the program it runs."""
     for start, end in consumed:
         for index in range(start, min(end, len(words))):
-            if _word_traits(words[index]) & _TRAIT_GH and _could_contain_gh_pr_create(
-                words[index:]
-            ):
+            traits = _word_traits(words[index])
+            if traits & _TRAIT_SEVERAL:
+                raise ScanFailure("UNKNOWN_LAUNCHER")
+            if traits & _TRAIT_GH and _could_contain_gh_pr_create(words[index:]):
                 raise ScanFailure("UNKNOWN_LAUNCHER")
 
 

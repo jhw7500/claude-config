@@ -1365,6 +1365,63 @@ def test_globs_among_launcher_options_never_pass(command, tmp_path):
     assert evaluate_gate(tmp_path, command).block
 
 
+# A launcher takes one word for each option value, so a word there that may
+# become no word ($! without a background job, a glob under nullglob) or
+# several moves a later word, such as a shell given -c, into the program it
+# runs: with $! empty, `exec -a $! -a sh -c ...` runs sh (#312 review A-R1-001).
+@pytest.mark.parametrize("word", ["$!", "$?", "s?", "b*", "x*", "*.md"])
+@pytest.mark.parametrize(
+    "template",
+    [
+        "exec -a {} -a sh -c 'gh pr create --base master'",
+        "env -u {} -u bash -c 'gh pr create --base master'",
+        "env -u {} -c 'gh pr create --base master'",
+        "env -u {} -u -S 'gh pr create --base master'",
+        "env -C {} -u bash -c 'gh pr create --base master'",
+        "nice -n {} -n sh -c 'gh pr create --base master'",
+        "ionice -c {} -c sh -c 'gh pr create --base master'",
+        "stdbuf -o {} -o sh -c 'gh pr create --base master'",
+        "sudo -u {} -u sh -c 'gh pr create --base master'",
+        "chrt -D {} -D 1 sh -c 'gh pr create --base master'",
+    ],
+)
+def test_launcher_values_that_may_change_word_count_are_refused(
+    template, word, tmp_path
+):
+    command = template.format(word)
+    for base in (None, "master"):
+        own = shell_scan._scan_own(command, expected_base=base)
+        assert own.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, own)
+        assert own.reason == "UNKNOWN_LAUNCHER", (base, own)
+        assert scan_pr_create(command, expected_base=base).kind is not ScanKind.NO_MATCH
+    assert evaluate_gate(tmp_path, command).block
+
+
+# busybox and toybox run the applet their first word names, and the gate cannot
+# tell which applet an expansion names: with a cwd entry `sh`, `busybox s? -c`
+# runs the sh applet (#312 review A-R1-002).
+@pytest.mark.parametrize(
+    "command",
+    [
+        "busybox s? -c 'gh pr create --base master'",
+        "busybox [s]h -c 'gh pr create --base master'",
+        "busybox ?h -c 'gh pr create --base master'",
+        "busybox s* -c 'gh pr create --base master'",
+        "toybox s? -c 'gh pr create --base master'",
+        "busybox $! sh -c 'gh pr create --base master'",
+        "busybox \"$x\" -c 'gh pr create --base master'",
+        "busybox \"$(printf sh)\" -c 'gh pr create --base master'",
+    ],
+)
+def test_multi_call_applet_expansions_are_refused(command, tmp_path):
+    for base in (None, "master"):
+        own = shell_scan._scan_own(command, expected_base=base)
+        assert own.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, own)
+        assert own.reason == "UNKNOWN_LAUNCHER", (base, own)
+        assert scan_pr_create(command, expected_base=base).kind is not ScanKind.NO_MATCH
+    assert evaluate_gate(tmp_path, command).block
+
+
 # /jhw:task contract blocks, verbatim from jhw-notion release r-54b2253dfa54
 # (skills/claude/task.md): the gate lines with the formal start, and the
 # temporary start.
@@ -3337,6 +3394,10 @@ def test_unresolved_executable_directory_uncertainty_keeps_scope(
         if directory_unknown
         else ScanResult(ScanKind.NO_MATCH)
     )
+    if wrapper == ("busybox",):
+        # The scanner refuses the unresolved applet itself before the later
+        # command (#312 review A-R1-002); the hint below still tracks the scope.
+        expected = ScanResult(ScanKind.AMBIGUOUS_CANDIDATE, "UNKNOWN_LAUNCHER")
     for base in (None, "master"):
         assert scan_pr_create(command, expected_base=base) == expected
     assert evaluate_gate(tmp_path, command).block == directory_unknown
