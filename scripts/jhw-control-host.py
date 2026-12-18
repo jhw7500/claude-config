@@ -257,10 +257,11 @@ CONTRACT = {
         "board status",
         "board acquire",
         "board with",
+        "repository register",
     ],
     "credential_policy": "secure-store-only",
     "name": "jhw-control-host",
-    "version": 5,
+    "version": 6,
 }
 
 
@@ -1254,6 +1255,7 @@ def _allowed_invocation(argv: Sequence[str]) -> bool:
     return (
         values == ("unlock",)
         or values == ("preflight",)
+        or _repository_register_invocation(values)
         or values[:2] == ("portfolio", "status")
         or (len(values) >= 2 and values[0] == "board" and values[1] in BOARD_SUBCOMMANDS)
         or (
@@ -1262,6 +1264,30 @@ def _allowed_invocation(argv: Sequence[str]) -> bool:
             and values[1] in TASK_SUBCOMMAND_SET
         )
     )
+
+
+def _repository_register_invocation(argv: Sequence[str]) -> bool:
+    values = tuple(argv)
+    if len(values) not in {8, 10} or values[:2] != ("repository", "register"):
+        return False
+    if values[2] != "--repo-id" or REPO_ID_RE.fullmatch(values[3]) is None:
+        return False
+    if values[4] != "--slug" or GITHUB_SLUG_RE.fullmatch(values[5]) is None:
+        return False
+    if values[6] != "--repo-path":
+        return False
+    repository_path = values[7]
+    try:
+        repository_path_bytes = repository_path.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    if (
+        not repository_path.startswith("/")
+        or "\x00" in repository_path
+        or len(repository_path_bytes) > 4096
+    ):
+        return False
+    return len(values) == 8 or values[8:] == ("--allow-public", "true")
 
 
 def _board_invocation(argv: Sequence[str]) -> bool:
@@ -1286,6 +1312,11 @@ def _task_requires_preflight(argv: Sequence[str]) -> bool:
         and action_positions[0] + 1 < len(values)
         and values[action_positions[0] + 1] == "status"
     )
+
+
+def _requires_preflight(argv: Sequence[str]) -> bool:
+    values = tuple(argv)
+    return _repository_register_invocation(values) or _task_requires_preflight(values)
 
 
 def _control_call(
@@ -1540,6 +1571,33 @@ def _validate_portfolio_result(value: object) -> dict[str, object]:
         "truncated": truncated,
         "total_items": total_items,
         **({"next_page_id": next_page} if next_page is not None else {}),
+    }
+
+
+def _validate_repository_register_result(
+    value: object,
+    *,
+    request: Sequence[str],
+) -> dict[str, object]:
+    result = _exact_object(value, {"repo_id", "slug", "allow_public", "created"})
+    repo_id = _canonical_id(result.get("repo_id"), REPO_ID_RE)
+    slug = _bounded_text(result.get("slug"), maximum=140)
+    allow_public = result.get("allow_public")
+    created = result.get("created")
+    if (
+        GITHUB_SLUG_RE.fullmatch(slug) is None
+        or not isinstance(allow_public, bool)
+        or not isinstance(created, bool)
+        or repo_id != request[3]
+        or slug.casefold() != request[5].casefold()
+        or allow_public != (len(request) == 10)
+    ):
+        raise LauncherError("CONTROL_OUTPUT_INVALID")
+    return {
+        "repo_id": repo_id,
+        "slug": slug,
+        "allow_public": allow_public,
+        "created": created,
     }
 
 
@@ -2068,11 +2126,16 @@ def _validated_control_result(result: CommandResult, command: Sequence[str], *, 
             {"command", "result"},
             {"journal_warning", "registration_record_warning"},
         )
-        expected = " ".join(command[:2]) if command and command[0] in {"portfolio", "task", "board"} else " ".join(command)
+        expected = " ".join(command[:2]) if command and command[0] in {"repository", "portfolio", "task", "board"} else " ".join(command)
         if payload.get("command") != expected:
             raise LauncherError("CONTROL_OUTPUT_INVALID")
         if expected == "preflight":
             projected_result = _validate_preflight_result(payload.get("result"))
+        elif expected == "repository register":
+            projected_result = _validate_repository_register_result(
+                payload.get("result"),
+                request=command,
+            )
         elif expected == "portfolio status":
             projected_result = _validate_portfolio_result(payload.get("result"))
         elif expected in {"task start", "task child-start"}:
@@ -2102,7 +2165,7 @@ def _validated_control_result(result: CommandResult, command: Sequence[str], *, 
         {"error"},
         {"journal_warning", "registration_record_warning"},
     )
-    expected = " ".join(command[:2]) if command and command[0] in {"portfolio", "task", "board"} else " ".join(command)
+    expected = " ".join(command[:2]) if command and command[0] in {"repository", "portfolio", "task", "board"} else " ".join(command)
     validated_error = _validate_error_result(payload.get("error"), request=command)
     output = {
         "error": validated_error,
@@ -2326,7 +2389,7 @@ def run_program(
             *(value for index, value in enumerate(argv) if index and argv[index - 1] == "--repo-path"),
             *(value for value in (child_env.get("SSH_AUTH_SOCK"),) if value),
         )
-        if _task_requires_preflight(argv):
+        if _requires_preflight(argv):
             preflight = _program_result(
                 _control_call(runner, selected_tools, ("preflight",), child_env),
                 command=("preflight",),
