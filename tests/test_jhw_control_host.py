@@ -55,11 +55,12 @@ V4_COMMANDS = [
     "task recover",
     "task assert-owner",
 ]
-V5_COMMANDS = [
+V6_COMMANDS = [
     *V4_COMMANDS,
     "board status",
     "board acquire",
     "board with",
+    "repository register",
 ]
 V4_TASK_SUBCOMMANDS = [
     "start", "child-start", "contract", "completion-ready", "promote",
@@ -82,6 +83,19 @@ V5_BOARD_COMMAND_LINES = [
     '"$HOME/.local/bin/jhw-control-host" board acquire <board-id> <acquire-args>',
     '"$HOME/.local/bin/jhw-control-host" board with <board-id> <lease-args> -- <command> [args...]',
 ]
+REPOSITORY_REGISTER_REQUEST = (
+    "repository", "register",
+    "--repo-id", "repo-meta-cts-wlan",
+    "--slug", "jhw7500/meta-cts-wlan",
+    "--repo-path", "/srv/source/meta-cts-wlan",
+    "--allow-public", "true",
+)
+REPOSITORY_REGISTER_RESULT = {
+    "repo_id": "repo-meta-cts-wlan",
+    "slug": "jhw7500/meta-cts-wlan",
+    "allow_public": True,
+    "created": True,
+}
 V4_PRODUCER_ROLLOUT = (
     "`producer merge → install.sh 재실행 → clean-shell --contract/preflight\n"
     "→ jhw-notion Task skill host-only 전환 → approved real Task migration`"
@@ -246,10 +260,10 @@ def test_executable_startup_ignores_path_and_python_poison(tmp_path: Path) -> No
 
     assert path_result.returncode == 0, path_result.stderr
     assert module_result.returncode == 0, module_result.stderr
-    assert json.loads(path_result.stdout)["version"] == 5
-    assert json.loads(module_result.stdout)["version"] == 5
-    assert json.loads(path_result.stdout)["commands"] == V5_COMMANDS
-    assert json.loads(module_result.stdout)["commands"] == V5_COMMANDS
+    assert json.loads(path_result.stdout)["version"] == 6
+    assert json.loads(module_result.stdout)["version"] == 6
+    assert json.loads(path_result.stdout)["commands"] == V6_COMMANDS
+    assert json.loads(module_result.stdout)["commands"] == V6_COMMANDS
     assert not path_marker.exists()
     assert not module_marker.exists()
 
@@ -273,10 +287,10 @@ def test_contract_needs_no_config_or_provider_and_is_path_free(
     assert result.stderr == b""
     payload = json.loads(result.stdout)
     assert payload == {
-        "commands": V5_COMMANDS,
+        "commands": V6_COMMANDS,
         "credential_policy": "secure-store-only",
         "name": "jhw-control-host",
-        "version": 5,
+        "version": 6,
     }
     assert str(tmp_path).encode() not in result.stdout
     assert b"ambient-must-not-appear" not in result.stdout
@@ -314,6 +328,63 @@ def test_outside_v4_inventory_is_rejected_before_config_or_provider(
     )
 
     assert result.returncode == 2
+    assert json.loads(result.stderr) == {"error": {"code": "INVALID_ARGUMENT"}}
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        REPOSITORY_REGISTER_REQUEST,
+        REPOSITORY_REGISTER_REQUEST[:-2],
+    ],
+)
+def test_repository_register_exact_invocations_are_allowlisted(
+    launcher: ModuleType,
+    argv: tuple[str, ...],
+) -> None:
+    assert launcher._allowed_invocation(argv) is True
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("repository", "register"),
+        (*REPOSITORY_REGISTER_REQUEST[:-2], "--allow-public", "yes"),
+        (*REPOSITORY_REGISTER_REQUEST[:2], "--slug", *REPOSITORY_REGISTER_REQUEST[3:]),
+        (*REPOSITORY_REGISTER_REQUEST[:7], "relative/path", *REPOSITORY_REGISTER_REQUEST[8:]),
+        (*REPOSITORY_REGISTER_REQUEST[:7], "/bad/\udcff/path", *REPOSITORY_REGISTER_REQUEST[8:]),
+        (*REPOSITORY_REGISTER_REQUEST, "--extra", "value"),
+    ],
+)
+def test_repository_register_rejects_noncanonical_invocations(
+    launcher: ModuleType,
+    argv: tuple[str, ...],
+) -> None:
+    assert launcher._allowed_invocation(argv) is False
+
+
+def test_repository_register_non_utf8_path_returns_stable_invalid_argument(
+    launcher: ModuleType,
+    tmp_path: Path,
+) -> None:
+    argv = [
+        *REPOSITORY_REGISTER_REQUEST[:7],
+        "/bad/\udcff/path",
+        *REPOSITORY_REGISTER_REQUEST[8:],
+    ]
+
+    result = launcher.run_program(
+        argv,
+        home=tmp_path / "missing-home",
+        environment={"GH_TOKEN": "ambient-must-not-appear"},
+        uid=os.getuid(),
+        command_runner=lambda *_args, **_kwargs: pytest.fail(
+            "invalid argv must be rejected before providers"
+        ),
+    )
+
+    assert result.returncode == 2
+    assert not result.stdout
     assert json.loads(result.stderr) == {"error": {"code": "INVALID_ARGUMENT"}}
 
 
@@ -581,6 +652,17 @@ class FakeCommandRunner:
             ("portfolio", "status", "--project", "prj-claude-config"): launcher.CommandResult(
                 0,
                 PORTFOLIO_OUTPUT,
+                b"",
+            ),
+            REPOSITORY_REGISTER_REQUEST: launcher.CommandResult(
+                0,
+                json.dumps(
+                    {
+                        "command": "repository register",
+                        "result": REPOSITORY_REGISTER_RESULT,
+                    },
+                    separators=(",", ":"),
+                ).encode() + b"\n",
                 b"",
             ),
             ("task", "start", "--issue", "https://example.test/issues/28"): launcher.CommandResult(
@@ -1789,6 +1871,18 @@ def test_interactive_runner_restores_terminal_state_after_timeout(
             PORTFOLIO_PROJECTED,
         ),
         (
+            list(REPOSITORY_REGISTER_REQUEST),
+            [("preflight",), REPOSITORY_REGISTER_REQUEST],
+            json.dumps(
+                {
+                    "command": "repository register",
+                    "result": REPOSITORY_REGISTER_RESULT,
+                },
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode() + b"\n",
+        ),
+        (
             ["task", "start", "--issue", "https://example.test/issues/28"],
             [("preflight",), ("task", "start", "--issue", "https://example.test/issues/28")],
             json.dumps(
@@ -1888,7 +1982,182 @@ def test_allowed_commands_use_stores_and_forward_safe_result_exactly(
         assert "LD_PRELOAD" not in env
 
 
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda result: result.update({"repo_id": "repo-other"}),
+        lambda result: result.update({"slug": "jhw7500/other"}),
+        lambda result: result.update({"allow_public": False}),
+        lambda result: result.update({"created": "true"}),
+        lambda result: result.update({"repo_path": "/srv/source/meta-cts-wlan"}),
+        lambda result: result.pop("created"),
+    ],
+)
+def test_repository_register_rejects_unbound_or_extra_success_fields(
+    launcher: ModuleType,
+    tmp_path: Path,
+    mutate,
+) -> None:
+    runner = FakeCommandRunner(launcher)
+    malformed = dict(REPOSITORY_REGISTER_RESULT)
+    mutate(malformed)
+    runner.control_results[REPOSITORY_REGISTER_REQUEST] = launcher.CommandResult(
+        0,
+        json.dumps(
+            {"command": "repository register", "result": malformed},
+            separators=(",", ":"),
+        ).encode() + b"\n",
+        b"",
+    )
+
+    result = run_secure(
+        launcher,
+        tmp_path,
+        list(REPOSITORY_REGISTER_REQUEST),
+        runner,
+    )
+
+    assert result.returncode == 78
+    assert not result.stdout
+    assert json.loads(result.stderr)["error"]["code"] in {
+        "CONTROL_OUTPUT_INVALID",
+        "SENSITIVE_OUTPUT_REJECTED",
+    }
+    assert [call["argv"][2:] for call in runner.calls[4:]] == [
+        ("preflight",),
+        REPOSITORY_REGISTER_REQUEST,
+    ]
+
+
+@pytest.mark.parametrize("created", [True, False])
+def test_repository_register_short_checkout_path_does_not_collide_with_slug(
+    launcher: ModuleType,
+    tmp_path: Path,
+    created: bool,
+) -> None:
+    runner = FakeCommandRunner(launcher)
+    command = (
+        "repository", "register",
+        "--repo-id", "repo-meta",
+        "--slug", "owner/meta",
+        "--repo-path", "/m",
+        "--allow-public", "true",
+    )
+    runner.control_results[command] = launcher.CommandResult(
+        0,
+        json.dumps(
+            {
+                "command": "repository register",
+                "result": {
+                    "repo_id": "repo-meta",
+                    "slug": "owner/meta",
+                    "allow_public": True,
+                    "created": created,
+                },
+            },
+            separators=(",", ":"),
+        ).encode() + b"\n",
+        b"",
+    )
+
+    result = run_secure(launcher, tmp_path, list(command), runner)
+
+    assert result.returncode == 0
+    assert json.loads(result.stdout)["result"]["created"] is created
+    assert result.stderr == b""
+
+
+def test_repository_register_still_rejects_exact_checkout_path_in_result(
+    launcher: ModuleType,
+    tmp_path: Path,
+) -> None:
+    runner = FakeCommandRunner(launcher)
+    command = (
+        "repository", "register",
+        "--repo-id", "repo-meta",
+        "--slug", "owner/meta",
+        "--repo-path", "/m",
+        "--allow-public", "true",
+    )
+    payload = {
+        "command": "repository register",
+        "result": {
+            "repo_id": "repo-meta",
+            "slug": "owner/meta",
+            "allow_public": True,
+            "created": True,
+            "detail": "registration leaked /m after mutation",
+        },
+    }
+    runner.control_results[command] = launcher.CommandResult(
+        0,
+        json.dumps(payload, separators=(",", ":")).encode() + b"\n",
+        b"",
+    )
+
+    result = run_secure(
+        launcher,
+        tmp_path,
+        list(command),
+        runner,
+    )
+
+    assert result.returncode == 78
+    assert json.loads(result.stderr) == {
+        "error": {"code": "SENSITIVE_OUTPUT_REJECTED"},
+    }
+
+
+@pytest.mark.parametrize("canary_source", ["credential", "config"])
+def test_repository_register_bound_slug_does_not_hide_strict_canary(
+    launcher: ModuleType,
+    canary_source: str,
+) -> None:
+    command = (
+        "repository", "register",
+        "--repo-id", "repo-meta",
+        "--slug", "owner/meta",
+        "--repo-path", "/m",
+        "--allow-public", "true",
+    )
+    result = launcher.CommandResult(
+        0,
+        json.dumps(
+            {
+                "command": "repository register",
+                "result": {
+                    "repo_id": "repo-meta",
+                    "slug": "owner/meta",
+                    "allow_public": True,
+                    "created": True,
+                },
+            },
+            separators=(",", ":"),
+        ).encode() + b"\n",
+        b"",
+    )
+
+    projected = launcher._program_result(
+        result,
+        command=command,
+        credentials=launcher.Credentials(
+            project=("owner/meta" if canary_source == "credential" else "project-token"),
+            repository="repository-token",
+            notion="notion-token",
+        ),
+        protected_paths=(("owner/meta",) if canary_source == "config" else ("/config",)),
+        build_host="build-host",
+        trusted_checkout_path="/m",
+    )
+
+    assert projected.returncode == 78
+    assert json.loads(projected.stderr) == {
+        "error": {"code": "SENSITIVE_OUTPUT_REJECTED"},
+    }
+
+
 @pytest.mark.parametrize("argv", [
+    list(REPOSITORY_REGISTER_REQUEST),
     ["task", "start"],
     ["task", "child-start"],
     ["task", "contract"],
@@ -4257,11 +4526,11 @@ def _readme_inline_code_spans(markdown: str) -> list[str]:
     return spans
 
 
-def _assert_readme_v5_contract_boundaries(readme: str) -> None:
-    outer_start = "<!-- jhw-control-host-v5-operator-contract:start -->"
-    outer_end = "<!-- jhw-control-host-v5-operator-contract:end -->"
-    inventory_start = "<!-- jhw-control-host-v5-contract:start -->"
-    inventory_end = "<!-- jhw-control-host-v5-contract:end -->"
+def _assert_readme_v6_contract_boundaries(readme: str) -> None:
+    outer_start = "<!-- jhw-control-host-v6-operator-contract:start -->"
+    outer_end = "<!-- jhw-control-host-v6-operator-contract:end -->"
+    inventory_start = "<!-- jhw-control-host-v6-contract:start -->"
+    inventory_end = "<!-- jhw-control-host-v6-contract:end -->"
 
     assert readme.count(outer_start) == 1
     assert readme.count(outer_end) == 1
@@ -4283,7 +4552,7 @@ def _assert_readme_v5_contract_boundaries(readme: str) -> None:
     lines = [line for line in inventory.splitlines() if line]
     assert len(lines) == 9
     assert lines[:2] == [
-        "| Inventory | Exact v5 values |",
+        "| Inventory | Exact v6 values |",
         "| --- | --- |",
     ]
     rows = {}
@@ -4301,10 +4570,11 @@ def _assert_readme_v5_contract_boundaries(readme: str) -> None:
         "downstream errors",
     }
     command_families = re.findall(r"`([^`]+)`", rows["launcher command families"])
-    assert command_families == V5_COMMANDS
+    assert command_families == V6_COMMANDS
     assert re.findall(r"`([^`]+)`", rows["hidden preflight mutations"]) == [
         "task start", "task child-start", "task contract", "task completion-ready",
         "task promote", "task finish", "task recover --action force-end|takeover|cleanup",
+        "repository register",
     ]
     assert re.findall(r"`([^`]+)`", rows["read-only without hidden preflight"]) == [
         "task status", "task handoff", "task assert-owner", "task recover --action status", "board status",
@@ -4331,13 +4601,14 @@ def _assert_readme_v5_contract_boundaries(readme: str) -> None:
     )
     documented_command_families = set(re.findall(
         r"(?<![A-Za-z0-9_-])(?:jhw-control-host[\"`]?\s+)?"
-        r"(unlock|preflight|portfolio\s+[a-z][a-z-]*|task\s+[a-z][a-z-]*|board\s+(?:status|acquire|with))"
+        r"(unlock|preflight|portfolio\s+[a-z][a-z-]*|task\s+[a-z][a-z-]*|board\s+(?:status|acquire|with)|repository\s+register)"
         r"(?![A-Za-z0-9_-])",
         operator_prose,
     ))
-    assert documented_command_families == set(V5_COMMANDS)
+    assert documented_command_families == set(V6_COMMANDS)
 
     expected_identifier_tokens = {
+        "allow_public",
         "branch",
         "board_id",
         "claim_id",
@@ -4345,9 +4616,12 @@ def _assert_readme_v5_contract_boundaries(readme: str) -> None:
         "conflicting_board",
         "conflicting_claim",
         "exit_code",
+        "created",
         "gh",
         "host",
         "keyring",
+        "repo_id",
+        "slug",
         "retained_claim",
         "retained_task",
         "task_id",
@@ -4380,13 +4654,13 @@ def _assert_readme_v5_contract_boundaries(readme: str) -> None:
 
 
 def _add_to_v5_contract_section(readme: str, addition: str) -> str:
-    marker = "<!-- jhw-control-host-v5-contract:end -->"
+    marker = "<!-- jhw-control-host-v6-contract:end -->"
     assert readme.count(marker) == 1
     return readme.replace(marker, f"{addition}\n{marker}", 1)
 
 
 def _add_after_v5_contract_inventory(readme: str, addition: str) -> str:
-    marker = "<!-- jhw-control-host-v5-contract:end -->"
+    marker = "<!-- jhw-control-host-v6-contract:end -->"
     assert readme.count(marker) == 1
     return readme.replace(marker, f"{marker}\n{addition}", 1)
 
@@ -4409,7 +4683,7 @@ def test_readme_documents_secure_store_only_provision_and_no_migration() -> None
         "현재 UID",
         "0500",
         "--contract",
-        "contract v5",
+        "contract v6",
         "preflight",
         "portfolio status",
         "task start",
@@ -4436,21 +4710,21 @@ def test_readme_documents_secure_store_only_provision_and_no_migration() -> None
     assert "host는 command별\ncode allowlist나 code-to-exit 표를 복제하지 않습니다" in readme
     assert V4_PRODUCER_ROLLOUT in readme
     assert V4_COORDINATE_POLICY in readme
-    _assert_readme_v5_contract_boundaries(readme)
+    _assert_readme_v6_contract_boundaries(readme)
 
     extra_command = _add_to_v5_contract_section(
         readme,
         "`jhw-control-host task cancel --task <tsk-id>`",
     )
     with pytest.raises(AssertionError):
-        _assert_readme_v5_contract_boundaries(extra_command)
+        _assert_readme_v6_contract_boundaries(extra_command)
 
     extra_conditional_field = _add_to_v5_contract_section(
         readme,
         "abandoned 결과에는 `release_note`도 반환할 수 있다.",
     )
     with pytest.raises(AssertionError):
-        _assert_readme_v5_contract_boundaries(extra_conditional_field)
+        _assert_readme_v6_contract_boundaries(extra_conditional_field)
 
 
 @pytest.mark.parametrize(
@@ -4479,7 +4753,7 @@ def test_readme_documents_v5_contract_boundaries_rejects_outside_inventory_bypas
 
     assert mutated != readme
     with pytest.raises(AssertionError):
-        _assert_readme_v5_contract_boundaries(mutated)
+        _assert_readme_v6_contract_boundaries(mutated)
 
 
 def _recovery_guard_fixture() -> dict[str, object]:

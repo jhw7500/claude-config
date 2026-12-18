@@ -178,26 +178,26 @@ Claude의 codex-companion Bash 호출은 이번 변경에서 별도 위임 태�
 
 ## Project Control Task launcher
 
-<!-- jhw-control-host-v5-operator-contract:start -->
+<!-- jhw-control-host-v6-operator-contract:start -->
 `jhw-control-host`는 clean shell에서 Project Control 호출에 필요한 non-secret 좌표와 세 credential을
 parent shell에 남기지 않고 child `jhw-control`에만 주입하는 **secure-store-only** launcher입니다.
-contract v5는 아래 16개 command family만 공개합니다. lifecycle mutation은 hidden preflight 뒤에만
+contract v6는 아래 17개 command family만 공개합니다. lifecycle mutation은 hidden preflight 뒤에만
 실행하고, 읽기 전용 진단은 preflight 장애 중에도 secure launcher 경계 안에서 실행합니다. Board
 command는 credential provider와 hidden preflight를 거치지 않는 별도 config-only 경계를 사용합니다.
 
-### v5 contract inventory
+### v6 contract inventory
 
-<!-- jhw-control-host-v5-contract:start -->
-| Inventory | Exact v5 values |
+<!-- jhw-control-host-v6-contract:start -->
+| Inventory | Exact v6 values |
 | --- | --- |
-| launcher command families | `unlock`, `preflight`, `portfolio status`, `task start`, `task child-start`, `task contract`, `task completion-ready`, `task promote`, `task status`, `task handoff`, `task finish`, `task recover`, `task assert-owner`, `board status`, `board acquire`, `board with` |
-| hidden preflight mutations | `task start`, `task child-start`, `task contract`, `task completion-ready`, `task promote`, `task finish`, `task recover --action force-end|takeover|cleanup` |
+| launcher command families | `unlock`, `preflight`, `portfolio status`, `task start`, `task child-start`, `task contract`, `task completion-ready`, `task promote`, `task status`, `task handoff`, `task finish`, `task recover`, `task assert-owner`, `board status`, `board acquire`, `board with`, `repository register` |
+| hidden preflight mutations | `task start`, `task child-start`, `task contract`, `task completion-ready`, `task promote`, `task finish`, `task recover --action force-end|takeover|cleanup`, `repository register` |
 | read-only without hidden preflight | `task status`, `task handoff`, `task assert-owner`, `task recover --action status`, `board status` |
 | credential-free board execution | `board status`, `board acquire`, `board with` |
 | compatibility projections | `task start`, `task finish`, `task child-start` |
 | generic Task results | canonical JSON object pass-through after common security validation |
 | downstream errors | code `[A-Z][A-Z0-9_]{1,63}`, optional reason `[a-z][a-z0-9_]{0,63}`, exit `1|2|4|75|78` |
-<!-- jhw-control-host-v5-contract:end -->
+<!-- jhw-control-host-v6-contract:end -->
 
 지원 범위는 Linux Secret Service(DBus session), `/usr/bin/python3`의 system `keyring`·`SecretStorage`,
 그리고 `auth status --show-token --json hosts`와 secure credential store를 지원하는 GitHub CLI입니다.
@@ -228,6 +228,13 @@ Secret Service, GitHub CLI, Project token, Repository token, Notion credential�
 전달하지 않습니다. `board status`와 `board acquire`는 bounded canonical JSON만 반환합니다. `board with`는
 lease를 잡은 뒤 실행하는 operator command의 stdio를 그대로 연결하고 종료 코드와 termination signal을
 보존합니다.
+
+`repository register`는 고정 순서의 `--repo-id`, `--slug`, `--repo-path`와 optional exact
+`--allow-public true`만 받습니다. launcher는 hidden preflight를 통과한 뒤 요청을 trusted
+`jhw-control`에 전달하고, 성공 출력의 `repo_id`, `slug`, `allow_public`을 요청 좌표에 묶어 검증한 뒤
+`created`와 함께 네 필드만 반환합니다. checkout root·단일 origin fetch/push URL 검증, ordinary Git
+child의 credential 제거, Registry 생성·재등록 상태 전이는 `jhw-control`의 경계이며 launcher가
+중복 구현하거나 영속 결과를 추론하지 않습니다. launcher 출력에는 checkout path를 반환하지 않습니다.
 
 ```bash
 /usr/bin/python3 -I -m keyring --keyring-backend keyring.backends.SecretService.Keyring set jhw-control GH_PROJECT_TOKEN
@@ -272,6 +279,7 @@ credential 조회 전에 같은 기준으로 검사하고, 검색 디렉터리 �
 "$HOME/.local/bin/jhw-control-host" board status [<board-id>]
 "$HOME/.local/bin/jhw-control-host" board acquire <board-id> <acquire-args>
 "$HOME/.local/bin/jhw-control-host" board with <board-id> <lease-args> -- <command> [args...]
+"$HOME/.local/bin/jhw-control-host" repository register --repo-id <repo-id> --slug <owner/name> --repo-path <absolute-checkout-root> [--allow-public true]
 ```
 
 재부팅 뒤에는 canonical owner가 준비된 후 interactive terminal에서 unlock을 한 번 허용합니다. 이어서
@@ -313,7 +321,7 @@ producer rollout 순서는 `producer merge → install.sh 재실행 → clean-sh
 #68 stability gate는 `canonical owner 확인 → 필요 시 1회 interactive unlock → clean contract/preflight
 → tmux clean preflight → consumer 전환` 순서로 위 rollout 사이에 적용합니다. credential migration은
 없으며 rollback도 이전 검증 launcher의 atomic 재설치와 같은 unlock/preflight 검증만 수행합니다.
-<!-- jhw-control-host-v5-operator-contract:end -->
+<!-- jhw-control-host-v6-operator-contract:end -->
 
 ## MCP 등록 (opt-in)
 

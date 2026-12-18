@@ -257,10 +257,11 @@ CONTRACT = {
         "board status",
         "board acquire",
         "board with",
+        "repository register",
     ],
     "credential_policy": "secure-store-only",
     "name": "jhw-control-host",
-    "version": 5,
+    "version": 6,
 }
 
 
@@ -1254,6 +1255,7 @@ def _allowed_invocation(argv: Sequence[str]) -> bool:
     return (
         values == ("unlock",)
         or values == ("preflight",)
+        or _repository_register_invocation(values)
         or values[:2] == ("portfolio", "status")
         or (len(values) >= 2 and values[0] == "board" and values[1] in BOARD_SUBCOMMANDS)
         or (
@@ -1262,6 +1264,30 @@ def _allowed_invocation(argv: Sequence[str]) -> bool:
             and values[1] in TASK_SUBCOMMAND_SET
         )
     )
+
+
+def _repository_register_invocation(argv: Sequence[str]) -> bool:
+    values = tuple(argv)
+    if len(values) not in {8, 10} or values[:2] != ("repository", "register"):
+        return False
+    if values[2] != "--repo-id" or REPO_ID_RE.fullmatch(values[3]) is None:
+        return False
+    if values[4] != "--slug" or GITHUB_SLUG_RE.fullmatch(values[5]) is None:
+        return False
+    if values[6] != "--repo-path":
+        return False
+    repository_path = values[7]
+    try:
+        repository_path_bytes = repository_path.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    if (
+        not repository_path.startswith("/")
+        or "\x00" in repository_path
+        or len(repository_path_bytes) > 4096
+    ):
+        return False
+    return len(values) == 8 or values[8:] == ("--allow-public", "true")
 
 
 def _board_invocation(argv: Sequence[str]) -> bool:
@@ -1286,6 +1312,11 @@ def _task_requires_preflight(argv: Sequence[str]) -> bool:
         and action_positions[0] + 1 < len(values)
         and values[action_positions[0] + 1] == "status"
     )
+
+
+def _requires_preflight(argv: Sequence[str]) -> bool:
+    values = tuple(argv)
+    return _repository_register_invocation(values) or _task_requires_preflight(values)
 
 
 def _control_call(
@@ -1540,6 +1571,33 @@ def _validate_portfolio_result(value: object) -> dict[str, object]:
         "truncated": truncated,
         "total_items": total_items,
         **({"next_page_id": next_page} if next_page is not None else {}),
+    }
+
+
+def _validate_repository_register_result(
+    value: object,
+    *,
+    request: Sequence[str],
+) -> dict[str, object]:
+    result = _exact_object(value, {"repo_id", "slug", "allow_public", "created"})
+    repo_id = _canonical_id(result.get("repo_id"), REPO_ID_RE)
+    slug = _bounded_text(result.get("slug"), maximum=140)
+    allow_public = result.get("allow_public")
+    created = result.get("created")
+    if (
+        GITHUB_SLUG_RE.fullmatch(slug) is None
+        or not isinstance(allow_public, bool)
+        or not isinstance(created, bool)
+        or repo_id != request[3]
+        or slug.casefold() != request[5].casefold()
+        or allow_public != (len(request) == 10)
+    ):
+        raise LauncherError("CONTROL_OUTPUT_INVALID")
+    return {
+        "repo_id": repo_id,
+        "slug": slug,
+        "allow_public": allow_public,
+        "created": created,
     }
 
 
@@ -2068,11 +2126,16 @@ def _validated_control_result(result: CommandResult, command: Sequence[str], *, 
             {"command", "result"},
             {"journal_warning", "registration_record_warning"},
         )
-        expected = " ".join(command[:2]) if command and command[0] in {"portfolio", "task", "board"} else " ".join(command)
+        expected = " ".join(command[:2]) if command and command[0] in {"repository", "portfolio", "task", "board"} else " ".join(command)
         if payload.get("command") != expected:
             raise LauncherError("CONTROL_OUTPUT_INVALID")
         if expected == "preflight":
             projected_result = _validate_preflight_result(payload.get("result"))
+        elif expected == "repository register":
+            projected_result = _validate_repository_register_result(
+                payload.get("result"),
+                request=command,
+            )
         elif expected == "portfolio status":
             projected_result = _validate_portfolio_result(payload.get("result"))
         elif expected in {"task start", "task child-start"}:
@@ -2102,7 +2165,7 @@ def _validated_control_result(result: CommandResult, command: Sequence[str], *, 
         {"error"},
         {"journal_warning", "registration_record_warning"},
     )
-    expected = " ".join(command[:2]) if command and command[0] in {"portfolio", "task", "board"} else " ".join(command)
+    expected = " ".join(command[:2]) if command and command[0] in {"repository", "portfolio", "task", "board"} else " ".join(command)
     validated_error = _validate_error_result(payload.get("error"), request=command)
     output = {
         "error": validated_error,
@@ -2118,90 +2181,140 @@ def _program_result(
     credentials: Credentials | None,
     protected_paths: Sequence[Path | str],
     build_host: str,
+    trusted_checkout_path: Path | str | None = None,
 ) -> ProgramResult:
-    canaries = [] if credentials is None else [credentials.project, credentials.repository, credentials.notion]
-    canaries.extend(os.fspath(path) for path in protected_paths)
-    byte_canaries: set[bytes] = set()
-    hex_canaries: set[bytes] = set()
-    percent_canaries: set[bytes] = set()
+    credential_values = (
+        []
+        if credentials is None
+        else [credentials.project, credentials.repository, credentials.notion]
+    )
+    path_values = [os.fspath(path) for path in protected_paths]
 
     def uppercase_percent_escapes(value: bytes) -> bytes:
         return re.sub(rb"%[0-9A-Fa-f]{2}", lambda match: match.group(0).upper(), value)
 
-    for canary in canaries:
-        if not canary:
-            continue
-        raw = canary.encode("utf-8")
-        standard_base64 = base64.b64encode(raw)
-        urlsafe_base64 = base64.urlsafe_b64encode(raw)
-        full_percent_upper = b"".join(f"%{byte:02X}".encode("ascii") for byte in raw)
-        quoted = quote_from_bytes(raw, safe="").encode("ascii")
-        quoted_plus = quote_plus(raw, safe="").encode("ascii")
+    def encoded_canaries(values: Sequence[str]) -> tuple[set[bytes], set[bytes], set[bytes]]:
+        encoded: set[bytes] = set()
+        hexadecimal: set[bytes] = set()
+        percent: set[bytes] = set()
+        for canary in values:
+            if not canary:
+                continue
+            raw = canary.encode("utf-8")
+            standard_base64 = base64.b64encode(raw)
+            urlsafe_base64 = base64.urlsafe_b64encode(raw)
+            full_percent_upper = b"".join(f"%{byte:02X}".encode("ascii") for byte in raw)
+            quoted = quote_from_bytes(raw, safe="").encode("ascii")
+            quoted_plus = quote_plus(raw, safe="").encode("ascii")
 
-        def lowercase_percent_escapes(value: bytes) -> bytes:
-            return re.sub(rb"%[0-9A-Fa-f]{2}", lambda match: match.group(0).lower(), value)
+            def lowercase_percent_escapes(value: bytes) -> bytes:
+                return re.sub(rb"%[0-9A-Fa-f]{2}", lambda match: match.group(0).lower(), value)
 
-        byte_canaries.update(
-            {
-                raw,
-                standard_base64,
-                standard_base64.rstrip(b"="),
-                urlsafe_base64,
-                urlsafe_base64.rstrip(b"="),
-                raw.hex().encode("ascii"),
-                raw.hex().upper().encode("ascii"),
-                full_percent_upper,
-                full_percent_upper.lower(),
-                quoted,
-                lowercase_percent_escapes(quoted),
-                quoted_plus,
-                lowercase_percent_escapes(quoted_plus),
-            }
-        )
-        hex_canaries.add(raw.hex().encode("ascii"))
-        percent_canaries.update(
-            {
-                full_percent_upper,
-                uppercase_percent_escapes(quoted),
-                uppercase_percent_escapes(quoted_plus),
-            }
-        )
-    byte_canaries.discard(b"")
-    hex_canaries.discard(b"")
-    percent_canaries.discard(b"")
-    surfaces = (result.stdout, result.stderr, result.stdout + result.stderr, result.stderr + result.stdout)
-    decoded_strings: list[bytes] = []
+            encoded.update(
+                {
+                    raw,
+                    standard_base64,
+                    standard_base64.rstrip(b"="),
+                    urlsafe_base64,
+                    urlsafe_base64.rstrip(b"="),
+                    raw.hex().encode("ascii"),
+                    raw.hex().upper().encode("ascii"),
+                    full_percent_upper,
+                    full_percent_upper.lower(),
+                    quoted,
+                    lowercase_percent_escapes(quoted),
+                    quoted_plus,
+                    lowercase_percent_escapes(quoted_plus),
+                }
+            )
+            hexadecimal.add(raw.hex().encode("ascii"))
+            percent.update(
+                {
+                    full_percent_upper,
+                    uppercase_percent_escapes(quoted),
+                    uppercase_percent_escapes(quoted_plus),
+                }
+            )
+        for collection in (encoded, hexadecimal, percent):
+            collection.discard(b"")
+        return encoded, hexadecimal, percent
 
-    def collect_strings(value: object) -> None:
-        if isinstance(value, str):
-            # Preserve valid neighboring text around escaped lone surrogates;
-            # otherwise a JSON-escaped secret in the same string is invisible
-            # to the raw-byte scan.
-            decoded_strings.append(value.encode("utf-8", errors="surrogatepass"))
-        elif isinstance(value, list):
-            for item in value:
-                collect_strings(item)
-        elif isinstance(value, dict):
-            for key, item in value.items():
-                collect_strings(key)
-                collect_strings(item)
-
-    for stream in (result.stdout, result.stderr):
+    strict_canaries = encoded_canaries((*credential_values, *path_values))
+    checkout_canaries = encoded_canaries(
+        [] if trusted_checkout_path is None else [os.fspath(trusted_checkout_path)]
+    )
+    validated_success: ProgramResult | None = None
+    scanned_stdout = result.stdout
+    if tuple(command[:2]) == ("repository", "register") and result.returncode == 0:
         try:
-            collect_strings(json.loads(stream.decode("utf-8")))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            pass
-    scanned_surfaces = (*surfaces, *decoded_strings)
-    compact_surfaces = tuple(b"".join(surface.split()) for surface in scanned_surfaces)
-    all_surfaces = (*scanned_surfaces, *compact_surfaces)
-    percent_surfaces = tuple(uppercase_percent_escapes(surface) for surface in all_surfaces)
-    lowercase_surfaces = tuple(surface.lower() for surface in all_surfaces)
+            validated_success = _validated_control_result(
+                result,
+                command,
+                build_host=build_host,
+            )
+            payload = json.loads(result.stdout.decode("utf-8"))
+            payload["result"]["slug"] = ""
+            scanned_stdout = _json_bytes(payload)
+        except (KeyError, TypeError, UnicodeDecodeError, json.JSONDecodeError, LauncherError):
+            validated_success = None
+            scanned_stdout = result.stdout
+
+    def output_surfaces(stdout: bytes) -> tuple[tuple[bytes, ...], tuple[bytes, ...], tuple[bytes, ...]]:
+        surfaces = (stdout, result.stderr, stdout + result.stderr, result.stderr + stdout)
+        decoded_strings: list[bytes] = []
+
+        def collect_strings(value: object) -> None:
+            if isinstance(value, str):
+                # Preserve valid neighboring text around escaped lone surrogates;
+                # otherwise a JSON-escaped secret in the same string is invisible
+                # to the raw-byte scan.
+                decoded_strings.append(value.encode("utf-8", errors="surrogatepass"))
+            elif isinstance(value, list):
+                for item in value:
+                    collect_strings(item)
+            elif isinstance(value, dict):
+                for key, item in value.items():
+                    collect_strings(key)
+                    collect_strings(item)
+
+        for stream in (stdout, result.stderr):
+            try:
+                collect_strings(json.loads(stream.decode("utf-8")))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                pass
+        scanned = (*surfaces, *decoded_strings)
+        compact = tuple(b"".join(surface.split()) for surface in scanned)
+        plain = (*scanned, *compact)
+        return (
+            plain,
+            tuple(surface.lower() for surface in plain),
+            tuple(uppercase_percent_escapes(surface) for surface in plain),
+        )
+
+    def contains_canary(
+        canary_sets: tuple[set[bytes], set[bytes], set[bytes]],
+        surfaces: tuple[tuple[bytes, ...], tuple[bytes, ...], tuple[bytes, ...]],
+    ) -> bool:
+        return any(
+            canary in surface
+            for canaries, candidates in zip(canary_sets, surfaces, strict=True)
+            for canary in canaries
+            for surface in candidates
+        )
+
+    original_surfaces = output_surfaces(result.stdout)
+    scanned_surfaces = (
+        original_surfaces
+        if validated_success is None
+        else output_surfaces(scanned_stdout)
+    )
     if (
-        any(canary in surface for canary in byte_canaries for surface in all_surfaces)
-        or any(canary in surface for canary in hex_canaries for surface in lowercase_surfaces)
-        or any(canary in surface for canary in percent_canaries for surface in percent_surfaces)
+        contains_canary(strict_canaries, original_surfaces)
+        or contains_canary(checkout_canaries, scanned_surfaces)
     ):
         return _error_result(LauncherError("SENSITIVE_OUTPUT_REJECTED"))
+    if validated_success is not None:
+        return validated_success
     try:
         return _validated_control_result(result, command, build_host=build_host)
     except LauncherError:
@@ -2316,17 +2429,21 @@ def run_program(
             credentials,
             uid=selected_uid,
         )
-        protected_paths: tuple[Path | str, ...] = (
+        requested_checkout_paths = tuple(
+            value for index, value in enumerate(argv)
+            if index and argv[index - 1] == "--repo-path"
+        )
+        base_protected_paths: tuple[Path | str, ...] = (
             config_path,
             selected_home / ".config" / "gh",
             selected_home / ".local" / "share" / "keyrings",
             config["JHW_REGISTRY_DIR"],
             config["JHW_WORKTREE_ROOT"],
             config["JHW_CONTROL_STATE_DIR"],
-            *(value for index, value in enumerate(argv) if index and argv[index - 1] == "--repo-path"),
             *(value for value in (child_env.get("SSH_AUTH_SOCK"),) if value),
         )
-        if _task_requires_preflight(argv):
+        protected_paths = (*base_protected_paths, *requested_checkout_paths)
+        if _requires_preflight(argv):
             preflight = _program_result(
                 _control_call(runner, selected_tools, ("preflight",), child_env),
                 command=("preflight",),
@@ -2336,12 +2453,23 @@ def run_program(
             )
             if preflight.returncode != 0:
                 return preflight
+        trusted_checkout_path = (
+            requested_checkout_paths[0]
+            if tuple(argv[:2]) == ("repository", "register")
+            and len(requested_checkout_paths) == 1
+            else None
+        )
         return _program_result(
             _control_call(runner, selected_tools, tuple(argv), child_env),
             command=tuple(argv),
             credentials=credentials,
-            protected_paths=protected_paths,
+            protected_paths=(
+                base_protected_paths
+                if trusted_checkout_path is not None
+                else protected_paths
+            ),
             build_host=config["JHW_BUILD_HOST"],
+            trusted_checkout_path=trusted_checkout_path,
         )
     except KeyboardInterrupt:
         return _error_result(LauncherError("COMMAND_ABORTED"))
