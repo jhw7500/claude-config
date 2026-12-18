@@ -1,7 +1,7 @@
 # 전역 지침 근거·이력 아카이브
 `claude-md/global-guidance.md`는 매 세션 컨텍스트에 로드된다. 행동 규칙이 아닌 근거·이력·세부 참조 값은
 토큰 비용을 줄이려고 이 파일로 원문 그대로 옮겼다(2026-10-20). 이 파일은 세션에 로드되지 않으며,
-규칙 자체의 정본은 언제나 `global-guidance.md`다.
+규칙 자체의 정본은 `global-guidance.md`와, 거기서 분리한 `claude-md/guidance/*.md`다.
 
 ## tribunal 심사 단위 축소 (전역) — 2번 항목의 근거
 

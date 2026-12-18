@@ -236,44 +236,13 @@ When writing a design note for "Validate the approach before implementing", the 
 
 ## Positive control before reporting a negative result — 음성 결과 보고 전 양성 대조 (전역)
 
-**Trigger**: when about to report a **negative result** obtained with instrumentation you built — "not reproduced", "no difference", "0 hits", "no impact", "no problem" (재현 안 됨 / 차이 없음 / 0건 / 영향 없음 / 문제 없음).
-
-1. **First show that the instrumentation can catch a positive.** Make one known-positive input and confirm the same script turns red. If you cannot make one, write "detection ability unconfirmed" (검출 능력 미확인) **on the same line as the result**. A negative result without a positive control is silence, not a finding.
-2. **Print the premise variables in the same output as the verdict.** Print whether what you meant to change actually changed — pid, mtime, register readback, config readback — next to the result. A negative result without its premise printed is indistinguishable from "the target never moved".
-3. **Before using a count or an absence as evidence, confirm the matcher catches a real instance.** If `grep -c` returned 0, first check that the pattern catches one known instance. If the vocabulary does not match the target, 0 is meaningless, not absence.
-4. **Validate the measurement before building an explanation.** When a result appears, an interpretation comes to mind first, but plausibility is no substitute for verification. First answer "what would have to be true for this number to be meaningless?".
-5. **Do not downgrade already-established evidence because it does not fit the hypothesis.** If you reproduced the phenomenon under controlled conditions, that is a reproduction. Not seeing it on the path you assumed is a reason to fix the assumption, not to shave the evidence.
-
-**Not applicable**: immediately checkable results of a single command; the user asserted the absence and only asked for execution.
-
-The canonical version of the same contract is `skills/superpowers-extras/SKILL.md`. If the two disagree, follow that file.
+When about to report a **negative result** obtained with instrumentation you built — "not reproduced", "no difference", "0 hits", "no impact", "no problem" (재현 안 됨 / 차이 없음 / 0건 / 영향 없음 / 문제 없음) — read `~/.claude/guidance/positive-control.md` first. Core: show that the same instrumentation turns red on one known-positive input, or write "detection ability unconfirmed" (검출 능력 미확인) on the same line as the result; print the premise variables next to the verdict.
 
 ---
 
 ## Automatic notification for external async work — 외부 비동기 작업 자동 알림 (필수 규칙)
 
-**External async work** such as GitHub Actions, gh workflows and internal CI is not caught automatically by Claude Code's `task-notification`.
-
-**Required action**:
-The moment you promise the user "I'll let you know / report / monitor when it is done" (끝나면 알려드릴게요/보고드릴게요/모니터링할게요), you **must run** one of the following — promising and then sitting idle is a violation:
-
-1. **Run `gh run watch <run-id> --exit-status` in the background**
-   ```bash
-   nohup gh run watch <RUN_ID> --exit-status > /tmp/watch.log 2>&1 &
-   ```
-   - This is a BG process you launched → a task-notification fires automatically when the workflow ends
-   - On the turn that receives the notification, check the result immediately and report to the user
-2. **A one-off schedule with the `/schedule` skill** (at a specific time or after N minutes)
-   - A separate Claude session runs at the scheduled time → checks the result and notifies
-3. **For local scripts, run them via Bash with `run_in_background=true`**
-   - A task-notification fires automatically on exit (a mechanism that already works well)
-
-**Forbidden**: using only ScheduleWakeup and stopping there — outside `/loop` it is absorbed by user messages and neutralized. It is not a reliable notification.
-
-**Self-check (right before ending the response)**:
-- Did I promise "I'll report the result / monitor it" (결과 알려드릴게요/모니터링할게요)?
-- Does this response include one of the automation calls 1/2/3 above?
-- If there is a promise without an automation call, **do not end the response**.
+The moment you promise the user to report when external async work (GitHub Actions, gh workflows, internal CI) finishes (끝나면 알려드릴게요/보고드릴게요/모니터링할게요), read `~/.claude/guidance/external-async-notification.md` and make one of its automation calls in the same response — a background `gh run watch <run-id> --exit-status`, a one-off `/schedule`, or a Bash `run_in_background=true` job. A promise without one is a violation; ScheduleWakeup alone is not a reliable notification.
 
 ---
 
@@ -291,27 +260,7 @@ Giving the `Agent` tool a **`name` launches it in mailbox mode**. That mode emit
 
 ## Reflect BG completion notifications — BG 완료 알림 자동 반영 (수동 호출 규칙)
 
-The `<task-notification>` system-reminder that Claude Code delivers when a Bash `run_in_background=true` job completes cannot be caught by hooks (it is not persisted in the transcript). So, on receipt, reflect it into the HUD state immediately with this script:
-
-```bash
-python3 ~/.claude/scripts/bg-hud-complete.py <tool_use_id> <status>
-```
-
-- `<tool_use_id>`: the notification's `<tool-use-id>` value (e.g. `toolu_01AF...`)
-- `<status>`: the `<status>` value — `completed` or `failed`
-- The script finds the current `.omc/state/sessions/*/hud-state.json` automatically and marks it.
-
-### When to call
-- On **the same turn** that receives the `<task-notification>` (without a separate user request).
-- If you are in the middle of other work, handle it with a parallel Bash call so the main flow is not interrupted.
-
-### How to report
-- On success, one sentence or folded naturally into the ongoing response ("BG `<id 끝 4자>` 완료 반영").
-- On failure (`exit 2`), skip silently — it was already handled as stale, or the state was not updated yet.
-
-### Scope
-- Bash BG only (Agent BG is handled immediately by the SubagentStop hook).
-- If one notification carries several tags, call once per tag.
+On the same turn that receives a `<task-notification>` for a Bash `run_in_background=true` job, read `~/.claude/guidance/bg-completion-notification.md` and reflect it into the HUD state with `python3 ~/.claude/scripts/bg-hud-complete.py <tool_use_id> <status>`, once per tag. Agent BG is handled by the SubagentStop hook.
 
 ---
 
