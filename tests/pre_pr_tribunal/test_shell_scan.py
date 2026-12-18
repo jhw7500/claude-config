@@ -1547,6 +1547,112 @@ def test_issue_312_commands_that_can_still_form_pr_create(command, reason):
         assert (result.kind, result.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, reason), (base, result)
 
 
+# Issue #317: bash replaces an unquoted tilde prefix with a value the command
+# can set: `~` with $HOME, `~-` with $OLDPWD, `~+` with $PWD and `~user` with a
+# home directory, at the start of a word and after the `=` or a `:` of an
+# assignment-shaped word. The result is one word that is neither split nor
+# globbed, so it may be gh, pr, create or an option.
+@pytest.mark.parametrize(
+    ("command", "reason"),
+    [
+        pytest.param(
+            "OLDPWD=/usr/bin/gh; ~- pr create --base master",
+            "DYNAMIC_PR_ARGUMENT",
+            id="executable",
+        ),
+        pytest.param(
+            "HOME=/usr/bin/gh; xargs ~ pr create --base master",
+            "UNKNOWN_LAUNCHER",
+            id="launched-executable",
+        ),
+        pytest.param("xargs ~root pr create --base master", "UNKNOWN_LAUNCHER", id="home-of-user"),
+        # The same reason as `xargs gh $x create`.
+        pytest.param("HOME=pr; xargs gh ~ create --base master", "DYNAMIC_PR_ARGUMENT", id="role"),
+        # eval parses the expanded value as a command line, as for `eval "$x"`.
+        pytest.param("HOME='gh pr create --base master'; eval ~", "UNSAFE_PR_CONTEXT", id="eval"),
+        pytest.param(
+            "OLDPWD=/usr/bin/gh; xargs a=x:~- pr create --base master",
+            "UNKNOWN_LAUNCHER",
+            id="after-colon-of-assignment",
+        ),
+        pytest.param(
+            "HOME=/usr/bin/gh; xargs a=~ pr create --base master",
+            "UNKNOWN_LAUNCHER",
+            id="after-equals-of-assignment",
+        ),
+    ],
+)
+def test_issue_317_tilde_prefix_may_name_any_word(command, reason, tmp_path):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, reason), (base, result)
+    assert evaluate_gate(tmp_path, command).block
+    # bash still runs this line when a later one fails to parse, and then only
+    # the hint decides.
+    hinted = scan_pr_create(command + "\necho x)", expected_base="master")
+    assert (hinted.kind, hinted.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR")
+
+
+# The hint's rule for an executable of unknown value, as the parser's: it may be
+# gh, so it may not be followed by `pr create`.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "OLDPWD=/usr/bin/gh; ~- pr create --base master\necho x)",
+        'x=/usr/bin/gh; "$x" pr create --base master\necho x)',
+        'x=/usr/bin/gh; "$x" -R o/r pr new\necho x)',
+    ],
+)
+def test_hint_refuses_pr_create_after_an_unknown_executable(command):
+    result = scan_pr_create(command, expected_base="master")
+    assert (result.kind, result.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR")
+
+
+# Issue #317: a tilde word among a shell's options or operands is refused like
+# `bash -n "$L"`: `~-` may be `+n`, which turns noexec back off, and the shell
+# then runs what its stdin carries (#294).
+@pytest.mark.parametrize(
+    ("command", "reason"),
+    [
+        ("bash -n ~-", "DYNAMIC_SHELL_SCRIPT"),
+        # The same reason as with `bash -n "$L"` behind the pipe.
+        ("OLDPWD=+n; echo 'echo STDIN-RAN' | bash -n ~-", "SHELL_STDIN_SCRIPT"),
+        ("bash ~-", "DYNAMIC_SHELL_SCRIPT"),
+        ("bash -c ~", "DYNAMIC_SHELL_SCRIPT"),
+        ("bash a=x:~-", "DYNAMIC_SHELL_SCRIPT"),
+        # The same word as `bash "$HOME/bin/x.sh" arg`, which is refused too.
+        ("bash ~/bin/x.sh arg", "DYNAMIC_SHELL_SCRIPT"),
+    ],
+)
+def test_issue_317_tilde_shell_operands_are_dynamic(command, reason):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, reason), (base, result)
+
+
+# Issue #317: the rest of a tilde word stays literal, and bash leaves a tilde
+# alone when it is quoted or escaped, inside a word, after the `=` of a word that
+# is not an assignment, or after a `:` outside one.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "xargs ~/bin/tool pr create --base master",
+        'xargs "~" pr create --base master',
+        "xargs \\~ pr create --base master",
+        "xargs x~ pr create --base master",
+        "xargs --opt=~ pr create --base master",
+        "xargs x:~ pr create --base master",
+        "ls ~/notes.md",
+        "cat ~/a ~/b ~/c",
+        "source ~/.bashrc",
+    ],
+)
+def test_issue_317_tildes_that_cannot_name_gh_stay_no_match(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+
+
 # The scanner does not parse the temporary block's array assignment or `((`
 # loop, and the hint cannot rule out a candidate: its last line alone passes
 # "${temporary_start_args[@]}", any number of words of unknown value, to a
@@ -2423,7 +2529,6 @@ def test_stdin_shells_are_refused_by_name(command):
         "cat data | bash ./process.sh",
         "source ~/.bashrc",
         ". ~/.nvm/nvm.sh",
-        "bash ~/bin/x.sh arg",
         "bash run.sh",
         "source env.sh",
         "ENV=production node app.js",
