@@ -7,8 +7,8 @@
 # - auto: PR 생성 시 자동 실행 여부 (없으면 해당 없음, 수동 트리거는 enabled만 체크)
 
 # Shared workflow version pin for jhw7500/automation.
-automation_ref: v1.95
-automation_commit: d4d53be187b2e16c3fb29d022f7a895a8ec06a18
+automation_ref: v1.96
+automation_commit: 940c41752162dbee0e913e6f5e9c319e23b87f69
 
 workflows:
   # Repo-specific
