@@ -116,7 +116,7 @@ decision도 출력하지 않는다. direct 후보가 모호하거나 현재 verd
 `[PRE-PR-TRIBUNAL:<CODE>]` reason이 포함된 deny를 출력한다. Scanner가 계산한 모호성
 사유가 bounded identifier이면 `COMMAND_AMBIGUOUS` marker는
 `[PRE-PR-TRIBUNAL:COMMAND_AMBIGUOUS:<REASON>]` 형식으로 확장된다. 명령 원문이나
-환경변수 값은 출력하지 않는다.
+환경변수 값은 출력하지 않는다. Codex의 네이티브 `apply_patch`가 전달한 패치 본문은 파일 편집 데이터로 처리한다.
 
 Pass 경로의 canonical command는 `PATH=/usr/bin:/bin /usr/bin/gh pr create --base <verdict-base>` 한 개다. Literal base가
 verdict와 정확히 같아야 하며 `GH_REPO`/repo/head override, 다른 command segment, command

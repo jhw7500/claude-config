@@ -54,6 +54,14 @@ def decode_request(raw: bytes, *, runtime: str) -> HookRequest | None:
             return None
         if runtime != "claude" and runtime != "codex":
             return None
+        # Codex puts native patch data in the same field as shell command text.
+        if (
+            runtime == "codex"
+            and tool == "apply_patch"
+            and command.startswith("*** Begin Patch\n")
+            and command.removesuffix("\n").endswith("\n*** End Patch")
+        ):
+            return None
         return HookRequest(Path(cwd), command)
     except (SchemaError, OSError, TypeError, ValueError):
         return None
