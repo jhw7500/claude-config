@@ -286,7 +286,13 @@ def _source_repo(tmp_path, *, canary="source-canary"):
     guidance.write_text(
         "<!-- claude-config:file-links:START -->\n"
         f"Use the file link policy from {canary}.\n"
-        "<!-- claude-config:file-links:END -->\n",
+        "<!-- claude-config:file-links:END -->\n"
+        + "".join(
+            f"<!-- claude-config:codex-core-{index}:START -->\n"
+            f"Core rule {index} from {canary}.\n"
+            f"<!-- claude-config:codex-core-{index}:END -->\n"
+            for index in (1, 2, 3)
+        ),
         encoding="utf-8",
     )
     return source, files

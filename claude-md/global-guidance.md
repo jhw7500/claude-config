@@ -12,6 +12,7 @@ This file (`~/.claude/global-guidance.md`) is imported from `~/.claude/CLAUDE.md
 
 ---
 
+<!-- claude-config:codex-core-1:START -->
 ## Common working rules — 공통 작업 규칙 (전역)
 
 1. **Use absolute paths** — in code and whenever mentioning files to the user.
@@ -35,6 +36,7 @@ This file (`~/.claude/global-guidance.md`) is imported from `~/.claude/CLAUDE.md
    - **승인된 lifecycle**: `/jhw:task` 규격을 유지하고 `"$HOME/.local/bin/jhw-control-host" preflight`가 성공한 뒤 신규 Formal/Temporary Task는 현재 checkout의 exact root와 `"$HOME/.local/bin/jhw-control-host" task start --resolve-from-checkout true`를 사용한다. 기존 Task 재개는 `"$HOME/.local/bin/jhw-control-host" task start --task <tsk-id>`를 사용하며, finish/switch는 `"$HOME/.local/bin/jhw-control-host" task finish`를 사용한다. preflight가 저장소 잠김을 보고하면 사용자 터미널에서 `"$HOME/.local/bin/jhw-control-host" unlock` 한 번만 실행한 뒤 preflight를 재시도한다.
    - **보안 경계**: Project/Repository ID를 추측하거나 portfolio pagination으로 조합하지 않는다. `PROJECT_REPOSITORY_NOT_FOUND`는 정확한 Project Record에 Repository를 등록한 뒤 재시도하고, `PROJECT_REPOSITORY_AMBIGUOUS`는 Repository 연관을 하나로 축소한 뒤 재시도한다. 어느 경우에도 Project를 임의 선택하거나 explicit mode로 자동 fallback하지 않는다. raw CLI 호출·설정 소싱·직접 자격증명 조회·daemon 교체는 금지한다.
 10. **Check for other writers right before writing** — before the first write to a working copy, record a baseline (HEAD, `git status --porcelain`, the top entry of `git reflog --date=iso`). Look again right before commit, Tribunal `begin` and push; if there are changes or reflog entries since the baseline that you did not make, or the baseline already had uncommitted changes that are not yours, stop and report. A previous session still alive in the same worktree is also a writer. "No other writer" is a premise to secure, not an observation. This check cannot detect another session editing the same files alongside you.
+<!-- claude-config:codex-core-1:END -->
 
 ---
 
@@ -86,6 +88,7 @@ When the user asks to request a GitHub PR review, include the Codex GitHub App b
 
 ---
 
+<!-- claude-config:codex-core-2:START -->
 ## Progress reporting — 진행상황 보고 (전역)
 
 - Before starting an exploration, say in 1–2 sentences what you are looking for.
@@ -237,6 +240,7 @@ When writing a design note for "Validate the approach before implementing", the 
 ## Positive control before reporting a negative result — 음성 결과 보고 전 양성 대조 (전역)
 
 When about to report a **negative result** obtained with instrumentation you built — "not reproduced", "no difference", "0 hits", "no impact", "no problem" (재현 안 됨 / 차이 없음 / 0건 / 영향 없음 / 문제 없음) — read `~/.claude/guidance/positive-control.md` first. Core: show that the same instrumentation turns red on one known-positive input, or write "detection ability unconfirmed" (검출 능력 미확인) on the same line as the result; print the premise variables next to the verdict.
+<!-- claude-config:codex-core-2:END -->
 
 ---
 
@@ -287,6 +291,7 @@ On the same turn that receives a `<task-notification>` for a Bash `run_in_backgr
 
 ---
 
+<!-- claude-config:codex-core-3:START -->
 ## HANDOFF checkpoint — HANDOFF 체크포인트 (전역)
 
 On receiving the `[HANDOFF-CHECKPOINT]` reminder, or on reaching a phase boundary (implementation done / review round ended / right after an external gate verdict is final / merge / save done), read `~/.claude/guidance/handoff-checkpoint.md` and update repo root `HANDOFF.<세션>.md` in that format.
@@ -305,3 +310,4 @@ When starting implementation in a repository gated by pre-pr-tribunal, or when r
 ## Review and verification budget — 리뷰·검증 예산 (전역)
 
 When starting plan execution (`superpowers:subagent-driven-development`·`superpowers:executing-plans`), a review loop or subagent implementation, read `~/.claude/guidance/review-budget.md` first and announce in one line the number of tasks, the number of reviews and the fix-round cap. If the user specified scope or budget in the request, that takes precedence.
+<!-- claude-config:codex-core-3:END -->
