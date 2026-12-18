@@ -133,6 +133,8 @@ class _Word:
     split_brace: bool = False
     # Expansion can remove this word or produce several arguments.
     may_expand_to_multiple_words: bool = False
+    # The word's source is exactly `$?`, `$#`, `$$` or `$!` (#312).
+    digit_parameter: bool = False
 
 
 @dataclass
@@ -714,6 +716,8 @@ class _Parser:
             raise ScanFailure("UNMODELED_EXPANSION")
         # A lone `{` is a reserved word.
         word.split_brace = groups > 0 and word.text != "{"
+        # The source, not the text: arithmetic expansion leaves no text.
+        word.digit_parameter = self.command[start : self.index] in _DIGIT_PARAMETERS
         return word, start, self.index
 
     def _parse_backquote(self, depth: int, *, allow_unclosed: bool = False) -> _Context:
@@ -1387,8 +1391,10 @@ def _scan_simple_command(
                 raise ScanFailure("SHELL_STDIN_SCRIPT")
             if invocation_environment.startup_xtrace:
                 raise ScanFailure("UNMODELED_EXPANSION")
-            if not isolated:
-                budget.environment = replace(budget.environment, directory_unknown=True)
+            # The gate cannot tell which applet runs: a glob may match a
+            # shell's name, and a word that may vanish lets the next word name
+            # the applet (#312).
+            raise ScanFailure("UNKNOWN_LAUNCHER")
         elif _basename(applet.text) in _SHELLS:
             name = _basename(applet.text)
             arguments = arguments[1:]
@@ -2398,6 +2404,8 @@ _FILENAME_GLOB_WITH_EXTENSION = re.compile(
     r"[A-Za-z0-9_./*?+-]*(?:\[[A-Za-z0-9_-]+\][A-Za-z0-9_./*?+-]*)*\.[A-Za-z0-9_]+"
 )
 _VALUE_TRAITS = {"pr": _TRAIT_PR, "create": _TRAIT_CREATE, "new": _TRAIT_NEW}
+# Special parameters whose unquoted expansion holds only digits.
+_DIGIT_PARAMETERS = frozenset({"$?", "$#", "$$", "$!"})
 
 # Parse states of `[launcher args] gh [options] pr [options] create|new`.
 _REACH_P = 1
@@ -2701,6 +2709,25 @@ def _compute_word_traits(word: _Word) -> int:
             # Every result retains the extension and cannot name an execution
             # role. A leading dash can still make a match an option.
             return _TRAIT_OPTION | _TRAIT_SEVERAL
+        if (
+            word.shell_expansion
+            and not word.dynamic
+            and not word.quoted
+            and not word.nested
+            and not word.split_brace
+            and not word.ansi_c
+            and not _is_brace_text(word.text)
+            and "~" not in word.text
+        ):
+            # Issue #312: every word pathname expansion yields matches the
+            # pattern, so the automata a single glob word uses bound each of
+            # them; only their number stays open.
+            return _pattern_traits(word) | _TRAIT_SEVERAL
+        if word.digit_parameter:
+            # Digits only: no word for `$!` without a background job, or
+            # several digit or empty words when IFS holds a digit, but never
+            # gh, pr, create, new or an option.
+            return _TRAIT_SEVERAL
         # Other multiword expansions can fill arbitrary argument roles.
         return _TRAIT_GH | _TRAIT_OPTION | _ROLE_TRAITS | _TRAIT_SEVERAL
     text = word.text
@@ -2724,6 +2751,11 @@ def _compute_word_traits(word: _Word) -> int:
         return _TRAIT_GH | _TRAIT_OPTION | _ROLE_TRAITS | several
     if word.nested or several:
         return _TRAIT_GH | _TRAIT_OPTION | role_traits | several
+    return _pattern_traits(word)
+
+
+def _pattern_traits(word: _Word) -> int:
+    text = word.text
     candidates = [(_TRAIT_GH, _GH_AUTOMATON)]
     if not word.dynamic:
         candidates.append((_TRAIT_OPTION, _OPTION_AUTOMATON))
@@ -2874,12 +2906,17 @@ def _reject_launcher_values(
     words: list[_Word], consumed: list[tuple[int, int]]
 ) -> None:
     """Refuse a launcher's own words that, with the words after them, may form
-    `gh ... pr create`: a function named like the launcher may run them."""
+    `gh ... pr create`: a function named like the launcher may run them.
+
+    Also refuse any of them that may become no word or several (#312): the
+    launcher takes a fixed number of words, so a later word, such as a shell
+    given `-c`, may become the program it runs."""
     for start, end in consumed:
         for index in range(start, min(end, len(words))):
-            if _word_traits(words[index]) & _TRAIT_GH and _could_contain_gh_pr_create(
-                words[index:]
-            ):
+            traits = _word_traits(words[index])
+            if traits & _TRAIT_SEVERAL:
+                raise ScanFailure("UNKNOWN_LAUNCHER")
+            if traits & _TRAIT_GH and _could_contain_gh_pr_create(words[index:]):
                 raise ScanFailure("UNKNOWN_LAUNCHER")
 
 
