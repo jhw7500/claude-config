@@ -230,10 +230,11 @@ lease를 잡은 뒤 실행하는 operator command의 stdio를 그대로 연결�
 보존합니다.
 
 `repository register`는 고정 순서의 `--repo-id`, `--slug`, `--repo-path`와 optional exact
-`--allow-public true`만 받습니다. hidden preflight를 통과한 뒤 trusted `jhw-control`이 checkout root와
-단일 origin fetch/push URL을 검증합니다. 성공 출력은 `repo_id`, `slug`, `allow_public`, `created`만
-요청 좌표에 묶어 반환하며 checkout path는 출력하지 않습니다. checkout을 조회하는 ordinary Git child에는
-Project, Repository, Notion credential이 전달되지 않습니다.
+`--allow-public true`만 받습니다. launcher는 hidden preflight를 통과한 뒤 요청을 trusted
+`jhw-control`에 전달하고, 성공 출력의 `repo_id`, `slug`, `allow_public`을 요청 좌표에 묶어 검증한 뒤
+`created`와 함께 네 필드만 반환합니다. checkout root·단일 origin fetch/push URL 검증, ordinary Git
+child의 credential 제거, Registry 생성·재등록 상태 전이는 `jhw-control`의 경계이며 launcher가
+중복 구현하거나 영속 결과를 추론하지 않습니다. launcher 출력에는 checkout path를 반환하지 않습니다.
 
 ```bash
 /usr/bin/python3 -I -m keyring --keyring-backend keyring.backends.SecretService.Keyring set jhw-control GH_PROJECT_TOKEN

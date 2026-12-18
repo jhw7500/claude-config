@@ -2029,6 +2029,133 @@ def test_repository_register_rejects_unbound_or_extra_success_fields(
     ]
 
 
+@pytest.mark.parametrize("created", [True, False])
+def test_repository_register_short_checkout_path_does_not_collide_with_slug(
+    launcher: ModuleType,
+    tmp_path: Path,
+    created: bool,
+) -> None:
+    runner = FakeCommandRunner(launcher)
+    command = (
+        "repository", "register",
+        "--repo-id", "repo-meta",
+        "--slug", "owner/meta",
+        "--repo-path", "/m",
+        "--allow-public", "true",
+    )
+    runner.control_results[command] = launcher.CommandResult(
+        0,
+        json.dumps(
+            {
+                "command": "repository register",
+                "result": {
+                    "repo_id": "repo-meta",
+                    "slug": "owner/meta",
+                    "allow_public": True,
+                    "created": created,
+                },
+            },
+            separators=(",", ":"),
+        ).encode() + b"\n",
+        b"",
+    )
+
+    result = run_secure(launcher, tmp_path, list(command), runner)
+
+    assert result.returncode == 0
+    assert json.loads(result.stdout)["result"]["created"] is created
+    assert result.stderr == b""
+
+
+def test_repository_register_still_rejects_exact_checkout_path_in_result(
+    launcher: ModuleType,
+    tmp_path: Path,
+) -> None:
+    runner = FakeCommandRunner(launcher)
+    command = (
+        "repository", "register",
+        "--repo-id", "repo-meta",
+        "--slug", "owner/meta",
+        "--repo-path", "/m",
+        "--allow-public", "true",
+    )
+    payload = {
+        "command": "repository register",
+        "result": {
+            "repo_id": "repo-meta",
+            "slug": "owner/meta",
+            "allow_public": True,
+            "created": True,
+            "detail": "registration leaked /m after mutation",
+        },
+    }
+    runner.control_results[command] = launcher.CommandResult(
+        0,
+        json.dumps(payload, separators=(",", ":")).encode() + b"\n",
+        b"",
+    )
+
+    result = run_secure(
+        launcher,
+        tmp_path,
+        list(command),
+        runner,
+    )
+
+    assert result.returncode == 78
+    assert json.loads(result.stderr) == {
+        "error": {"code": "SENSITIVE_OUTPUT_REJECTED"},
+    }
+
+
+@pytest.mark.parametrize("canary_source", ["credential", "config"])
+def test_repository_register_bound_slug_does_not_hide_strict_canary(
+    launcher: ModuleType,
+    canary_source: str,
+) -> None:
+    command = (
+        "repository", "register",
+        "--repo-id", "repo-meta",
+        "--slug", "owner/meta",
+        "--repo-path", "/m",
+        "--allow-public", "true",
+    )
+    result = launcher.CommandResult(
+        0,
+        json.dumps(
+            {
+                "command": "repository register",
+                "result": {
+                    "repo_id": "repo-meta",
+                    "slug": "owner/meta",
+                    "allow_public": True,
+                    "created": True,
+                },
+            },
+            separators=(",", ":"),
+        ).encode() + b"\n",
+        b"",
+    )
+
+    projected = launcher._program_result(
+        result,
+        command=command,
+        credentials=launcher.Credentials(
+            project=("owner/meta" if canary_source == "credential" else "project-token"),
+            repository="repository-token",
+            notion="notion-token",
+        ),
+        protected_paths=(("owner/meta",) if canary_source == "config" else ("/config",)),
+        build_host="build-host",
+        trusted_checkout_path="/m",
+    )
+
+    assert projected.returncode == 78
+    assert json.loads(projected.stderr) == {
+        "error": {"code": "SENSITIVE_OUTPUT_REJECTED"},
+    }
+
+
 @pytest.mark.parametrize("argv", [
     list(REPOSITORY_REGISTER_REQUEST),
     ["task", "start"],
