@@ -1733,6 +1733,7 @@ def test_passing_verdict_rejects_untrusted_inherited_git_editor(
         ("codex_hook.py", False, "Bash"),
         ("codex_hook.py", False, "shell"),
         ("codex_hook.py", True, "future_shell_tool"),
+        ("codex_hook.py", False, "apply_patch"),
     ),
 )
 def test_missing_verdict_denies_supported_runtime_payloads_from_copied_package(
@@ -1770,6 +1771,35 @@ def test_claude_rejects_non_bash_but_codex_accepts_unfamiliar_command_tool(
     assert claude.returncode == codex.returncode == 0
     assert claude.stdout == claude.stderr == codex.stderr == ""
     assert "TRIBUNAL_REQUIRED" in codex.stdout
+
+
+@pytest.mark.parametrize(
+    ("camel", "patch"),
+    (
+        (
+            False,
+            "*** Begin Patch\n*** Update File: runner.sh\n@@\n"
+            " run() {\n-    exit 0\n+    exit 7\n }\n*** End Patch",
+        ),
+        (
+            True,
+            "*** Begin Patch\n*** Add File: test_runner.py\n"
+            "+def test_status():\n+    assert True\n*** End Patch\n",
+        ),
+    ),
+    ids=("shell-update", "python-add"),
+)
+def test_codex_native_patch_is_not_a_shell_command(
+    installed_package: Path, git_repo: Path, camel: bool, patch: str
+):
+    result = run_adapter(
+        installed_package,
+        "codex_hook.py",
+        payload(git_repo, patch, camel=camel, tool="apply_patch"),
+        git_repo,
+    )
+    assert result.returncode == 0
+    assert result.stdout == result.stderr == ""
 
 
 def test_unrelated_and_valid_pass_produce_no_output(
