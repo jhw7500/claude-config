@@ -58,7 +58,9 @@ CODEX_CORE_SOURCE_MARKERS = tuple(
 )
 CODEX_CORE_PREFACE = (
     "Copied verbatim by the claude-config installer from the tool-neutral sections of the "
-    "Claude global guidance (`~/.claude/global-guidance.md`); edit that source, not this block. "
+    "Claude global guidance. Edit the source `claude-md/global-guidance.md` in the claude-config "
+    "repository and reinstall; install overwrites this block and the installed copy "
+    "`~/.claude/global-guidance.md`. "
     "Here a Claude skill `/jhw:<name>` means the Codex skill `$jhw-<name>`, and a Claude tool "
     "name (such as `AskUserQuestion`, `WebFetch`, `Bash` or `Edit`) means the Codex tool with "
     "the same role."

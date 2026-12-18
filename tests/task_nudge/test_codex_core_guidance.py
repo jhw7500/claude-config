@@ -77,6 +77,8 @@ def test_codex_core_sections_install_byte_identical(home, run_install):
     for index in (1, 2, 3):
         assert _source_span(claude, index) in block
     assert block.startswith(b"Copied verbatim by the claude-config installer")
+    preface = block.split(b"\n\n", 1)[0]
+    assert b"Edit the source `claude-md/global-guidance.md` in the claude-config repository" in preface
     assert _headings(block.decode()) == CODEX_CORE_HEADINGS
     assert b"<!-- claude-config:codex-core-" not in installed
 
