@@ -1707,6 +1707,47 @@ _ISSUE_318_RESERVED_WORD_FORMS = [
     "coproc pr create --base master",
 ]
 
+# Bash 5.1.16 expands an alias on each of these reserved words where a command
+# starts, and on `fi` and `done` where they close their compound command.
+_BASH_RESERVED_WORDS = (
+    "!", "case", "coproc", "do", "done", "elif", "else", "esac", "fi", "for",
+    "function", "if", "in", "select", "then", "time", "until", "while", "{", "}",
+    "[[", "]]",
+)
+_ISSUE_318_EVERY_RESERVED_WORD_FORMS = [
+    form
+    for word in _BASH_RESERVED_WORDS
+    for form in (
+        f"{word} pr create --base master",
+        f"{word} -R o/r pr create --base master",
+        f"{word} pr new",
+    )
+] + [
+    "if true; then :; fi pr create --base master",
+    "for i in 1; do :; done pr create --base master",
+]
+
+
+@pytest.mark.parametrize("command", _ISSUE_318_EVERY_RESERVED_WORD_FORMS)
+def test_issue_318_every_reserved_word_alias_may_name_gh(command, tmp_path):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+    decision = evaluate_gate(tmp_path, command)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+
+
+@pytest.mark.parametrize("command", _ISSUE_318_EVERY_RESERVED_WORD_FORMS)
+def test_issue_318_every_reserved_word_alias_is_a_hinted_candidate(command):
+    hinted = scan_pr_create(command + "\necho x)", expected_base="master")
+    assert (hinted.kind, hinted.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR")
+    oversized = scan_pr_create(command + " #" + "x" * MAX_COMMAND_BYTES)
+    assert (oversized.kind, oversized.reason) == (
+        ScanKind.AMBIGUOUS_CANDIDATE,
+        "COMMAND_LIMIT",
+    )
+
 
 @pytest.mark.parametrize("command", _ISSUE_318_RESERVED_WORD_FORMS)
 def test_issue_318_reserved_word_alias_may_name_gh(command, tmp_path):
@@ -1748,6 +1789,14 @@ def test_issue_318_reserved_word_alias_is_a_hinted_candidate(command):
         "for f in a.txt; do pr -h title a.txt; done",
         "time ls -la",
         "! grep -q x y",
+        '[[ -n "$x" ]] && echo yes',
+        "[[ -f a.txt ]]",
+        "{ ls; } > out.txt",
+        'for i in 1 2 3; do echo "$i"; done > out.txt',
+        "if true; then :; fi | cat",
+        "time -p make",
+        "select x in a b; do break; done",
+        "until false; do break; done",
     ],
 )
 def test_issue_318_reserved_words_that_cannot_name_gh_stay_no_match(command):

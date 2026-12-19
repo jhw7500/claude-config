@@ -245,11 +245,37 @@ _SHELL_CONTROL_PREFIXES = {
     "until",
     "while",
 }
-# Bash in its default mode expands an alias on a reserved word in command
-# position before it reads the word as reserved (bash 5.1.16 does so for every
-# reserved word; POSIX mode for none). An alias such as `alias do='do gh'` keeps
-# the word's syntax and makes the words after it gh's arguments (#318).
-_ALIASABLE_PREFIXES = _SHELL_CONTROL_PREFIXES | {"coproc", "time"}
+# Bash in its default mode expands an alias on a reserved word where a command
+# starts before it reads the word as reserved (bash 5.1.16 does so for each of
+# these, and for `fi` and `done` where they close their compound command; POSIX
+# mode for none). An alias such as `alias do='do gh'` keeps the word's syntax
+# and makes the words after it gh's arguments (#318).
+_ALIASABLE_PREFIXES = frozenset(
+    {
+        "!",
+        "case",
+        "coproc",
+        "do",
+        "done",
+        "elif",
+        "else",
+        "esac",
+        "fi",
+        "for",
+        "function",
+        "if",
+        "in",
+        "select",
+        "then",
+        "time",
+        "until",
+        "while",
+        "{",
+        "}",
+        "[[",
+        "]]",
+    }
+)
 _TIME_FLAGS = {
     "-a",
     "--append",
@@ -1248,15 +1274,16 @@ def _scan_simple_command(
             control_context = True
             index += 1
             continue
-        if executable.dynamic or executable.shell_expansion:
-            break
-        name = _basename(executable.text)
+        # The parser marks `[[` and `}` as expansions, so this comes first.
         if (
             not executable.quoted
             and executable.text in _ALIASABLE_PREFIXES
             and _could_follow_gh_to_pr_create(words[index + 1 :])
         ):
             raise ScanFailure("DYNAMIC_PR_ARGUMENT")
+        if executable.dynamic or executable.shell_expansion:
+            break
+        name = _basename(executable.text)
         if not executable.quoted and name in _SHELL_CONTROL_PREFIXES:
             control_context = True
             index += 1
