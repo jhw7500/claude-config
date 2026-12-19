@@ -1607,17 +1607,20 @@ def _may_run_arguments_as_code(
     choose their own, so each static argument with a blank or shell syntax is
     read as eval would read it. eval joins every argument, so an executable that
     may be eval has the joined arguments read as code, an argument of unknown
-    value standing as one unknown word. Only code that names gh is read."""
+    value standing as one unknown word. Only code that names gh is read.
+
+    An argument with an expansion whose text names gh is read as its text, the
+    expansion staying an expansion of unknown value (#325)."""
     codes = [
-        [word]
+        [_Word(word.text) if word.dynamic or word.shell_expansion else word]
         for word in arguments
-        if not (word.dynamic or word.shell_expansion)
-        and not _PLAIN_WORD.fullmatch(word.text)
-        and _GH_WORD.search(word.text)
+        if not _PLAIN_WORD.fullmatch(word.text) and _GH_WORD.search(word.text)
     ]
     if arguments and _could_be_eval(executable):
         joined = [
-            _Word(_UNKNOWN_WORD) if word.dynamic or word.shell_expansion else word
+            word
+            if not (word.dynamic or word.shell_expansion)
+            else _Word(word.text if _GH_WORD.search(word.text) else _UNKNOWN_WORD)
             for word in arguments
         ]
         if _GH_WORD.search(" ".join(word.text for word in joined)):
@@ -2356,6 +2359,7 @@ def _scan_gh(
                     _could_equal(later, "create") or _could_equal(later, "new")
                     for later in arguments[index + 1 :]
                 )
+                or _could_reach_gh_role(arguments, index, "pr")
             ):
                 code = "ANSI_C_QUOTE" if word.ansi_c else "DYNAMIC_PR_ARGUMENT"
                 raise ScanFailure(code)
@@ -2369,7 +2373,7 @@ def _scan_gh(
         if value.startswith("-"):
             if _suffix_summary(arguments[index + 1 :]) & (
                 _LITERAL_PAIR | _REACH_G | _REACH_GV
-            ):
+            ) or _could_reach_gh_role(arguments, index, "pr"):
                 raise ScanFailure("UNKNOWN_GH_OPTION")
             return False
         break
@@ -2388,6 +2392,7 @@ def _scan_gh(
                 or _suffix_summary(arguments[index:]) & (_ANY_CREATE | _REACH_R)
                 or _could_name_role(word, "create")
                 or _could_name_role(word, "new")
+                or _could_reach_gh_role(arguments, index, "create")
             ):
                 code = "ANSI_C_QUOTE" if word.ansi_c else "DYNAMIC_PR_ARGUMENT"
                 raise ScanFailure(code)
@@ -2400,7 +2405,7 @@ def _scan_gh(
         if word.text.startswith("-"):
             if _suffix_summary(arguments[index + 1 :]) & (
                 _ANY_CREATE | _REACH_R | _REACH_RV
-            ):
+            ) or _could_reach_gh_role(arguments, index, "create"):
                 raise ScanFailure("UNKNOWN_GH_OPTION")
             return False
         break
@@ -3080,44 +3085,100 @@ def _could_follow_gh_to_pr_create(words: list[_Word]) -> bool:
         return True
 
 
-def _next_gh_slot(arguments: list[_Word], index: int) -> int:
-    """The first word at or after index that is not one of gh's global options."""
-    while index < len(arguments):
-        word = arguments[index]
-        if word.dynamic or word.shell_expansion:
-            return index
+def _gh_option_successors(word: _Word, index: int) -> tuple[int, int] | tuple[int]:
+    """Where gh's next slot may start when the word of unknown value at index is
+    one of its options (#325): right after it, or after the next word as its
+    value. A word that stays one word and starts with `--repo=`, `--hostname=`
+    or `--config=` keeps its own value, as _gh_global_option reads a literal
+    one: an expansion that leaves no trace in the text, arithmetic, adds only a
+    number, so the `=` remains."""
+    if not word.may_expand_to_multiple_words and word.text.startswith(
+        ("--repo=", "--hostname=", "--config=")
+    ):
+        return (index + 1,)
+    return (index + 1, index + 2)
+
+
+def _could_reach_gh_role(
+    arguments: list[_Word], index: int, role: str, *, any_command: bool = False
+) -> bool:
+    """Whether gh's own slots from index may hold pr and then create or new
+    (role "pr"), or create or new (role "create"), past its options (#325).
+
+    A word of unknown value may name the role, as _could_name_role reads it, or,
+    when its traits allow an option, be one, with or without the next word as
+    its value. A literal word is read as _literal_gh_option_states reads it:
+    gh's global options as _gh_global_option does, and any other option with
+    or without a value.
+
+    With any_command the executable may be any command, so as #321 asks of
+    such arguments, a word of unknown value in the pr slot needs a literal
+    role word after it, only a word of unknown value fills the create slot,
+    and an option gh does not know ends the path.
+
+    Each (index, role) state is read once, so the walk stays linear in the
+    number of words."""
+    later_role = [False] * (len(arguments) + 1)
+    if any_command:
+        for position in range(len(arguments) - 1, -1, -1):
+            later_role[position] = (
+                later_role[position + 1]
+                or _could_equal(arguments[position], "create")
+                or _could_equal(arguments[position], "new")
+            )
+    seen: set[tuple[int, str]] = set()
+    pending = [(index, role)]
+    while pending:
+        state = pending.pop()
+        if state in seen:
+            continue
+        seen.add(state)
+        position, wanted = state
+        if position >= len(arguments):
+            continue
+        word = arguments[position]
+        unknown = word.dynamic or word.shell_expansion
+        if wanted == "pr":
+            if not unknown:
+                if word.text == "pr":
+                    pending.append((position + 1, "create"))
+            elif _could_name_role(word, "pr"):
+                if not any_command:
+                    pending.append((position + 1, "create"))
+                elif word.dynamic and later_role[position + 1]:
+                    return True
+        elif not unknown:
+            if not any_command and word.text in {"create", "new"}:
+                return True
+        elif (not any_command or word.dynamic) and (
+            _could_name_role(word, "create") or _could_name_role(word, "new")
+        ):
+            return True
+        if unknown:
+            if _word_traits(word) & _TRAIT_OPTION:
+                pending.extend(
+                    (successor, wanted)
+                    for successor in _gh_option_successors(word, position)
+                )
+            continue
         try:
-            option = _gh_global_option(arguments, index)
+            option = _gh_global_option(arguments, position)
         except ScanFailure:
-            return len(arguments)
-        if option is None:
-            return index
-        index = option[0]
-    return index
+            continue
+        if option is not None:
+            pending.append((option[0], wanted))
+        elif word.text.startswith("-") and not any_command:
+            pending.extend(((position + 1, wanted), (position + 2, wanted)))
+    return False
 
 
 def _could_pair_unknown_role(arguments: list[_Word]) -> bool:
     """Whether arguments of an executable that may be gh hold the pairs
     _scan_gh refuses (#321): a quoted word of unknown value in the pr slot with
     a role word after it, or `pr` with one in the create slot. Unlike _scan_gh
-    this refuses nothing else, since the executable may be any command."""
-    index = _next_gh_slot(arguments, 0)
-    if index >= len(arguments):
-        return False
-    word = arguments[index]
-    if word.dynamic:
-        return _could_name_role(word, "pr") and any(
-            _could_equal(later, "create") or _could_equal(later, "new")
-            for later in arguments[index + 1 :]
-        )
-    if word.shell_expansion or not _could_equal(word, "pr"):
-        return False
-    index = _next_gh_slot(arguments, index + 1)
-    if index >= len(arguments) or not arguments[index].dynamic:
-        return False
-    return _could_name_role(arguments[index], "create") or _could_name_role(
-        arguments[index], "new"
-    )
+    this refuses nothing else, since the executable may be any command. A
+    word of unknown value before the slot may be one of gh's options (#325)."""
+    return _could_reach_gh_role(arguments, 0, "pr", any_command=True)
 
 
 def _could_equal(word: _Word, value: str) -> bool:
@@ -3948,10 +4009,11 @@ class _StreamingHint:
             # shell syntax that names gh is read as a script, and the
             # arguments are joined as eval would join them when the command
             # ends. The hint keeps no substitution text, so any such
-            # executable may be eval.
+            # executable may be eval. An argument with an expansion whose
+            # text names gh is read as its text, as the parser reads it (#325).
             if len(frame.unknown_arguments) >= MAX_TOKENS:
                 return True
-            if unresolved:
+            if unresolved and not _GH_WORD.search(text):
                 frame.unknown_arguments.append(_UNKNOWN_WORD)
             else:
                 frame.unknown_arguments.append(text)
