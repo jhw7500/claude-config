@@ -1806,6 +1806,163 @@ def test_issue_318_reserved_words_that_cannot_name_gh_stay_no_match(command):
     assert (hinted.kind, hinted.reason) == (ScanKind.NO_MATCH, "PARSE_ERROR")
 
 
+# Issue #321: bash removes a backslash-newline before it splits words, so a tilde
+# after one still follows the `=` or a `:` of an assignment-shaped word.
+@pytest.mark.parametrize(
+    ("command", "reason"),
+    [
+        pytest.param(
+            "HOME='x; gh pr create --base master'; eval a=\\\n~",
+            "UNSAFE_PR_CONTEXT",
+            id="eval-after-equals",
+        ),
+        pytest.param(
+            "HOME='x; gh pr create --base master'; eval a=x:\\\n~",
+            "UNSAFE_PR_CONTEXT",
+            id="eval-after-colon",
+        ),
+        pytest.param(
+            "HOME='x; gh pr create --base master'; eval a=\\\n\\\n~",
+            "UNSAFE_PR_CONTEXT",
+            id="eval-after-two-continuations",
+        ),
+        pytest.param(
+            "OLDPWD=/usr/bin/gh; xargs a=x:\\\n~- pr create --base master",
+            "UNKNOWN_LAUNCHER",
+            id="launched-after-colon",
+        ),
+    ],
+)
+def test_issue_321_tilde_after_a_line_continuation_may_name_any_word(
+    command, reason, tmp_path
+):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, reason), (base, result)
+    assert evaluate_gate(tmp_path, command).block
+    hinted = scan_pr_create(command + "\necho x)", expected_base="master")
+    assert (hinted.kind, hinted.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR")
+
+
+# Issue #321: a continuation leaves a tilde inside a word literal, and so does an
+# escaped backslash before it (`a=x\\` + continuation + `~` is the word `a=x\~`).
+@pytest.mark.parametrize(
+    "command",
+    [
+        "xargs x\\\n~ pr create --base master",
+        "xargs a=x\\\\\\\n~ pr create --base master",
+        "ls \\\n~/notes.md",
+    ],
+)
+def test_issue_321_continued_tildes_that_cannot_name_gh_stay_no_match(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+    hinted = scan_pr_create(command + "\necho x)", expected_base="master")
+    assert (hinted.kind, hinted.reason) == (ScanKind.NO_MATCH, "PARSE_ERROR")
+
+
+# Issue #321: the `(` of a case pattern opens no subshell, so the words after its
+# `)` start a command, where an alias on a reserved word (#318), or a shell or
+# eval given a script, may run gh. The scanner refuses a case statement, so only
+# the hint decides.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "case x in (x) do pr create --base master;; esac",
+        "case x in (x) bash -c 'gh pr create --base master';; esac",
+        "case x in (x) eval 'gh pr create --base master';; esac",
+        "case x in (a|x) eval 'gh pr create --base master';; esac",
+        "case x in (a) :;; (x) bash -c 'gh pr create --base master';; esac",
+        "case x in (x) { pr new; };; esac",
+        "case x in (a) :;;& (y) do pr create --base master;; esac",
+        "case x in (a) :;& (y) do pr create --base master;; esac",
+        "f() { case x in (x) eval 'gh pr create --base master';; esac; }; f",
+    ],
+)
+def test_issue_321_command_after_a_case_pattern_is_a_hinted_candidate(command, tmp_path):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            "PARSE_ERROR",
+        ), (base, result)
+    decision = evaluate_gate(tmp_path, command)
+    assert decision.block
+    assert decision.code is GateCode.COMMAND_AMBIGUOUS
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'case "$1" in (a) echo one;; (b) ls -la;; esac',
+        "(cd x && make) > out.txt",
+        "(ls) | cat",
+        'for ((i = 0; i < 3; i++)); do echo "$i"; done',
+        "((n > 1)) && echo many",
+    ],
+)
+def test_issue_321_commands_after_a_paren_that_cannot_name_gh_stay_no_match(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+    hinted = scan_pr_create(command + "\necho x)", expected_base="master")
+    assert hinted.kind is ScanKind.NO_MATCH, hinted
+
+
+# Issue #321: in a non-interactive bash 5.1.16 these builtins run code the gate
+# cannot read: `fc` runs a history line (`history -s` stores one), `mapfile -C`
+# (also `readarray`) and `compgen -C` run a command string, `compgen -W` expands
+# a word list, and `hash -p` makes a name run a path. A word of unknown value may
+# be such an option.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "history -s 'gh pr create --base master'; fc -s",
+        "fc -e - 1",
+        "mapfile -C 'gh pr create --base master #' -c 1 a < f.txt",
+        "readarray -tC 'gh pr create --base master #' -c 1 a < f.txt",
+        'builtin mapfile -C "$cb" a < f.txt',
+        "compgen -C 'gh pr create --base master' x",
+        "command compgen -W '$(gh pr create --base master)' x",
+        "hash -p /usr/bin/gh x; x pr create --base master",
+        "o=-C; mapfile \"$o\" 'gh pr create --base master #' a < f.txt",
+    ],
+)
+def test_issue_321_builtins_that_run_unread_code_are_refused(command, tmp_path):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            "UNKNOWN_LAUNCHER",
+        ), (base, result)
+    assert evaluate_gate(tmp_path, command).block
+    hinted = scan_pr_create(command + "\necho x)", expected_base="master")
+    assert (hinted.kind, hinted.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "mapfile -t lines < f.txt",
+        "readarray -t -n 5 lines < f.txt",
+        "mapfile -t files < <(git ls-files)",
+        "compgen -c gi",
+        "compgen -A function",
+        "hash -r",
+        "hash -t ls",
+        "history -s 'echo done'",
+        "fc-list",
+    ],
+)
+def test_issue_321_builtins_that_run_no_unread_code_stay_no_match(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+    hinted = scan_pr_create(command + "\necho x)", expected_base="master")
+    assert (hinted.kind, hinted.reason) == (ScanKind.NO_MATCH, "PARSE_ERROR")
+
+
 # The scanner does not parse the temporary block's array assignment or `((`
 # loop, and the hint cannot rule out a candidate: its last line alone passes
 # "${temporary_start_args[@]}", any number of words of unknown value, to a
