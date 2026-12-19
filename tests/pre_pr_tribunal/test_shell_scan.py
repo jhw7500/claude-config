@@ -1653,6 +1653,39 @@ def test_issue_317_tildes_that_cannot_name_gh_stay_no_match(command):
         assert result.kind is ScanKind.NO_MATCH, (base, result)
 
 
+# Issue #317: eval runs the expanded value of its arguments as shell code, so a
+# value the scanner cannot know may hold any command, even inside an assignment.
+# The hint already refuses these arguments.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "HOME='x; gh pr create --base master'; eval a=~",
+        "HOME='x; gh pr create --base master'; eval a=x:~",
+        "x='1; gh pr create --base master'; eval a=\"$x\"",
+        "x='1; gh pr create --base master'; eval \"a=$x\"",
+        "x='1; gh pr create --base master'; eval -- a=\"$x\"",
+        "x='1; gh pr create --base master'; builtin eval a=\"$x\"",
+        "x='1; gh pr create --base master'; command eval a=\"$x\"",
+    ],
+)
+def test_eval_arguments_of_unknown_value_are_unsafe(command, tmp_path):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            "UNSAFE_PR_CONTEXT",
+        ), (base, result)
+    assert evaluate_gate(tmp_path, command).block
+    hinted = scan_pr_create(command + "\necho x)", expected_base="master")
+    assert (hinted.kind, hinted.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR")
+
+
+@pytest.mark.parametrize("command", ["eval a=b", "eval echo hi"])
+def test_eval_arguments_of_known_value_stay_no_match(command):
+    for base in (None, "master"):
+        assert scan_pr_create(command, expected_base=base).kind is ScanKind.NO_MATCH, base
+
+
 # The scanner does not parse the temporary block's array assignment or `((`
 # loop, and the hint cannot rule out a candidate: its last line alone passes
 # "${temporary_start_args[@]}", any number of words of unknown value, to a

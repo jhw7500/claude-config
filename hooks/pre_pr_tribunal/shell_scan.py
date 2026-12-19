@@ -1470,13 +1470,12 @@ def _scan_eval(
     ):
         index = 1
 
-    pieces = []
-    for word in arguments[index:]:
-        piece = word.text
-        if word.dynamic:
-            piece += "${__PRE_PR_TRIBUNAL_DYNAMIC__}"
-        pieces.append(piece)
-    command = " ".join(pieces)
+    if any(word.dynamic or word.shell_expansion for word in arguments[index:]):
+        # eval runs the expanded value as shell code, so a value the scanner
+        # cannot know may hold any command, even inside an assignment such as
+        # `eval a=~` (#317). The hint refuses the same arguments.
+        raise ScanFailure("UNSAFE_PR_CONTEXT")
+    command = " ".join(word.text for word in arguments[index:])
     if not command:
         return
 
