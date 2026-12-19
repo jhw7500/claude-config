@@ -1963,6 +1963,287 @@ def test_issue_321_builtins_that_run_no_unread_code_stay_no_match(command):
     assert (hinted.kind, hinted.reason) == (ScanKind.NO_MATCH, "PARSE_ERROR")
 
 
+# Issue #321: a quoted word of unknown value is one argument that may be `pr`,
+# `create` or `new`. In a slot of gh's, after gh or after a word that may run gh
+# (an executable of unknown value, a launcher, an alias on a reserved word), it
+# is refused when a literal role word pairs with it.
+@pytest.mark.parametrize(
+    "command",
+    [
+        'x=pr; gh "$x" create --base master',
+        'gh pr "$x" --base master',
+        'gh -R o/r "$x" create --base master',
+        'gh pr -R o/r "$x" --base master',
+        'gh "$(echo pr)" create --base master',
+        'gh "$1" new',
+        'gh "$x"r create --base master',
+        'for p in create; do pr "$p" --base master; done',
+        'for p in pr; do "$p" create --base master; done',
+        '{ pr "$x"; }',
+        '"$g" "$x" create --base master',
+        '"$g" pr "$x" --base master',
+        'xargs gh "$x" create --base master',
+        'env gh pr "$x" --base master',
+    ],
+)
+def test_issue_321_quoted_unknown_word_in_a_gh_role_slot_is_refused(command, tmp_path):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            "DYNAMIC_PR_ARGUMENT",
+        ), (base, result)
+    assert evaluate_gate(tmp_path, command).block
+    hinted = scan_pr_create(command + "\necho x)", expected_base="master")
+    assert (hinted.kind, hinted.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'f() { :; }\nfor p in create; do pr "$p" --base master; done',
+        'case x in x) :;; esac; for p in pr; do "$p" create --base master; done',
+        'case x in x) "$g" "$x" create --base master;; esac',
+        'case x in x) "$g" pr "$x" --base master;; esac',
+    ],
+)
+def test_issue_321_quoted_unknown_role_word_is_a_hinted_candidate(command, tmp_path):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            "PARSE_ERROR",
+        ), (base, result)
+    assert evaluate_gate(tmp_path, command).block
+
+
+# Two words of unknown value, or one without a literal role word beside it, are
+# left to the model's limit: `cat "$(ls)" "$(ls)" "$(ls)"` has the same shape.
+@pytest.mark.parametrize(
+    "command",
+    [
+        '"$HOME/.local/bin/jhw-control-host" preflight',
+        '"$PY" "$script" "$arg"',
+        '"$cmd" "$a" "$b"',
+        '"$VENV/bin/python" -m pytest "$t"',
+        'cat "$(ls)" "$(ls)" "$(ls)"',
+        'for f in a b; do pr -h "$t" "$f"; done',
+    ],
+)
+def test_issue_321_unknown_words_without_a_role_partner_stay_no_match(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+    hinted = scan_pr_create(command + "\necho x)", expected_base="master")
+    assert (hinted.kind, hinted.reason) == (ScanKind.NO_MATCH, "PARSE_ERROR")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'gh pr view "$n"',
+        'gh pr view "$n" --json title',
+        'gh pr list --state "$s"',
+        'gh pr checks "$n"',
+        'gh -R "$r" pr view "$n"',
+        'gh pr edit "$n" --title "$t"',
+        'gh api "repos/$o/$r/pulls/$n"',
+    ],
+)
+def test_issue_321_gh_reads_with_unknown_operands_stay_no_match(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+
+
+# Issue #321: an executable of unknown value may be eval, a shell or another
+# command that runs its arguments as code, so a static argument that holds a
+# candidate when read as code is refused. Arguments of unknown value after it
+# stay outside the model (see the case above).
+@pytest.mark.parametrize(
+    "command",
+    [
+        "a=eval; \"$a\" 'gh pr create --base master'",
+        "a=bash; \"$a\" -c 'gh pr create --base master'",
+        "\"$sh\" -c 'echo hi; gh pr create --base master'",
+        "\"$a\" -- 'gh pr create --base master'",
+        "\"$a\" 'x=1; gh pr new'",
+        "\"$a\" 'x=gh; $x pr create --base master'",
+        "\"$a\" '/usr/bin/gh pr create --base master'",
+        # eval joins its arguments, so a candidate split across them is one.
+        "\"$a\" gh 'pr create --base master'",
+        "\"$a\" 'gh pr' create --base master",
+    ],
+)
+def test_issue_321_unknown_executable_with_a_candidate_script_is_refused(command, tmp_path):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            "UNKNOWN_LAUNCHER",
+        ), (base, result)
+    assert evaluate_gate(tmp_path, command).block
+    hinted = scan_pr_create(command + "\necho x)", expected_base="master")
+    assert (hinted.kind, hinted.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "\"$PY\" -c 'import json; print(json.load(open(\"x.json\")))'",
+        "\"$PY\" -I -B -c 'import sys; print(sys.argv)' a b",
+        "\"$cmd\" -c 'echo hi'",
+        "\"$run\" 'ls -la' docs",
+        # A word with no blank or shell syntax names one command at most, and
+        # an executable with a fixed `/` cannot be eval.
+        "\"$E\" -- bash ./run.sh",
+        "\"$HOME/.local/bin/jhw-control-host\" board with pim --for 5m"
+        " --purpose \"재부팅 분석(읽기 전용)\" -- bash /tmp/check.sh",
+        "\"$VENV/bin/python\" -m pytest -k 'a or b' tests",
+        # Code that does not name gh as a word is not read.
+        "\"$BX\" run 'for f in /var/log/*; do ls -l $f; done'",
+        "\"$BX\" run 'echo high; ls $D'",
+        "\"$BX\" run 'cat $F | grep -c gh-pages'",
+    ],
+)
+def test_issue_321_unknown_executable_with_harmless_scripts_stays_no_match(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+    hinted = scan_pr_create(command + "\necho x)", expected_base="master")
+    assert (hinted.kind, hinted.reason) == (ScanKind.NO_MATCH, "PARSE_ERROR")
+
+
+# Issue #321: in the hint a reserved word such as `{` is syntax, not an
+# executable of unknown value, so the words after it are not read as scripts.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "p() { awk -v a=\"$2\" 'NR>=a {printf \"%d: %s\\n\", NR, $0}' \"$1\" | cut -c1-90; }\np 1 2",
+        "m() { sed -E 's/[0-9]+\\.([0-9]+)/x.\\1/g' f; }\nm",
+        "{ awk '{print $1}' f; }; case x in x) :;; esac",
+    ],
+)
+def test_issue_321_hint_reads_no_script_after_a_reserved_word(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (ScanKind.NO_MATCH, "PARSE_ERROR"), (
+            base,
+            result,
+        )
+
+
+# Issue #321: bash runs a trap's action as shell code when the signal or exit
+# arrives, so the action is read like eval's arguments, and an action of unknown
+# value is refused as eval's is.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "trap 'gh pr create --base master' EXIT",
+        "x='gh pr create --base master'; trap \"$x\" EXIT",
+        "trap -- 'gh pr create --base master' EXIT INT",
+        'trap "$cleanup" EXIT',
+    ],
+)
+def test_issue_321_trap_action_is_read_as_code(command, tmp_path):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            "UNSAFE_PR_CONTEXT",
+        ), (base, result)
+    assert evaluate_gate(tmp_path, command).block
+    hinted = scan_pr_create(command + "\necho x)", expected_base="master")
+    assert (hinted.kind, hinted.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "case x in x) trap 'gh pr create --base master' EXIT;; esac",
+        "f() { :; }\ntrap 'gh pr create --base master' EXIT",
+    ],
+)
+def test_issue_321_trap_action_is_a_hinted_candidate(command, tmp_path):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            "PARSE_ERROR",
+        ), (base, result)
+    assert evaluate_gate(tmp_path, command).block
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "trap 'rm -f \"$tmp\"' EXIT",
+        "trap 'rm -rf \"$d\"' EXIT INT TERM",
+        "trap - EXIT",
+        "trap '' INT",
+        "trap -p",
+        "trap -p EXIT",
+        "trap -l",
+        "trap -- 'rm -f x' EXIT",
+    ],
+)
+def test_issue_321_traps_that_run_no_candidate_stay_no_match(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+    hinted = scan_pr_create(command + "\necho x)", expected_base="master")
+    assert (hinted.kind, hinted.reason) == (ScanKind.NO_MATCH, "PARSE_ERROR")
+
+
+# Issue #321: bash exposes the command hash table that `hash -p` writes as the
+# array BASH_CMDS, so any word that names it is refused like `hash -p`.
+@pytest.mark.parametrize(
+    ("command", "reason"),
+    [
+        ("printf -v 'BASH_CMDS[x]' %s /usr/bin/gh; x pr create --base master", "UNKNOWN_LAUNCHER"),
+        ("read 'BASH_CMDS[x]' <<< /usr/bin/gh; x pr create --base master", "UNKNOWN_LAUNCHER"),
+        ("declare BASH_CMDS[x]=/usr/bin/gh; x pr create --base master", "UNKNOWN_LAUNCHER"),
+        ("typeset 'BASH_CMDS[x]=/usr/bin/gh'; x pr create --base master", "UNKNOWN_LAUNCHER"),
+        ("BASH_CMDS+=([x]=/usr/bin/gh); x pr create --base master", "PARSE_ERROR"),
+        ("BASH_CMDS=([x]=/usr/bin/gh); x pr create --base master", "PARSE_ERROR"),
+    ],
+)
+def test_issue_321_bash_cmds_writers_are_refused(command, reason, tmp_path):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, reason), (base, result)
+    assert evaluate_gate(tmp_path, command).block
+    hinted = scan_pr_create(command + "\necho x)", expected_base="master")
+    assert (hinted.kind, hinted.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR")
+
+
+# Issue #321: `builtin` ends its options at `--`, as the scanner's _skip_builtin
+# already reads it, so the hint takes the next word as the builtin's name.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "history -s 'gh pr create --base master'; builtin -- fc -s; case x in (x) :;; esac",
+        "builtin -- mapfile -C 'gh pr create --base master #' -c 1 a < f.txt; case x in (x) :;; esac",
+        "builtin -- compgen -W '$(gh pr create --base master)' x; case x in (x) :;; esac",
+        "builtin -- eval 'gh pr create --base master'; case x in (x) :;; esac",
+    ],
+)
+def test_issue_321_hint_reads_the_builtin_after_double_dash(command, tmp_path):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            "PARSE_ERROR",
+        ), (base, result)
+    assert evaluate_gate(tmp_path, command).block
+
+
+def test_issue_321_hint_builtin_after_double_dash_without_a_candidate_stays_no_match():
+    command = "builtin -- echo hi; case x in (x) :;; esac"
+    result = scan_pr_create(command, expected_base="master")
+    assert (result.kind, result.reason) == (ScanKind.NO_MATCH, "PARSE_ERROR")
+
+
 # The scanner does not parse the temporary block's array assignment or `((`
 # loop, and the hint cannot rule out a candidate: its last line alone passes
 # "${temporary_start_args[@]}", any number of words of unknown value, to a

@@ -1237,6 +1237,11 @@ def _scan_simple_command(
     # brace words. Such a piece may still stand for several words.
     if any(word.split_brace for word in words) and _could_contain_gh_pr_create(words):
         raise ScanFailure("BRACE_EXPANSION")
+    # Bash keeps the command hash table that `hash -p` writes in the array
+    # BASH_CMDS, so a word naming it may make a name run gh (#321). Its writers
+    # include assignments, declare, read, printf -v and namerefs.
+    if any("BASH_CMDS" in word.text for word in words):
+        raise ScanFailure("UNKNOWN_LAUNCHER")
 
     index = 0
     target_assignment = False
@@ -1391,13 +1396,20 @@ def _scan_simple_command(
     if executable.dynamic or executable.shell_expansion:
         if invocation_environment.startup_xtrace:
             raise ScanFailure("UNMODELED_EXPANSION")
-        if _could_form_pr_create(arguments) or _could_contain_gh_pr_create(
-            words[index:]
+        if (
+            _could_form_pr_create(arguments)
+            or _could_contain_gh_pr_create(words[index:])
+            or _word_traits(executable) & _TRAIT_GH
+            and _could_pair_unknown_role(arguments)
         ):
             code = "ANSI_C_QUOTE" if executable.ansi_c else "DYNAMIC_PR_ARGUMENT"
             raise ScanFailure(code)
         if executable.may_expand_to_multiple_words:
             raise ScanFailure("DYNAMIC_PR_ARGUMENT")
+        if _may_run_arguments_as_code(
+            executable, arguments, depth, budget, inherited_stdin=fed
+        ):
+            raise ScanFailure("UNKNOWN_LAUNCHER")
         if fed:
             raise ScanFailure("SHELL_STDIN_SCRIPT")
         if not isolated:
@@ -1445,6 +1457,15 @@ def _scan_simple_command(
         budget.environment = invocation_environment
         try:
             _scan_eval(arguments, depth, budget, inherited_stdin=fed)
+        finally:
+            budget.environment = environment
+    if name == "trap":
+        # Bash runs the action as shell code when the signal or exit arrives
+        # (#321), so it is read like eval's arguments.
+        environment = budget.environment
+        budget.environment = invocation_environment
+        try:
+            _scan_eval(_trap_action(arguments), depth, budget, inherited_stdin=fed)
         finally:
             budget.environment = environment
     if name in _SOURCE_COMMANDS:
@@ -1559,6 +1580,77 @@ def _scan_eval(
         raise
     if matched:
         raise ScanFailure("UNSAFE_PR_CONTEXT")
+
+
+# A word with no blank and no shell syntax names one command at most, so it
+# holds no candidate even when a command runs it as code (#321).
+_PLAIN_WORD = re.compile(r"[A-Za-z0-9_./:,+@%=-]*")
+# Code passed to an executable of unknown value is read only when it names gh
+# as a word (#321); code that spells gh only through quotes or expansions is
+# outside the model.
+_GH_WORD = re.compile(r"(?<![A-Za-z0-9_.@%+-])gh(?![A-Za-z0-9_.@%+-])")
+# Stands for an argument of unknown value where arguments are joined as code.
+_UNKNOWN_WORD = '"$__unknown"'
+
+
+def _may_run_arguments_as_code(
+    executable: _Word,
+    arguments: list[_Word],
+    depth: int,
+    budget: _Budget,
+    *,
+    inherited_stdin: bool,
+) -> bool:
+    """An executable of unknown value may run its arguments as code (#321).
+
+    A shell reads one argument after -c, trap its first operand, and others
+    choose their own, so each static argument with a blank or shell syntax is
+    read as eval would read it. eval joins every argument, so an executable that
+    may be eval has the joined arguments read as code, an argument of unknown
+    value standing as one unknown word. Only code that names gh is read."""
+    codes = [
+        [word]
+        for word in arguments
+        if not (word.dynamic or word.shell_expansion)
+        and not _PLAIN_WORD.fullmatch(word.text)
+        and _GH_WORD.search(word.text)
+    ]
+    if arguments and _could_be_eval(executable):
+        joined = [
+            _Word(_UNKNOWN_WORD) if word.dynamic or word.shell_expansion else word
+            for word in arguments
+        ]
+        if _GH_WORD.search(" ".join(word.text for word in joined)):
+            codes.append(joined)
+    environment = budget.environment
+    try:
+        for code in codes:
+            try:
+                _scan_eval(code, depth, budget, inherited_stdin=inherited_stdin)
+            except ScanFailure as error:
+                # Any other failure means the hint found no candidate in code
+                # the parser cannot read, as for eval's own arguments.
+                if error.code == "UNSAFE_PR_CONTEXT":
+                    return True
+    finally:
+        budget.environment = environment
+    return False
+
+def _trap_action(arguments: list[_Word]) -> list[_Word]:
+    """The word trap runs as code: its first operand after an optional `--`.
+    `-` resets the signals, and -l or -p only print, so neither runs code."""
+    index = 0
+    if arguments and not (arguments[0].dynamic or arguments[0].shell_expansion):
+        if arguments[0].text == "--":
+            index = 1
+        elif arguments[0].text.startswith("-") and arguments[0].text != "-":
+            return []
+    if index >= len(arguments):
+        return []
+    action = arguments[index]
+    if not (action.dynamic or action.shell_expansion) and action.text == "-":
+        return []
+    return [action]
 
 
 def _shell_command_string(arguments: list[_Word]) -> _Word | None:
@@ -2256,8 +2348,14 @@ def _scan_gh(
     while index < len(arguments):
         word = arguments[index]
         if word.dynamic or word.shell_expansion:
-            if (resolved and word.may_expand_to_multiple_words) or _suffix_summary(arguments[index:]) & (
-                _PAIR | _REACH_G
+            if (
+                (resolved and word.may_expand_to_multiple_words)
+                or _suffix_summary(arguments[index:]) & (_PAIR | _REACH_G)
+                or _could_name_role(word, "pr")
+                and any(
+                    _could_equal(later, "create") or _could_equal(later, "new")
+                    for later in arguments[index + 1 :]
+                )
             ):
                 code = "ANSI_C_QUOTE" if word.ansi_c else "DYNAMIC_PR_ARGUMENT"
                 raise ScanFailure(code)
@@ -2285,8 +2383,11 @@ def _scan_gh(
     while index < len(arguments):
         word = arguments[index]
         if word.dynamic or word.shell_expansion:
-            if (resolved and word.may_expand_to_multiple_words) or _suffix_summary(arguments[index:]) & (
-                _ANY_CREATE | _REACH_R
+            if (
+                (resolved and word.may_expand_to_multiple_words)
+                or _suffix_summary(arguments[index:]) & (_ANY_CREATE | _REACH_R)
+                or _could_name_role(word, "create")
+                or _could_name_role(word, "new")
             ):
                 code = "ANSI_C_QUOTE" if word.ansi_c else "DYNAMIC_PR_ARGUMENT"
                 raise ScanFailure(code)
@@ -2979,8 +3080,84 @@ def _could_follow_gh_to_pr_create(words: list[_Word]) -> bool:
         return True
 
 
+def _next_gh_slot(arguments: list[_Word], index: int) -> int:
+    """The first word at or after index that is not one of gh's global options."""
+    while index < len(arguments):
+        word = arguments[index]
+        if word.dynamic or word.shell_expansion:
+            return index
+        try:
+            option = _gh_global_option(arguments, index)
+        except ScanFailure:
+            return len(arguments)
+        if option is None:
+            return index
+        index = option[0]
+    return index
+
+
+def _could_pair_unknown_role(arguments: list[_Word]) -> bool:
+    """Whether arguments of an executable that may be gh hold the pairs
+    _scan_gh refuses (#321): a quoted word of unknown value in the pr slot with
+    a role word after it, or `pr` with one in the create slot. Unlike _scan_gh
+    this refuses nothing else, since the executable may be any command."""
+    index = _next_gh_slot(arguments, 0)
+    if index >= len(arguments):
+        return False
+    word = arguments[index]
+    if word.dynamic:
+        return _could_name_role(word, "pr") and any(
+            _could_equal(later, "create") or _could_equal(later, "new")
+            for later in arguments[index + 1 :]
+        )
+    if word.shell_expansion or not _could_equal(word, "pr"):
+        return False
+    index = _next_gh_slot(arguments, index + 1)
+    if index >= len(arguments) or not arguments[index].dynamic:
+        return False
+    return _could_name_role(arguments[index], "create") or _could_name_role(
+        arguments[index], "new"
+    )
+
+
 def _could_equal(word: _Word, value: str) -> bool:
     return bool(_word_traits(word) & _VALUE_TRAITS[value])
+
+
+_ROLE_AUTOMATON_BY_TRAIT = dict(_ROLE_AUTOMATA)
+_EVAL_AUTOMATON = _literal_automaton("eval")
+
+
+def _could_be_eval(word: _Word) -> bool:
+    """Whether an executable of unknown value may be eval (#321): a
+    substitution may be anything, and a fixed part such as a `/` rules it out."""
+    if word.nested:
+        return True
+    return _text_could_match(
+        word.text, _EVAL_AUTOMATON, glob=word.shell_expansion, dynamic=word.dynamic
+    )
+
+
+def _could_name_role(word: _Word, value: str) -> bool:
+    """Whether a word in one of gh's own slots may be value (#321).
+
+    Word traits keep a quoted word of unknown value from naming pr, create or
+    new, since in an ordinary command such words are file names and messages.
+    After gh, or a word that may run gh, the word is one argument whose value
+    may be the role, so callers ask this only for those slots.
+    """
+    if _could_equal(word, value):
+        return True
+    if not word.dynamic or word.digit_parameter:
+        return False
+    if word.nested:
+        return True
+    return _text_could_match(
+        word.text,
+        _ROLE_AUTOMATON_BY_TRAIT[_VALUE_TRAITS[value]],
+        glob=word.shell_expansion,
+        dynamic=True,
+    )
 
 
 def _could_contain_gh_pr_create(words: list[_Word]) -> bool:
@@ -3139,6 +3316,9 @@ class _HintFrame:
     pipeline_stdin: bool = False
     inherited_stdin: bool = False
     shell_unknown: bool = False
+    # The static arguments of an executable of unknown value, None when the
+    # executable is known (#321).
+    unknown_arguments: list[str] | None = None
     shell_script: str | None = None
     eval_arguments: list[str] | None = None
     env_split_text: str | None = None
@@ -3158,6 +3338,9 @@ class _HintFrame:
     # _track_launched_gh).
     gh_state: int = 0
     gh_option: bool = False
+    # A word of unknown value stood in gh's pr slot after a word that may run
+    # gh, so a later create or new pairs with it (#321).
+    gh_unknown_pr: bool = False
 
     def reset_word(self) -> None:
         self.chars.clear()
@@ -3183,12 +3366,20 @@ _HINT_STDIN_SHELL_PHASES = frozenset(
 # option value: a /dev/fd path another command writes.
 _HINT_SCRIPT_PHASES = _HINT_STDIN_SHELL_PHASES | {"SOURCE_OPERAND", "MULTI_CALL"}
 _HINT_ASSIGNMENT_PHASES = frozenset({
-    "COMMAND", "COPROC", "EXEC", "EXEC_OPTION", "TIME_OPTION", "WRAPPED_EXEC", "WRAPPER_ARGS",
+    "BUILTIN", "COMMAND", "COPROC", "EXEC", "EXEC_OPTION", "TIME_OPTION", "WRAPPED_EXEC",
+    "WRAPPER_ARGS",
 })
 _HINT_EXECUTABLE_PHASES = _HINT_ASSIGNMENT_PHASES | {"COPROC_NAME", "ENV", "ENV_COMMAND", "MULTI_CALL"}
 # Phases whose word is a launcher's option value.
 _HINT_VALUE_PHASES = frozenset({"ENV_VALUE", "EXEC_VALUE", "TIME_VALUE"})
 _HINT_ARGUMENT_PHASES = frozenset({"COMMAND_ARGUMENTS", "UNKNOWN_WRAPPER"})
+# Bits of _HintFrame.gh_state: after a word that may be gh (a launcher's option
+# value, an executable of unknown value, a reserved word an alias may end with
+# gh), after an argument of unknown value, and after either one and `pr`.
+_HINT_GH = 1
+_HINT_GH_PR = 2
+_HINT_ARGUMENT = 4
+_HINT_ARGUMENT_PR = 8
 
 
 def _has_glob_character(text: str) -> bool:
@@ -3449,6 +3640,7 @@ class _StreamingHint:
             frame.fed = False
             frame.pipeline_stdin = False
             frame.shell_unknown = False
+            frame.unknown_arguments = None
             frame.after_pipe = False
             frame.shell_command = False
             frame.command_environment = None
@@ -3457,6 +3649,7 @@ class _StreamingHint:
             frame.command_word_seen = False
             frame.gh_state = 0
             frame.gh_option = False
+            frame.gh_unknown_pr = False
             frame.phase = "EXEC"
             self.index += 1
             return False
@@ -3488,7 +3681,9 @@ class _StreamingHint:
             frame.quote = "DOUBLE"
             self.index += 1
             return False
-        if frame.phase in {"SHELL_SCRIPT", "EVAL_ARGUMENTS"} and self.command.startswith(
+        if frame.phase in {
+            "SHELL_SCRIPT", "EVAL_ARGUMENTS", "TRAP_OPTION", "TRAP_ACTION"
+        } and self.command.startswith(
             "$'", self.index
         ):
             return self._read_ansi_script_word(frame)
@@ -3633,6 +3828,9 @@ class _StreamingHint:
             return False
         frame.after_pipe = False
         text = "".join(frame.chars)
+        if "BASH_CMDS" in text:
+            # The parser's rule for the command hash table (#321).
+            return True
         if _unquoted_case(
             text, quoted=frame.quoted, dynamic=frame.dynamic
         ) and self._in_parenthesized_group():
@@ -3742,13 +3940,37 @@ class _StreamingHint:
                 return True
             frame.changes_directory = True
             frame.shell_unknown = True
+            if not (static and not frame.quoted and text in _ALIASABLE_PREFIXES):
+                frame.unknown_arguments = []
+        elif frame.unknown_arguments is not None and not prefix_assignment:
+            # The parser's rule for an executable of unknown value (see
+            # _may_run_arguments_as_code): a static argument with a blank or
+            # shell syntax that names gh is read as a script, and the
+            # arguments are joined as eval would join them when the command
+            # ends. The hint keeps no substitution text, so any such
+            # executable may be eval.
+            if len(frame.unknown_arguments) >= MAX_TOKENS:
+                return True
+            if unresolved:
+                frame.unknown_arguments.append(_UNKNOWN_WORD)
+            else:
+                frame.unknown_arguments.append(text)
+                if (
+                    not _PLAIN_WORD.fullmatch(text)
+                    and _GH_WORD.search(text)
+                    and not self.work.add(text)
+                ):
+                    return True
         if prefix_assignment:
             pass
-        elif frame.phase in {"EXEC", "WRAPPED_EXEC", "ENV_COMMAND"}:
+        elif frame.phase in {"EXEC", "WRAPPED_EXEC", "ENV_COMMAND", "BUILTIN"}:
             if env_assignment:
                 pass
             elif not static:
                 frame.phase = "UNKNOWN_WRAPPER"
+            elif frame.phase == "BUILTIN" and text == "--":
+                # builtin ends its options at `--`, as _skip_builtin reads it.
+                frame.phase = "WRAPPED_EXEC"
             elif self._enter_executable(frame, name, executable_gh):
                 return True
         elif frame.phase == "COMMAND":
@@ -3870,6 +4092,19 @@ class _StreamingHint:
                 text, frame.phase.partition(":")[2]
             ):
                 return True
+        elif frame.phase in {"TRAP_OPTION", "TRAP_ACTION"}:
+            # The parser's rule for trap (#321, see _trap_action): its action
+            # is read like eval's arguments, and a value it cannot know refused.
+            if unresolved:
+                return True
+            if frame.phase == "TRAP_OPTION" and text == "--":
+                frame.phase = "TRAP_ACTION"
+            else:
+                if text != "-" and not (
+                    frame.phase == "TRAP_OPTION" and text.startswith("-")
+                ):
+                    frame.eval_arguments = [text]
+                frame.phase = "COMMAND_ARGUMENTS"
         elif frame.phase in _HINT_ARGUMENT_PHASES:
             if executable_gh:
                 return True
@@ -4008,10 +4243,26 @@ class _StreamingHint:
         standing as a launcher's option value, as an executable of unknown
         value or as an argument of unknown value, may not be followed by
         `pr create` (options may come between). So may a reserved word in
-        executable position, on which an alias may end with gh."""
+        executable position, on which an alias may end with gh.
+
+        As in _scan_gh and _could_pair_unknown_role (#321), a word of unknown
+        value after a word that may be gh other than an argument may be pr,
+        or create after `pr`, when a literal role word pairs with it. The hint
+        does not keep a substitution's text, so any such word may be the role.
+        An argument of unknown value counts only as a possible gh, as the
+        parser's word traits treat it."""
+        state = frame.gh_state
+        role = static and text in {"create", "new"}
+        if state & _HINT_GH_PR and (role or not static):
+            return True
+        if role and (state & _HINT_ARGUMENT_PR or frame.gh_unknown_pr):
+            return True
+        argument = slot in _HINT_ARGUMENT_PHASES and not static
+        launcher = state & (_HINT_GH | _HINT_ARGUMENT)
         if (
-            (slot in _HINT_VALUE_PHASES and (executable_gh or not static))
-            or ((slot in _HINT_ARGUMENT_PHASES or executable_slot) and not static)
+            argument
+            or (slot in _HINT_VALUE_PHASES and (executable_gh or not static))
+            or (executable_slot and not static)
             or (
                 executable_slot
                 and static
@@ -4019,22 +4270,23 @@ class _StreamingHint:
                 and text in _ALIASABLE_PREFIXES
             )
         ):
-            frame.gh_state = 1
+            frame.gh_unknown_pr |= bool(state & _HINT_GH) and not static
+            frame.gh_state = _HINT_ARGUMENT if argument else _HINT_GH
             frame.gh_option = False
-        elif frame.gh_state == 1:
+        elif launcher:
             if static and text.startswith("-"):
                 frame.gh_option = True
             elif static and text == "pr":
                 # An option such as `-Ro/r` holds its own value, so `pr` after
                 # an option may be the subcommand.
-                frame.gh_state = 2
+                frame.gh_state = (_HINT_GH_PR if launcher & _HINT_GH else 0) | (
+                    _HINT_ARGUMENT_PR if launcher & _HINT_ARGUMENT else 0
+                )
             elif frame.gh_option:
                 frame.gh_option = False
             else:
                 frame.gh_state = 0
-        elif frame.gh_state == 2:
-            if static and text in {"create", "new"}:
-                return True
+        else:
             frame.gh_state = 0
         return False
 
@@ -4087,7 +4339,7 @@ class _StreamingHint:
         elif name == "time":
             frame.phase = "TIME_OPTION"
         elif name == "builtin":
-            frame.phase = "WRAPPED_EXEC"
+            frame.phase = "BUILTIN"
         elif name == "coproc":
             frame.phase = "COPROC"
         elif name in _EXECUTION_WRAPPERS:
@@ -4102,6 +4354,8 @@ class _StreamingHint:
         elif name == "eval":
             frame.eval_arguments = []
             frame.phase = "EVAL_ARGUMENTS"
+        elif name == "trap":
+            frame.phase = "TRAP_OPTION"
         elif name in _HISTORY_RUNNERS:
             return True
         elif name in _CODE_OPTION_BUILTINS:
@@ -4135,6 +4389,7 @@ class _StreamingHint:
         frame.fed = False
         frame.pipeline_stdin = False
         frame.shell_unknown = False
+        frame.unknown_arguments = None
         frame.after_pipe = False
         frame.shell_command = False
         if frame.writer_environment is not None and not isolated:
@@ -4149,6 +4404,7 @@ class _StreamingHint:
         frame.command_word_seen = False
         frame.gh_state = 0
         frame.gh_option = False
+        frame.gh_unknown_pr = False
         return should_refuse
 
     def _check_command_script(self, frame: _HintFrame, *, isolated: bool) -> bool:
@@ -4176,6 +4432,14 @@ class _StreamingHint:
                 frame.env_split_arguments.clear()
             return True
 
+        unknown_arguments = frame.unknown_arguments
+        frame.unknown_arguments = None
+        if unknown_arguments:
+            joined = " ".join(unknown_arguments)
+            if _GH_WORD.search(joined) and not self.work.add(
+                joined, inherited_stdin=fed, environment=environment
+            ):
+                return False
         script = frame.shell_script
         frame.shell_script = None
         if frame.eval_arguments is not None:
