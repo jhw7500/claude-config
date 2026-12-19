@@ -2027,6 +2027,7 @@ def test_issue_321_quoted_unknown_role_word_is_a_hinted_candidate(command, tmp_p
         '"$cmd" "$a" "$b"',
         '"$VENV/bin/python" -m pytest "$t"',
         'cat "$(ls)" "$(ls)" "$(ls)"',
+        'for f in a b; do pr -h "$t" "$f"; done',
     ],
 )
 def test_issue_321_unknown_words_without_a_role_partner_stay_no_match(command):
@@ -2317,11 +2318,37 @@ def test_issue_325_unknown_literal_option_before_unknown_role_words_is_refused(
     assert evaluate_gate(tmp_path, command).block
 
 
-# Until #325 an option gh does not know ended the scan, so this passed (#321).
-# After a reserved word an alias may end with gh, and -h may be a flag, so "$t"
-# may be create, as in `for p in create; do pr "$p" --base master; done`.
-def test_issue_325_unknown_option_after_pr_behind_a_reserved_word_is_refused(tmp_path):
-    command = 'for f in a b; do pr -h "$t" "$f"; done'
+# After a reserved word or `{` an alias may end with gh, but gh is not a literal
+# word there, so as for an executable of unknown value (#321) a role word of
+# unknown value needs a literal role partner, and an option gh does not know
+# ends the path (review-fix round 1, A-R1-002).
+@pytest.mark.parametrize(
+    "command",
+    [
+        '{ "$a" "$b"; }',
+        'for f in a b; do "$cmd" "$f"; done',
+        'if true; then "$EDITOR" "$file"; fi',
+    ],
+)
+def test_issue_325_unknown_words_after_a_reserved_word_stay_no_match(command, tmp_path):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+    assert not evaluate_gate(tmp_path, command).block
+
+
+# A role word of unknown value after a reserved word still pairs with a literal
+# one, also behind an option whose value is unknown.
+@pytest.mark.parametrize(
+    "command",
+    [
+        'for p in create; do pr "$p" --base master; done',
+        'for f in a; do pr -R"$r" "$y" --base master; done',
+    ],
+)
+def test_issue_325_role_word_after_a_reserved_word_with_a_literal_partner_is_refused(
+    command, tmp_path
+):
     for base in (None, "master"):
         result = scan_pr_create(command, expected_base=base)
         assert (result.kind, result.reason) == (
@@ -2389,6 +2416,36 @@ def test_issue_325_test_bracket_after_a_reserved_word_stays_no_match(command):
     ],
 )
 def test_issue_325_unknown_executable_with_a_candidate_script_holding_an_expansion_is_refused(
+    command, tmp_path
+):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            "UNKNOWN_LAUNCHER",
+        ), (base, result)
+    assert evaluate_gate(tmp_path, command).block
+    hinted = scan_pr_create(command + "\necho x)", expected_base="master")
+    assert (hinted.kind, hinted.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR")
+
+
+# The text of an argument with an expansion is read in addition to the joined
+# reading that keeps it one unknown word, never in its place: its own syntax may
+# comment out or quote the words after it, while eval reads the expanded value,
+# where a backslash from $b or the substitution escapes the blank before `#`
+# (review-fix round 1, A-R1-001). The last three were refused before as well.
+@pytest.mark.parametrize(
+    "command",
+    [
+        r"""a=eval; "$a" "x=$(printf '\\') #gh" gh 'pr create'""",
+        '"$a" "x=$b #gh" gh \'pr create\'',
+        '"$a" "x=$b #gh" "gh pr" create',
+        '"$a" "x=$b \'gh" gh \'pr create\'',
+        '"$a" "x=$b \\"gh" gh \'pr create\'',
+        '"$a" "x=$b <<gh" gh \'pr create\'',
+    ],
+)
+def test_issue_325_expansion_text_does_not_replace_the_unknown_word_in_joined_code(
     command, tmp_path
 ):
     for base in (None, "master"):

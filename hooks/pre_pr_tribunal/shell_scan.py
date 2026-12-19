@@ -1609,8 +1609,11 @@ def _may_run_arguments_as_code(
     may be eval has the joined arguments read as code, an argument of unknown
     value standing as one unknown word. Only code that names gh is read.
 
-    An argument with an expansion whose text names gh is read as its text, the
-    expansion staying an expansion of unknown value (#325)."""
+    An argument with an expansion whose text names gh is also read as its text,
+    alone and in a second joined code, the expansion staying an expansion of
+    unknown value (#325). The first joined code still keeps it one unknown word:
+    its text's own syntax may comment out or quote the words after it, while
+    eval reads the expanded value, where a backslash it holds escapes them."""
     codes = [
         [_Word(word.text) if word.dynamic or word.shell_expansion else word]
         for word in arguments
@@ -1618,13 +1621,24 @@ def _may_run_arguments_as_code(
     ]
     if arguments and _could_be_eval(executable):
         joined = [
-            word
-            if not (word.dynamic or word.shell_expansion)
-            else _Word(word.text if _GH_WORD.search(word.text) else _UNKNOWN_WORD)
+            _Word(_UNKNOWN_WORD) if word.dynamic or word.shell_expansion else word
             for word in arguments
         ]
         if _GH_WORD.search(" ".join(word.text for word in joined)):
             codes.append(joined)
+        if any(
+            (word.dynamic or word.shell_expansion) and _GH_WORD.search(word.text)
+            for word in arguments
+        ):
+            codes.append(
+                [
+                    _Word(word.text)
+                    if (word.dynamic or word.shell_expansion)
+                    and _GH_WORD.search(word.text)
+                    else kept
+                    for word, kept in zip(arguments, joined)
+                ]
+            )
     environment = budget.environment
     try:
         for code in codes:
@@ -2344,7 +2358,11 @@ def _env_short_option(value: str) -> tuple[str, str] | None:
 
 
 def _scan_gh(
-    arguments: list[_Word], expected_base: str | None = None, *, resolved: bool = False
+    arguments: list[_Word],
+    expected_base: str | None = None,
+    *,
+    resolved: bool = False,
+    literal_gh: bool = True,
 ) -> bool:
     index = 0
     target_override = False
@@ -2359,7 +2377,9 @@ def _scan_gh(
                     _could_equal(later, "create") or _could_equal(later, "new")
                     for later in arguments[index + 1 :]
                 )
-                or _could_reach_gh_role(arguments, index, "pr")
+                or _could_reach_gh_role(
+                    arguments, index, "pr", any_command=not literal_gh
+                )
             ):
                 code = "ANSI_C_QUOTE" if word.ansi_c else "DYNAMIC_PR_ARGUMENT"
                 raise ScanFailure(code)
@@ -2373,7 +2393,9 @@ def _scan_gh(
         if value.startswith("-"):
             if _suffix_summary(arguments[index + 1 :]) & (
                 _LITERAL_PAIR | _REACH_G | _REACH_GV
-            ) or _could_reach_gh_role(arguments, index, "pr"):
+            ) or _could_reach_gh_role(
+                arguments, index, "pr", any_command=not literal_gh
+            ):
                 raise ScanFailure("UNKNOWN_GH_OPTION")
             return False
         break
@@ -2392,7 +2414,9 @@ def _scan_gh(
                 or _suffix_summary(arguments[index:]) & (_ANY_CREATE | _REACH_R)
                 or _could_name_role(word, "create")
                 or _could_name_role(word, "new")
-                or _could_reach_gh_role(arguments, index, "create")
+                or _could_reach_gh_role(
+                    arguments, index, "create", any_command=not literal_gh
+                )
             ):
                 code = "ANSI_C_QUOTE" if word.ansi_c else "DYNAMIC_PR_ARGUMENT"
                 raise ScanFailure(code)
@@ -2405,7 +2429,9 @@ def _scan_gh(
         if word.text.startswith("-"):
             if _suffix_summary(arguments[index + 1 :]) & (
                 _ANY_CREATE | _REACH_R | _REACH_RV
-            ) or _could_reach_gh_role(arguments, index, "create"):
+            ) or _could_reach_gh_role(
+                arguments, index, "create", any_command=not literal_gh
+            ):
                 raise ScanFailure("UNKNOWN_GH_OPTION")
             return False
         break
@@ -3076,11 +3102,13 @@ def _could_form_pr_create(words: list[_Word]) -> bool:
 
 def _could_follow_gh_to_pr_create(words: list[_Word]) -> bool:
     """Whether gh followed by these words may form `gh … pr create` or
-    `gh … pr new`, as after a reserved word an alias may end with gh."""
+    `gh … pr new`, as after a reserved word an alias may end with gh. gh is
+    no literal word there, so a role word of unknown value needs a literal
+    partner, as for an executable of unknown value (#321, #325)."""
     if _could_form_pr_create(words):
         return True
     try:
-        return _scan_gh(words)
+        return _scan_gh(words, literal_gh=False)
     except ScanFailure:
         return True
 
@@ -3111,8 +3139,9 @@ def _could_reach_gh_role(
     gh's global options as _gh_global_option does, and any other option with
     or without a value.
 
-    With any_command the executable may be any command, so as #321 asks of
-    such arguments, a word of unknown value in the pr slot needs a literal
+    With any_command the executable may be any command, or gh is no literal
+    word, as after a reserved word an alias may end with it, so as #321 asks
+    of such arguments, a word of unknown value in the pr slot needs a literal
     role word after it, only a word of unknown value fills the create slot,
     and an option gh does not know ends the path.
 
@@ -3378,8 +3407,9 @@ class _HintFrame:
     inherited_stdin: bool = False
     shell_unknown: bool = False
     # The static arguments of an executable of unknown value, None when the
-    # executable is known (#321).
-    unknown_arguments: list[str] | None = None
+    # executable is known (#321): each as the joined reading keeps it, and as
+    # read with the text of an expansion that names gh (#325).
+    unknown_arguments: list[tuple[str, str]] | None = None
     shell_script: str | None = None
     eval_arguments: list[str] | None = None
     env_split_text: str | None = None
@@ -4010,13 +4040,16 @@ class _StreamingHint:
             # arguments are joined as eval would join them when the command
             # ends. The hint keeps no substitution text, so any such
             # executable may be eval. An argument with an expansion whose
-            # text names gh is read as its text, as the parser reads it (#325).
+            # text names gh is also read as its text, as the parser reads it,
+            # while the first joined reading keeps it one unknown word (#325).
             if len(frame.unknown_arguments) >= MAX_TOKENS:
                 return True
             if unresolved and not _GH_WORD.search(text):
-                frame.unknown_arguments.append(_UNKNOWN_WORD)
+                frame.unknown_arguments.append((_UNKNOWN_WORD, _UNKNOWN_WORD))
             else:
-                frame.unknown_arguments.append(text)
+                frame.unknown_arguments.append(
+                    (_UNKNOWN_WORD if unresolved else text, text)
+                )
                 if (
                     not _PLAIN_WORD.fullmatch(text)
                     and _GH_WORD.search(text)
@@ -4497,11 +4530,13 @@ class _StreamingHint:
         unknown_arguments = frame.unknown_arguments
         frame.unknown_arguments = None
         if unknown_arguments:
-            joined = " ".join(unknown_arguments)
-            if _GH_WORD.search(joined) and not self.work.add(
-                joined, inherited_stdin=fed, environment=environment
-            ):
-                return False
+            kept = " ".join(pair[0] for pair in unknown_arguments)
+            read = " ".join(pair[1] for pair in unknown_arguments)
+            for joined in (kept,) if read == kept else (kept, read):
+                if _GH_WORD.search(joined) and not self.work.add(
+                    joined, inherited_stdin=fed, environment=environment
+                ):
+                    return False
         script = frame.shell_script
         frame.shell_script = None
         if frame.eval_arguments is not None:
