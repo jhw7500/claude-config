@@ -676,6 +676,16 @@ class _Parser:
                     pieces.append(self.command[self.index : end])
                     self.index = end
                     continue
+            if char == "~" and (
+                self.index == start
+                or word.assignment
+                and self.command[self.index - 1] in "=:"
+            ):
+                # Issue #317: bash replaces a tilde prefix at the start of a word,
+                # or after the `=` or a `:` of an assignment-shaped word, with
+                # $HOME, $OLDPWD, $PWD or a home directory: one word of a value
+                # the command can set.
+                word.dynamic = word.shell_expansion = True
             if char in "?*+@!" and self._peek(1) == "(":
                 raise ScanFailure("UNMODELED_EXPANSION")
             if char in "*?[{}":
@@ -1460,13 +1470,12 @@ def _scan_eval(
     ):
         index = 1
 
-    pieces = []
-    for word in arguments[index:]:
-        piece = word.text
-        if word.dynamic:
-            piece += "${__PRE_PR_TRIBUNAL_DYNAMIC__}"
-        pieces.append(piece)
-    command = " ".join(pieces)
+    if any(word.dynamic or word.shell_expansion for word in arguments[index:]):
+        # eval runs the expanded value as shell code, so a value the scanner
+        # cannot know may hold any command, even inside an assignment such as
+        # `eval a=~` (#317). The hint refuses the same arguments.
+        raise ScanFailure("UNSAFE_PR_CONTEXT")
+    command = " ".join(word.text for word in arguments[index:])
     if not command:
         return
 
@@ -2684,6 +2693,16 @@ def _text_could_match(
             ):
                 states[position + 2] |= automaton.anything[mask]
                 furthest = max(furthest, position + 2)
+        if dynamic and char == "~" and (position == 0 or text[position - 1] in "=:"):
+            # A tilde prefix, up to the next slash, may be any value (#317).
+            end = text.find("/", position + 1)
+            end = length if end < 0 else end
+            spent += end - position
+            if position + spent >= allowance:
+                _match_steps[0] += position + spent
+                return True
+            states[end] |= automaton.anything[mask]
+            furthest = max(furthest, end)
         position += 1
     _match_steps[0] += position + spent
     return bool(states[length] & automaton.accept)
@@ -3413,6 +3432,13 @@ class _StreamingHint:
                     self._append(frame, piece)
                 self.index = end
                 return False
+        if char == "~" and (
+            not frame.started
+            or frame.assignment
+            and self.command[self.index - 1] in "=:"
+        ):
+            # The parser's rule for a tilde prefix (#317).
+            frame.dynamic = frame.shell_expansion = True
         if char in "?*+@!" and self._peek(1) == "(":
             return True
         frame.shell_expansion |= char in "*?[{}"
@@ -3876,20 +3902,28 @@ class _StreamingHint:
             if unresolved or len(frame.eval_arguments) >= MAX_TOKENS:
                 return True
             frame.eval_arguments.append(text)
-        if self._track_launched_gh(frame, slot, text, static, executable_gh):
+        if self._track_launched_gh(
+            frame, slot, text, static, executable_gh, executable_slot
+        ):
             return True
         frame.reset_word()
         return False
 
     @staticmethod
     def _track_launched_gh(
-        frame: _HintFrame, slot: str, text: str, static: bool, executable_gh: bool
+        frame: _HintFrame,
+        slot: str,
+        text: str,
+        static: bool,
+        executable_gh: bool,
+        executable_slot: bool,
     ) -> bool:
         """The parser's rule for words a command may run: a word that may be gh,
-        standing as a launcher's option value or as an argument of unknown
-        value, may not be followed by `pr create` (options may come between)."""
+        standing as a launcher's option value, as an executable of unknown
+        value or as an argument of unknown value, may not be followed by
+        `pr create` (options may come between)."""
         if (slot in _HINT_VALUE_PHASES and (executable_gh or not static)) or (
-            slot in _HINT_ARGUMENT_PHASES and not static
+            (slot in _HINT_ARGUMENT_PHASES or executable_slot) and not static
         ):
             frame.gh_state = 1
             frame.gh_option = False
