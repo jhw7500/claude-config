@@ -228,6 +228,13 @@ _MODELED_SHELLS = frozenset({"sh", "bash", "dash"})
 _MULTI_CALL_BINARIES = frozenset({"busybox", "toybox"})
 _SOURCE_COMMANDS = frozenset({"source", "."})
 _DIRECTORY_MUTATORS = _SOURCE_COMMANDS | {"cd", "pushd", "popd", "eval"}
+# Issue #321: in a non-interactive bash 5.1.16 these builtins run code the gate
+# cannot read. `fc` runs a history line (`history -s` stores one); with one of
+# its listed options, `mapfile` (and `readarray`) or `compgen` runs a command
+# string (`-C`), `compgen` expands a word list (`-W`), and `hash` makes a name run
+# a path (`-p`).
+_HISTORY_RUNNERS = frozenset({"fc"})
+_CODE_OPTION_BUILTINS = {"mapfile": "C", "readarray": "C", "compgen": "CW", "hash": "p"}
 _ISOLATED_COMMAND_OPERATORS = frozenset({"|", "&"})
 # Options with which a shell only prints and exits.
 _SHELL_EXIT_OPTIONS = frozenset({"--help", "--version"})
@@ -386,6 +393,26 @@ _PARAMETER_SPECIALS = frozenset("?$!#*@-")
 
 
 _ARRAY_ALL_ELEMENTS = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\[@\]")
+
+
+def _previous_logical_character(command: str, index: int) -> str:
+    """The character before index once bash has removed each backslash-newline (#321)."""
+    while command[index - 2 : index] == "\\\n":
+        index -= 2
+    return command[index - 1 : index]
+
+
+def _names_code_option(text: str, letters: str) -> bool:
+    """An option word that holds one of letters, alone or among others (#321)."""
+    return text.startswith("-") and any(letter in text[1:] for letter in letters)
+
+
+def _runs_code_through_option(name: str, words: list[_Word]) -> bool:
+    letters = _CODE_OPTION_BUILTINS.get(name)
+    return letters is not None and any(
+        word.dynamic or word.shell_expansion or _names_code_option(word.text, letters)
+        for word in words
+    )
 
 
 def _starts_field_splitting_expansion(text: str, dollar: int) -> bool:
@@ -710,12 +737,13 @@ class _Parser:
             if char == "~" and (
                 self.index == start
                 or word.assignment
-                and self.command[self.index - 1] in "=:"
+                and _previous_logical_character(self.command, self.index) in ("=", ":")
             ):
                 # Issue #317: bash replaces a tilde prefix at the start of a word,
                 # or after the `=` or a `:` of an assignment-shaped word, with
                 # $HOME, $OLDPWD, $PWD or a home directory: one word of a value
-                # the command can set.
+                # the command can set. A backslash-newline between them is
+                # removed before words are split (#321).
                 word.dynamic = word.shell_expansion = True
             if char in "?*+@!" and self._peek(1) == "(":
                 raise ScanFailure("UNMODELED_EXPANSION")
@@ -1376,6 +1404,8 @@ def _scan_simple_command(
             budget.environment = replace(budget.environment, directory_unknown=True)
         return False
     name = _basename(executable.text)
+    if name in _HISTORY_RUNNERS or _runs_code_through_option(name, arguments):
+        raise ScanFailure("UNKNOWN_LAUNCHER")
     if name == "gh":
         matched = _scan_gh(arguments, expected_base=expected_base, resolved=True)
         if any(word.may_expand_to_multiple_words for word in arguments):
@@ -3484,9 +3514,9 @@ class _StreamingHint:
         if char == "~" and (
             not frame.started
             or frame.assignment
-            and self.command[self.index - 1] in "=:"
+            and _previous_logical_character(self.command, self.index) in ("=", ":")
         ):
-            # The parser's rule for a tilde prefix (#317).
+            # The parser's rule for a tilde prefix (#317, #321).
             frame.dynamic = frame.shell_expansion = True
         if char in "?*+@!" and self._peek(1) == "(":
             return True
@@ -3833,6 +3863,13 @@ class _StreamingHint:
                 return True
         elif frame.phase == "TIME_VALUE":
             frame.phase = "TIME_OPTION"
+        elif frame.phase.startswith("CODE_OPTIONS:"):
+            # The parser's rule for a builtin that runs code through an option
+            # (#321): a word of unknown value may be that option.
+            if executable_gh or unresolved or _names_code_option(
+                text, frame.phase.partition(":")[2]
+            ):
+                return True
         elif frame.phase in _HINT_ARGUMENT_PHASES:
             if executable_gh:
                 return True
@@ -4065,6 +4102,10 @@ class _StreamingHint:
         elif name == "eval":
             frame.eval_arguments = []
             frame.phase = "EVAL_ARGUMENTS"
+        elif name in _HISTORY_RUNNERS:
+            return True
+        elif name in _CODE_OPTION_BUILTINS:
+            frame.phase = "CODE_OPTIONS:" + _CODE_OPTION_BUILTINS[name]
         elif name in _ENVIRONMENT_WRITERS:
             frame.writer_environment = frame.environment
             frame.phase = "UNKNOWN_WRAPPER"
@@ -4195,7 +4236,9 @@ class _StreamingHint:
             return
         if parent.kind == "COMMAND":
             if closed.compound:
-                parent.phase = "ARGS"
+                # After a subshell bash accepts no word, but after the `(` of a
+                # case pattern the next word starts a command (#321).
+                parent.phase = "EXEC"
                 parent.after_pipe = False
             else:
                 parent.started = True
