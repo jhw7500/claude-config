@@ -245,6 +245,11 @@ _SHELL_CONTROL_PREFIXES = {
     "until",
     "while",
 }
+# Bash in its default mode expands an alias on a reserved word in command
+# position before it reads the word as reserved (bash 5.1.16 does so for every
+# reserved word; POSIX mode for none). An alias such as `alias do='do gh'` keeps
+# the word's syntax and makes the words after it gh's arguments (#318).
+_ALIASABLE_PREFIXES = _SHELL_CONTROL_PREFIXES | {"coproc", "time"}
 _TIME_FLAGS = {
     "-a",
     "--append",
@@ -1236,9 +1241,9 @@ def _scan_simple_command(
             and not executable.quoted
             and not executable.dynamic
         ):
-            if _could_form_pr_create(words[index + 1 :]) or _could_contain_gh_pr_create(
-                words[index:]
-            ):
+            if _could_follow_gh_to_pr_create(
+                words[index + 1 :]
+            ) or _could_contain_gh_pr_create(words[index:]):
                 raise ScanFailure("DYNAMIC_PR_ARGUMENT")
             control_context = True
             index += 1
@@ -1246,6 +1251,12 @@ def _scan_simple_command(
         if executable.dynamic or executable.shell_expansion:
             break
         name = _basename(executable.text)
+        if (
+            not executable.quoted
+            and executable.text in _ALIASABLE_PREFIXES
+            and _could_follow_gh_to_pr_create(words[index + 1 :])
+        ):
+            raise ScanFailure("DYNAMIC_PR_ARGUMENT")
         if not executable.quoted and name in _SHELL_CONTROL_PREFIXES:
             control_context = True
             index += 1
@@ -2900,6 +2911,17 @@ def _could_form_pr_create(words: list[_Word]) -> bool:
     )
 
 
+def _could_follow_gh_to_pr_create(words: list[_Word]) -> bool:
+    """Whether gh followed by these words may form `gh … pr create` or
+    `gh … pr new`, as after a reserved word an alias may end with gh."""
+    if _could_form_pr_create(words):
+        return True
+    try:
+        return _scan_gh(words)
+    except ScanFailure:
+        return True
+
+
 def _could_equal(word: _Word, value: str) -> bool:
     return bool(_word_traits(word) & _VALUE_TRAITS[value])
 
@@ -3921,19 +3943,29 @@ class _StreamingHint:
         """The parser's rule for words a command may run: a word that may be gh,
         standing as a launcher's option value, as an executable of unknown
         value or as an argument of unknown value, may not be followed by
-        `pr create` (options may come between)."""
-        if (slot in _HINT_VALUE_PHASES and (executable_gh or not static)) or (
-            (slot in _HINT_ARGUMENT_PHASES or executable_slot) and not static
+        `pr create` (options may come between). So may a reserved word in
+        executable position, on which an alias may end with gh."""
+        if (
+            (slot in _HINT_VALUE_PHASES and (executable_gh or not static))
+            or ((slot in _HINT_ARGUMENT_PHASES or executable_slot) and not static)
+            or (
+                executable_slot
+                and static
+                and not frame.quoted
+                and text in _ALIASABLE_PREFIXES
+            )
         ):
             frame.gh_state = 1
             frame.gh_option = False
         elif frame.gh_state == 1:
             if static and text.startswith("-"):
                 frame.gh_option = True
+            elif static and text == "pr":
+                # An option such as `-Ro/r` holds its own value, so `pr` after
+                # an option may be the subcommand.
+                frame.gh_state = 2
             elif frame.gh_option:
                 frame.gh_option = False
-            elif static and text == "pr":
-                frame.gh_state = 2
             else:
                 frame.gh_state = 0
         elif frame.gh_state == 2:
