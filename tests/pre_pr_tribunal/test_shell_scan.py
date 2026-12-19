@@ -2244,6 +2244,259 @@ def test_issue_321_hint_builtin_after_double_dash_without_a_candidate_stays_no_m
     assert (result.kind, result.reason) == (ScanKind.NO_MATCH, "PARSE_ERROR")
 
 
+# Issue #325: a word of unknown value that cannot be one of gh's roles may still
+# be one of its options, so the role slot after it is read, with and without the
+# next word taken as the option's value.
+@pytest.mark.parametrize(
+    "command",
+    [
+        'gh --repo="$r" "$x" create --base master',
+        'gh -R"$r" "$x" create --base master',
+        'gh pr -R"$r" "$y" --base master',
+        'gh pr --repo="$r" "$y" --base master',
+        '"$g" -R"$r" "$x" create --base master',
+        # With $r empty, -R takes o/r as its value.
+        'gh -R"$r" o/r "$y" create --base master',
+        'gh "$x"/z "$y" create --base master',
+        '"$g" pr -R"$r" "$y" --base master',
+        # An option gh does not know may take the next word, as for a literal.
+        'gh --repo="$r" "$x" --base=master create',
+        'gh -R"$r" "$x" --body b create',
+    ],
+)
+def test_issue_325_unknown_option_before_a_role_slot_is_refused(command, tmp_path):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            "DYNAMIC_PR_ARGUMENT",
+        ), (base, result)
+    assert evaluate_gate(tmp_path, command).block
+    hinted = scan_pr_create(command + "\necho x)", expected_base="master")
+    assert (hinted.kind, hinted.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR")
+
+
+# Issue #325: after literal gh, both role slots may hold words of unknown value.
+@pytest.mark.parametrize(
+    "command",
+    [
+        'set -- pr create; gh "$1" "$2" --base master',
+        'gh "$x" "$y" --base master',
+        'gh -R o/r "$x" "$y"',
+        'gh "$x" -R o/r "$y"',
+        'gh "$x" --base=master "$y"',
+    ],
+)
+def test_issue_325_unknown_words_in_both_gh_role_slots_are_refused(command, tmp_path):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            "DYNAMIC_PR_ARGUMENT",
+        ), (base, result)
+    assert evaluate_gate(tmp_path, command).block
+
+
+# Issue #325: an option gh does not know may take the next word, so a role word
+# of unknown value after it is read as after a word of unknown value.
+@pytest.mark.parametrize(
+    "command",
+    [
+        'gh pr --base master "$y"',
+        'gh --base master "$x" "$y"',
+    ],
+)
+def test_issue_325_unknown_literal_option_before_unknown_role_words_is_refused(
+    command, tmp_path
+):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            "UNKNOWN_GH_OPTION",
+        ), (base, result)
+    assert evaluate_gate(tmp_path, command).block
+
+
+# After a reserved word or `{` an alias may end with gh, but gh is not a literal
+# word there, so as for an executable of unknown value (#321) a role word of
+# unknown value needs a literal role partner, and an option gh does not know
+# ends the path (review-fix round 1, A-R1-002).
+@pytest.mark.parametrize(
+    "command",
+    [
+        '{ "$a" "$b"; }',
+        'for f in a b; do "$cmd" "$f"; done',
+        'if true; then "$EDITOR" "$file"; fi',
+    ],
+)
+def test_issue_325_unknown_words_after_a_reserved_word_stay_no_match(command, tmp_path):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+    assert not evaluate_gate(tmp_path, command).block
+
+
+# A role word of unknown value after a reserved word still pairs with a literal
+# one, also behind an option whose value is unknown.
+@pytest.mark.parametrize(
+    "command",
+    [
+        'for p in create; do pr "$p" --base master; done',
+        'for f in a; do pr -R"$r" "$y" --base master; done',
+    ],
+)
+def test_issue_325_role_word_after_a_reserved_word_with_a_literal_partner_is_refused(
+    command, tmp_path
+):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            "DYNAMIC_PR_ARGUMENT",
+        ), (base, result)
+    assert evaluate_gate(tmp_path, command).block
+
+
+def test_issue_325_shell_script_with_unknown_role_words_is_refused(tmp_path):
+    command = "bash -c 'gh \"$1\" \"$2\" --base master' _ pr create"
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+    assert evaluate_gate(tmp_path, command).block
+
+
+# A role word of unknown value needs a role partner in the slot gh reads next:
+# with $x as pr, view holds the create slot, and --repo= keeps its own value.
+@pytest.mark.parametrize(
+    "command",
+    [
+        'gh --repo="$r" pr view 12',
+        'gh -R"$r" issue list',
+        'gh -R "$r" pr list',
+        'gh pr view "$n"',
+        'gh api "repos/$r/pulls"',
+        'gh -R"$r" pr view "$n"',
+        'gh pr --repo="$r" view "$n"',
+        'gh "$x" view "$n"',
+        'gh --repo="$r" run view "$id" --log',
+    ],
+)
+def test_issue_325_gh_without_a_role_pair_stays_no_match(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+
+
+# After a reserved word an alias may end with gh, but a lone `[` stays `[` and
+# cannot be an option, so the words after it are not read as gh's slots.
+@pytest.mark.parametrize(
+    "command",
+    [
+        'while [ "$(date +%s)" -lt "$end" ]; do sleep 15; done',
+        'until [ "$a" -ge "$b" ]; do sleep 1; done',
+    ],
+)
+def test_issue_325_test_bracket_after_a_reserved_word_stays_no_match(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+
+
+# Issue #325: code passed to an executable of unknown value that names gh as a
+# word is read even when an expansion is part of it; the expansion stays one.
+@pytest.mark.parametrize(
+    "command",
+    [
+        '"$SHELL" -c "gh pr create --base $b"',
+        '"$a" "gh pr create --base $b"',
+        '"$a" -c "gh pr create --base $b --title t"',
+        # eval joins its arguments, so a candidate split across them is one.
+        '"$a" "x=$v; gh pr" create --base master',
+    ],
+)
+def test_issue_325_unknown_executable_with_a_candidate_script_holding_an_expansion_is_refused(
+    command, tmp_path
+):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            "UNKNOWN_LAUNCHER",
+        ), (base, result)
+    assert evaluate_gate(tmp_path, command).block
+    hinted = scan_pr_create(command + "\necho x)", expected_base="master")
+    assert (hinted.kind, hinted.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR")
+
+
+# The text of an argument with an expansion is read in addition to the joined
+# reading that keeps it one unknown word, never in its place: its own syntax may
+# comment out or quote the words after it, while eval reads the expanded value,
+# where a backslash from $b or the substitution escapes the blank before `#`
+# (review-fix round 1, A-R1-001). The last three were refused before as well.
+@pytest.mark.parametrize(
+    "command",
+    [
+        r"""a=eval; "$a" "x=$(printf '\\') #gh" gh 'pr create'""",
+        '"$a" "x=$b #gh" gh \'pr create\'',
+        '"$a" "x=$b #gh" "gh pr" create',
+        '"$a" "x=$b \'gh" gh \'pr create\'',
+        '"$a" "x=$b \\"gh" gh \'pr create\'',
+        '"$a" "x=$b <<gh" gh \'pr create\'',
+    ],
+)
+def test_issue_325_expansion_text_does_not_replace_the_unknown_word_in_joined_code(
+    command, tmp_path
+):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (
+            ScanKind.AMBIGUOUS_CANDIDATE,
+            "UNKNOWN_LAUNCHER",
+        ), (base, result)
+    assert evaluate_gate(tmp_path, command).block
+    hinted = scan_pr_create(command + "\necho x)", expected_base="master")
+    assert (hinted.kind, hinted.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        '"$SHELL" -c "echo $b"',
+        "bash -c 'echo \"$1\" \"$2\"' _ a b",
+        "trap 'rm -f \"$tmp\"' EXIT",
+        '"$VENV/bin/python" -m pytest -k \'a or b\' tests',
+        "\"$BX\" run 'for f in /var/log/*; do ls -l $f; done'",
+        '"$BX" run "ls -l $f; cat $g"',
+        '"$a" "$x gh-pages"',
+    ],
+)
+def test_issue_325_unknown_executable_scripts_without_gh_stay_no_match(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+    hinted = scan_pr_create(command + "\necho x)", expected_base="master")
+    assert (hinted.kind, hinted.reason) == (ScanKind.NO_MATCH, "PARSE_ERROR")
+
+
+# Code that names gh but holds no candidate is read and allowed, as the same
+# command written directly is; an unquoted expansion in it is refused there
+# too. The hint, which reads any literal gh as a candidate, is not asked.
+@pytest.mark.parametrize(
+    "command",
+    [
+        '"$a" "gh pr view \\"$n\\""',
+        '"$SHELL" -c "gh api \\"repos/$r/pulls\\" --jq .number"',
+    ],
+)
+def test_issue_325_unknown_executable_scripts_naming_gh_without_a_candidate_stay_no_match(
+    command,
+):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+
+
 # The scanner does not parse the temporary block's array assignment or `((`
 # loop, and the hint cannot rule out a candidate: its last line alone passes
 # "${temporary_start_args[@]}", any number of words of unknown value, to a
