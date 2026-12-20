@@ -1648,6 +1648,7 @@ def stop(
     preflight_review_directory(root)
     check_ignored(root)
     with locked_review(root, create=False) as review_fd:
+        _reject_successor_transition_locked(review_fd)
         store = _read_store_locked(review_fd, missing_ok=False)
         run = _find(store, auto_run_id)
         if run.get("status") == "stopped":

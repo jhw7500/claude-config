@@ -235,6 +235,32 @@ def test_successor_interruption_retries_without_duplicate_or_manual_bypass(git_r
     assert json.loads((git_repo / ".review/auto-run-active.json").read_bytes())["id"] == restored["id"]
 
 
+def test_stop_waits_for_successor_activation(git_repo):
+    predecessor, _head, binding = _integrity_stopped_with_fix(git_repo)
+
+    def interrupt(phase):
+        if phase == "stored":
+            raise RuntimeError("simulated interruption")
+
+    with pytest.raises(RuntimeError, match="simulated interruption"):
+        _successor(git_repo, predecessor, binding, hook=interrupt)
+
+    store = git_repo / ".review/auto-runs.json"
+    before = store.read_bytes()
+    recorded = auto_run.status(git_repo)
+    for run_id in (predecessor["id"], recorded["id"]):
+        with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_PENDING$"):
+            auto_run.stop(git_repo, auto_run_id=run_id, reason="USER_STOPPED", now=NOW)
+        assert store.read_bytes() == before
+
+    successor = _successor(git_repo, predecessor, binding)
+    stopped = auto_run.stop(git_repo, auto_run_id=successor["id"], reason="USER_STOPPED", now=NOW)
+    assert successor == recorded
+    assert stopped["stop_reason"] == "USER_STOPPED"
+    assert auto_run.status(git_repo, auto_run_id=successor["id"]) == stopped
+    assert auto_run.stop(git_repo, auto_run_id=successor["id"], reason="USER_STOPPED", now=NOW) == stopped
+
+
 def test_successor_resume_rejects_staged_manifest_changed_after_approval(git_repo):
     predecessor, _head, binding = _integrity_stopped_with_fix(git_repo)
 
