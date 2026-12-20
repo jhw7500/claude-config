@@ -1710,6 +1710,15 @@ def _validate_closure(verdict: Verdict, reports: Mapping[str, ReviewerReport]) -
 def _read_sealed_report(
     review_fd: int, verdict: Verdict, reviewer: Reviewer, *, root: Path
 ) -> ReviewerReport:
+    parsed = _read_receipted_report(review_fd, verdict, reviewer)
+    from .evidence_lifecycle import authenticate_report
+    authenticate_report(root, verdict, parsed)
+    return parsed
+
+
+def _read_receipted_report(
+    review_fd: int, verdict: Verdict, reviewer: Reviewer,
+) -> ReviewerReport:
     slot = verdict.reviewers[reviewer.value]
     if slot.status != "sealed" or slot.report is None or slot.receipt is None:
         raise SchemaError("ROUND_NOT_READY")
@@ -1768,9 +1777,34 @@ def _read_sealed_report(
         accepted_contexts.add(context_sha256(legacy, reviewer))
     if slot.receipt.context_sha256 not in accepted_contexts:
         raise SchemaError("CONTEXT_DRIFT")
-    from .evidence_lifecycle import authenticate_report
-    authenticate_report(root, verdict, parsed)
     return parsed
+
+
+def _terminal_verdict(
+    pending: Verdict, reports: Mapping[str, ReviewerReport],
+) -> tuple[Verdict, bool]:
+    _validate_closure(pending, reports)
+    blockers = tuple(
+        finding
+        for report in reports.values()
+        for finding in report.findings
+        if finding.severity in {Severity.CRITICAL, Severity.HIGH}
+    )
+    reviewer_b = reports.get("B")
+    has_unverified = reviewer_b is not None and any(
+        claim.result == "unverified" for claim in reviewer_b.claims
+    )
+    status = (
+        GateStatus.FAIL
+        if blockers
+        else GateStatus.INCONCLUSIVE
+        if has_unverified
+        else GateStatus.PASS
+    )
+    final = replace(
+        pending, gate=GateSummary(status, len(blockers))
+    )
+    return final, not has_unverified
 
 
 def finalize_round(
@@ -1804,27 +1838,7 @@ def finalize_round(
         reports: dict[str, ReviewerReport] = {}
         for key in active:
             reports[key] = _read_sealed_report(review_fd, pending, Reviewer(key), root=root)
-        _validate_closure(pending, reports)
-        blockers = tuple(
-            finding
-            for report in reports.values()
-            for finding in report.findings
-            if finding.severity in {Severity.CRITICAL, Severity.HIGH}
-        )
-        reviewer_b = reports.get("B")
-        has_unverified = reviewer_b is not None and any(
-            claim.result == "unverified" for claim in reviewer_b.claims
-        )
-        status = (
-            GateStatus.FAIL
-            if blockers
-            else GateStatus.INCONCLUSIVE
-            if has_unverified
-            else GateStatus.PASS
-        )
-        final = replace(
-            pending, gate=GateSummary(status, len(blockers))
-        )
+        final, continuation_allowed = _terminal_verdict(pending, reports)
         from .auto_run import finalize_locked
 
         # Commit authenticated archives and the run ledger before publishing a
@@ -1832,7 +1846,7 @@ def finalize_round(
         finalize_locked(
             review_fd,
             verdict=final,
-            continuation_allowed=not has_unverified,
+            continuation_allowed=continuation_allowed,
             now=now,
         )
         _atomic_write(review_fd, final)

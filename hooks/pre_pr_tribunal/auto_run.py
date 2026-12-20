@@ -435,6 +435,12 @@ def _successor_binding_locked(
     )
     entries = _successor_entries(review_fd)
     retained = _retained_auto_archive(review_fd)
+    allowed_names = {run["id"].encode().hex() for run in store["runs"]}
+    if retained and any(item["name"] not in allowed_names for item in retained["entries"]):
+        raise m.SchemaError("AUTO_RUN_SUCCESSOR_ARCHIVE_UNSAFE")
+    _validate_predecessor_archives_locked(
+        review_fd, store, predecessor_id, review_fd, root=root,
+    )
     evidence_sha256 = _digest({"entries": entries, "retained_auto_archive": retained})
     result: dict[str, object] = {
         "repository_root": os.fspath(root),
@@ -1369,25 +1375,96 @@ def _validate_successor_lineage_locked(
         )
         if not isinstance(verdict, dict) or verdict.get("record", {}).get("sha256") != predecessor.get("verdict_sha256"):
             raise m.SchemaError("AUTO_RUN_SUCCESSOR_PREDECESSOR_CHANGED")
-        for old in predecessor_store["runs"]:
-            old_binding = old.get("binding")
-            reviewers = old_binding.get("active_reviewers") if isinstance(old_binding, dict) else None
-            if not isinstance(reviewers, list):
-                raise m.SchemaError("AUTO_RUN_SUCCESSOR_STATE_INCONSISTENT")
-            _validate_run_archives_locked(
-                review_fd, old, reviewers=reviewers, strict_shape=True,
-            )
+        _validate_predecessor_archives_locked(
+            review_fd, predecessor_store, predecessor_id, canonical_fd,
+        )
     finally:
         for descriptor in (canonical_fd, directory_fd):
             if descriptor >= 0:
                 os.close(descriptor)
 
 
+def _validate_predecessor_archives_locked(
+    review_fd: int, store: dict, predecessor_id: str, canonical_fd: int,
+    *, root: Path | None = None,
+) -> None:
+    archived_ids = {
+        item["successor"].get("predecessor_id") for item in store["runs"]
+        if isinstance(item.get("successor"), dict)
+    }
+    for old in store["runs"]:
+        binding = old.get("binding")
+        reviewers = binding.get("active_reviewers") if isinstance(binding, dict) else None
+        if not isinstance(reviewers, list):
+            raise m.SchemaError("AUTO_RUN_SUCCESSOR_STATE_INCONSISTENT")
+        archived_fd = -1
+        source_fd = None
+        try:
+            if old["id"] == predecessor_id:
+                source_fd = canonical_fd
+            elif old.get("current") and old["id"] in archived_ids:
+                parent_fd = _successor_manifest_directory(review_fd, old["id"], create=False)
+                try:
+                    archived_fd = open_directory(
+                        parent_fd, "canonical", create=False, code="AUTO_RUN_SUCCESSOR_ARCHIVE_UNSAFE",
+                    )
+                finally:
+                    os.close(parent_fd)
+                source_fd = archived_fd
+            _validate_run_archives_locked(
+                review_fd, old, reviewers=reviewers, strict_shape=True,
+                canonical_fd=source_fd, root=root if old["id"] == predecessor_id else None,
+            )
+        finally:
+            if archived_fd >= 0:
+                os.close(archived_fd)
+
+
+def _finalization_prefix(
+    canonical_fd: int, run: dict, names: set[str], root: Path | None,
+) -> dict[str, tuple[str, int]]:
+    from .verdict_store import (
+        _read_receipted_report, _read_sealed_report, _read_verdict_locked, _terminal_verdict,
+    )
+
+    pending = _read_verdict_locked(canonical_fd)
+    current = run["current"]
+    if (
+        run.get("status") != "stopped" or run.get("stop_reason") != "INTEGRITY_ERROR"
+        or pending.gate.status is not m.GateStatus.IN_PROGRESS
+        or pending.lifecycle_id != current.get("lifecycle_id")
+        or pending.head_sha != current.get("head_sha")
+        or pending.round != current.get("round")
+        or pending.policy is None or pending.policy.to_json() != run["binding"].get("policy")
+    ):
+        raise m.SchemaError("AUTO_RUN_SUCCESSOR_PREDECESSOR_CHANGED")
+    reports = {}
+    for key in pending.policy.active_reviewers:
+        reviewer = m.Reviewer(key)
+        # Only the live predecessor owns the selected evidence at the repository root.
+        reports[key] = (
+            _read_sealed_report(canonical_fd, pending, reviewer, root=root)
+            if root is not None else _read_receipted_report(canonical_fd, pending, reviewer)
+        )
+    terminal, _ = _terminal_verdict(pending, reports)
+    verdict_sha256 = hashlib.sha256(_verdict_raw(terminal)).hexdigest()
+    expected = {"verdict.json": (verdict_sha256, m.MAX_VERDICT_BYTES)}
+    for key in reports:
+        expected[f"{key}.json"] = (pending.reviewers[key].receipt.raw_sha256, m.MAX_REPORT_BYTES)
+    # finalize_locked publishes the verdict first, then reports in policy order.
+    if names != set(list(expected)[:len(names)]):
+        raise m.SchemaError("AUTO_RUN_ARCHIVE_UNSAFE")
+    return {name: expected[name] for name in names}
+
+
 def _validate_run_archive_shape_locked(
     review_fd: int,
-    run_id: str,
+    run: dict,
     expected: dict[int, dict[str, tuple[str, int]]],
+    canonical_fd: int | None,
+    root: Path | None,
 ) -> None:
+    run_id = run["id"]
     archive_fd = run_fd = -1
     try:
         try:
@@ -1412,16 +1489,30 @@ def _validate_run_archive_shape_locked(
             present = False
         except OSError:
             raise m.SchemaError("AUTO_RUN_ARCHIVE_UNSAFE") from None
-        if present != bool(expected):
+        if not present and expected:
             raise m.SchemaError("AUTO_RUN_ARCHIVE_UNSAFE")
         if not present:
             return
         run_fd = open_directory(
             archive_fd, run_id, create=False, code="AUTO_RUN_ARCHIVE_UNSAFE",
         )
-        if sorted(entry.name for entry in os.scandir(run_fd)) != sorted(
-            f"round-{number}" for number in expected
-        ):
+        round_names = {entry.name for entry in os.scandir(run_fd)}
+        if canonical_fd is not None and run.get("current") is not None:
+            number = run["current"]["round"]
+            name = f"round-{number}"
+            if name in round_names:
+                partial_fd = open_directory(run_fd, name, create=False, code="AUTO_RUN_ARCHIVE_UNSAFE")
+                try:
+                    files = {entry.name for entry in os.scandir(partial_fd)}
+                    expected[number] = _finalization_prefix(canonical_fd, run, files, root)
+                finally:
+                    os.close(partial_fd)
+            elif not expected and not round_names:
+                # mkdir(run) succeeded, mkdir(round) did not.
+                _finalization_prefix(canonical_fd, run, set(), root)
+        elif not expected:
+            raise m.SchemaError("AUTO_RUN_ARCHIVE_UNSAFE")
+        if round_names != {f"round-{number}" for number in expected}:
             raise m.SchemaError("AUTO_RUN_ARCHIVE_UNSAFE")
         for number, files in expected.items():
             round_fd = open_directory(
@@ -1445,6 +1536,8 @@ def _validate_run_archives_locked(
     *,
     reviewers: Sequence[str],
     strict_shape: bool = False,
+    canonical_fd: int | None = None,
+    root: Path | None = None,
 ) -> None:
     """Authenticate the retained history and the current round's decision input."""
     _validate_successor_lineage_locked(review_fd, run)
@@ -1484,7 +1577,7 @@ def _validate_run_archives_locked(
                 raise m.SchemaError("AUTO_RUN_STATE_INCONSISTENT")
             expected.setdefault(number - 1, {})["decisions.json"] = (digest, m.MAX_REPORT_BYTES)
     if strict_shape:
-        _validate_run_archive_shape_locked(review_fd, str(run["id"]), expected)
+        _validate_run_archive_shape_locked(review_fd, run, expected, canonical_fd, root)
     for number, files in expected.items():
         archive_fd = _archive_round_directory(review_fd, run["id"], number, create=False)
         try:

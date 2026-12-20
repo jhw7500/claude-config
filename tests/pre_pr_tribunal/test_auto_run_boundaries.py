@@ -617,6 +617,172 @@ def test_interrupted_finalize_never_exposes_pass_and_can_retry(
     assert not (git_repo / ".review/auto-run-active.json").exists()
 
 
+def _interrupt_finalize(repo, monkeypatch, pending, *, round_number, failure):
+    def fail(*_args, **_kwargs):
+        raise SchemaError("INJECTED_WRITE_FAILURE")
+
+    with monkeypatch.context() as patch:
+        if failure == "store":
+            patch.setattr(auto_run, "_write_store_locked", fail)
+        else:
+            original = auto_run._archive_create
+
+            def fail_at_boundary(directory, name, raw, maximum):
+                if name == failure:
+                    fail()
+                return original(directory, name, raw, maximum)
+
+            patch.setattr(auto_run, "_archive_create", fail_at_boundary)
+        with pytest.raises(SchemaError, match="^INJECTED_WRITE_FAILURE$"):
+            _submit_round(repo, pending.snapshot, round_number=round_number, fail=False)
+
+
+@pytest.mark.parametrize(("failure", "archived_names"), (
+    ("verdict.json", ()),
+    ("A.json", ("verdict.json",)),
+    ("B.json", ("A.json", "verdict.json")),
+    ("C.json", ("A.json", "B.json", "verdict.json")),
+    ("store", ("A.json", "B.json", "C.json", "verdict.json")),
+))
+def test_successor_resumes_authenticated_interrupted_finalize_prefix(
+    git_repo, monkeypatch, failure, archived_names,
+):
+    predecessor = _grant(git_repo)
+    pending = _begin(git_repo, predecessor)
+    _interrupt_finalize(
+        git_repo, monkeypatch, pending, round_number=1, failure=failure,
+    )
+    round_dir = (
+        git_repo / f".review/auto-run-archive/{predecessor['id']}/round-1"
+    )
+    assert tuple(sorted(path.name for path in round_dir.iterdir())) == archived_names
+    preserved = {path.name: path.read_bytes() for path in round_dir.iterdir()}
+    verdict_raw = (git_repo / ".review/verdict.json").read_bytes()
+
+    auto_run.stop(
+        git_repo, auto_run_id=predecessor["id"], reason="INTEGRITY_ERROR", now=NOW,
+    )
+    predecessor_store = (git_repo / ".review/auto-runs.json").read_bytes()
+    successor_head = _commit(git_repo, f"fix after {failure} interruption")
+    binding = auto_run.successor_preview(
+        git_repo, predecessor_id=predecessor["id"], base="master",
+        runtime="codex", now=NOW,
+    )
+    successor = _successor(git_repo, predecessor, binding)
+
+    assert successor["max_rounds"] == predecessor["max_rounds"] - 1
+    canonical = (
+        git_repo / ".review/auto-run-predecessors" / predecessor["id"]
+    )
+    assert (canonical / "auto-runs.json").read_bytes() == predecessor_store
+    assert (canonical / "canonical/verdict.json").read_bytes() == verdict_raw
+    assert {path.name: path.read_bytes() for path in round_dir.iterdir()} == preserved
+
+    resumed = begin_round(
+        git_repo, base="master", runtime="codex", round_number=1,
+        auto_run_id=successor["id"], expected_head=successor_head, now=NOW,
+    )
+    final = _submit_round(git_repo, resumed.snapshot, round_number=1, fail=False)
+    assert final.gate.status.value == "pass"
+    assert auto_run.status(git_repo, auto_run_id=successor["id"])["stop_reason"] == "PASS"
+    assert {path.name: path.read_bytes() for path in round_dir.iterdir()} == preserved
+
+
+@pytest.mark.parametrize("invalid", ("mismatched", "out-of-scope"))
+def test_successor_rejects_invalid_interrupted_finalize_data(
+    git_repo, monkeypatch, invalid,
+):
+    predecessor = _grant(git_repo)
+    pending = _begin(git_repo, predecessor)
+    _interrupt_finalize(
+        git_repo, monkeypatch, pending, round_number=1, failure="A.json",
+    )
+    auto_run.stop(
+        git_repo, auto_run_id=predecessor["id"], reason="INTEGRITY_ERROR", now=NOW,
+    )
+    _commit(git_repo, "fix before invalid retained evidence")
+    round_dir = (
+        git_repo / f".review/auto-run-archive/{predecessor['id']}/round-1"
+    )
+    target = round_dir / ("verdict.json" if invalid == "mismatched" else "B.json")
+    raw = (
+        b"{}\n" if invalid == "mismatched"
+        else (git_repo / ".review/inbox/round-1/B.json").read_bytes()
+    )
+    target.write_bytes(raw)
+    target.chmod(0o600)
+    store_path = git_repo / ".review/auto-runs.json"
+    verdict_path = git_repo / ".review/verdict.json"
+    store_before = store_path.read_bytes()
+    verdict_before = verdict_path.read_bytes()
+
+    with pytest.raises(
+        SchemaError,
+        match="^AUTO_RUN_ARCHIVE_UNSAFE$",
+    ):
+        auto_run.successor_preview(
+            git_repo, predecessor_id=predecessor["id"], base="master",
+            runtime="codex", now=NOW,
+        )
+    assert store_path.read_bytes() == store_before
+    assert verdict_path.read_bytes() == verdict_before
+    assert not (git_repo / ".review/auto-run-predecessors").exists()
+
+
+def test_successor_preserves_completed_history_after_later_round_interruption(
+    git_repo, monkeypatch,
+):
+    predecessor = _grant(git_repo)
+    first = _begin(git_repo, predecessor)
+    _submit_round(git_repo, first.snapshot, round_number=1, fail=True)
+    fix = _commit(git_repo, "first bounded fix")
+    decisions = write_json(
+        git_repo / ".review/inbox/round-1/decisions.json",
+        [{
+            "id": "D-R1-A-001",
+            "finding_ref": {"round": 1, "id": "A-R1-001", "reviewer": "A"},
+            "disposition": "fixed",
+            "rationale": "Covered by a focused regression.",
+            "executions": [execution("D-R1-E001")],
+        }],
+    )
+    second = begin_round(
+        git_repo, base="master", runtime="codex", round_number=2,
+        decisions_path=decisions, auto_run_id=predecessor["id"],
+        expected_head=fix, fix_commits=(fix,), now=NOW,
+    )
+    _interrupt_finalize(
+        git_repo, monkeypatch, second, round_number=2, failure="A.json",
+    )
+    archive = git_repo / f".review/auto-run-archive/{predecessor['id']}"
+    preserved = {
+        path.relative_to(archive).as_posix(): path.read_bytes()
+        for path in archive.rglob("*") if path.is_file()
+    }
+
+    auto_run.stop(
+        git_repo, auto_run_id=predecessor["id"], reason="INTEGRITY_ERROR", now=NOW,
+    )
+    successor_head = _commit(git_repo, "second bounded fix")
+    binding = auto_run.successor_preview(
+        git_repo, predecessor_id=predecessor["id"], base="master",
+        runtime="codex", now=NOW,
+    )
+    successor = _successor(git_repo, predecessor, binding)
+    assert successor["max_rounds"] == 1
+
+    resumed = begin_round(
+        git_repo, base="master", runtime="codex", round_number=1,
+        auto_run_id=successor["id"], expected_head=successor_head, now=NOW,
+    )
+    final = _submit_round(git_repo, resumed.snapshot, round_number=1, fail=False)
+    assert final.gate.status.value == "pass"
+    assert {
+        path.relative_to(archive).as_posix(): path.read_bytes()
+        for path in archive.rglob("*") if path.is_file()
+    } == preserved
+
+
 @pytest.mark.parametrize("reviewer", ("A", "B"))
 def test_finalize_reauthenticates_report_bytes_before_archiving(
     git_repo, monkeypatch, reviewer,
