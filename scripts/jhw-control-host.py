@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import calendar
 import errno
 import grp
 import hmac
@@ -41,6 +42,11 @@ TASK_ID_RE = re.compile(r"^tsk-[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-
 CLAIM_ID_RE = re.compile(r"^clm-[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 PROJECT_ID_RE = re.compile(r"^prj-[a-z0-9][a-z0-9-]{1,62}$")
 REPO_ID_RE = re.compile(r"^repo-[a-z0-9][a-z0-9-]{1,62}$")
+# ECMAScript String.trim() characters used by the Project registration schema.
+JS_WHITESPACE = (
+    "\t\n\v\f\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+    "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
 WORKTREE_REF_RE = re.compile(r"^wt-[a-z0-9][a-z0-9-]{1,120}$")
 GITHUB_SLUG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
 OFFSET_DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$")
@@ -258,10 +264,11 @@ CONTRACT = {
         "board acquire",
         "board with",
         "repository register",
+        "project register",
     ],
     "credential_policy": "secure-store-only",
     "name": "jhw-control-host",
-    "version": 6,
+    "version": 7,
 }
 
 
@@ -1256,6 +1263,7 @@ def _allowed_invocation(argv: Sequence[str]) -> bool:
         values == ("unlock",)
         or values == ("preflight",)
         or _repository_register_invocation(values)
+        or _project_register_invocation(values)
         or values[:2] == ("portfolio", "status")
         or (len(values) >= 2 and values[0] == "board" and values[1] in BOARD_SUBCOMMANDS)
         or (
@@ -1290,6 +1298,58 @@ def _repository_register_invocation(argv: Sequence[str]) -> bool:
     return len(values) == 8 or values[8:] == ("--allow-public", "true")
 
 
+def _project_register_invocation(argv: Sequence[str]) -> bool:
+    if tuple(argv[:2]) != ("project", "register"):
+        return False
+    scalar_flags = {
+        "--project", "--title", "--objective", "--status", "--priority",
+        "--health", "--next-action", "--last-reviewed",
+    }
+    if len(argv) % 2 or len(argv) > 2 + 2 * (len(scalar_flags) + 64):
+        return False
+    fields: dict[str, str] = {}
+    repositories: set[str] = set()
+    for flag, value in zip(argv[2::2], argv[3::2]):
+        if value.startswith("--") or "\x00" in value:
+            return False
+        if flag == "--repo-id":
+            if REPO_ID_RE.fullmatch(value) is None or value in repositories:
+                return False
+            repositories.add(value)
+        elif flag in scalar_flags and flag not in fields:
+            fields[flag] = value
+        else:
+            return False
+    if fields.keys() != scalar_flags or not repositories:
+        return False
+    if (
+        PROJECT_ID_RE.fullmatch(fields["--project"]) is None
+        or fields["--status"] not in {"proposed", "active", "paused", "completed", "cancelled"}
+        or fields["--priority"] not in {"P0", "P1", "P2", "P3"}
+        or fields["--health"] not in {"on-track", "at-risk", "blocked", "unknown"}
+    ):
+        return False
+
+    # Match the consumer's JS trim() and UTF-16 limits without rewriting argv.
+    action = fields["--next-action"]
+    try:
+        _bounded_zod_text(fields["--title"].strip(JS_WHITESPACE), maximum=256)
+        _bounded_zod_text(fields["--objective"].strip(JS_WHITESPACE), maximum=4096)
+        _bounded_zod_text(action, maximum=165)
+    except LauncherError:
+        return False
+    waiting = re.fullmatch(r"wait:[^\x00-\x1f\x7f]{1,160}", action) is not None
+    if not waiting and not (action.startswith("task:") and TASK_ID_RE.fullmatch(action[5:])):
+        return False
+    if fields["--status"] == "active" and waiting != (fields["--health"] == "blocked"):
+        return False
+    reviewed = fields["--last-reviewed"]
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", reviewed) is None:
+        return False
+    year, month, day = map(int, reviewed.split("-"))
+    return 1 <= month <= 12 and 1 <= day <= calendar.monthrange(year, month)[1]
+
+
 def _board_invocation(argv: Sequence[str]) -> bool:
     values = tuple(argv)
     return len(values) >= 2 and values[0] == "board" and values[1] in BOARD_SUBCOMMANDS
@@ -1316,7 +1376,11 @@ def _task_requires_preflight(argv: Sequence[str]) -> bool:
 
 def _requires_preflight(argv: Sequence[str]) -> bool:
     values = tuple(argv)
-    return _repository_register_invocation(values) or _task_requires_preflight(values)
+    return (
+        values[:2] == ("project", "register")
+        or _repository_register_invocation(values)
+        or _task_requires_preflight(values)
+    )
 
 
 def _control_call(
@@ -1599,6 +1663,18 @@ def _validate_repository_register_result(
         "allow_public": allow_public,
         "created": created,
     }
+
+
+def _validate_project_register_result(value: object, *, request: Sequence[str]) -> dict[str, object]:
+    result = _exact_object(value, {"project_id", "project_item_id", "source_node_id"})
+    requested_project = _requested_id(request, "--project", PROJECT_ID_RE)
+    if requested_project is None or result["project_id"] != requested_project:
+        raise LauncherError("CONTROL_OUTPUT_INVALID")
+    for field, maximum in (("project_item_id", 256), ("source_node_id", 128)):
+        node_id = _bounded_zod_utf8_text(result[field], maximum=maximum)
+        if os.path.isabs(node_id) or any(ord(char) < 0x20 or ord(char) == 0x7F for char in node_id):
+            raise LauncherError("CONTROL_OUTPUT_INVALID")
+    return result
 
 
 def _validate_latest_handoff(value: object, *, task_id: str) -> dict[str, object]:
@@ -2126,7 +2202,7 @@ def _validated_control_result(result: CommandResult, command: Sequence[str], *, 
             {"command", "result"},
             {"journal_warning", "registration_record_warning"},
         )
-        expected = " ".join(command[:2]) if command and command[0] in {"repository", "portfolio", "task", "board"} else " ".join(command)
+        expected = " ".join(command[:2])
         if payload.get("command") != expected:
             raise LauncherError("CONTROL_OUTPUT_INVALID")
         if expected == "preflight":
@@ -2136,6 +2212,8 @@ def _validated_control_result(result: CommandResult, command: Sequence[str], *, 
                 payload.get("result"),
                 request=command,
             )
+        elif expected == "project register":
+            projected_result = _validate_project_register_result(payload.get("result"), request=command)
         elif expected == "portfolio status":
             projected_result = _validate_portfolio_result(payload.get("result"))
         elif expected in {"task start", "task child-start"}:
@@ -2165,7 +2243,6 @@ def _validated_control_result(result: CommandResult, command: Sequence[str], *, 
         {"error"},
         {"journal_warning", "registration_record_warning"},
     )
-    expected = " ".join(command[:2]) if command and command[0] in {"repository", "portfolio", "task", "board"} else " ".join(command)
     validated_error = _validate_error_result(payload.get("error"), request=command)
     output = {
         "error": validated_error,
