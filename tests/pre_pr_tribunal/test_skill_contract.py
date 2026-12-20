@@ -806,6 +806,22 @@ def test_observation_and_terminal_cleanup_failures_are_warnings_only():
         assert token in skill
 
 
+def test_auto_run_reference_defines_stopped_pending_recovery_boundary():
+    reference = text("references/auto-run.md")
+    for token in (
+        "auto-run-successor-preview",
+        "auto-run-successor-grant",
+        "후속 심사 승인",
+        "existing `.review/lock`",
+        "carries every",
+        "PR gate stays closed",
+        "fail closed",
+        "fresh reviewer",
+        "nominally different branch",
+    ):
+        assert token in reference
+
+
 def test_report_reference_documents_v5_shapes_and_real_controller_commands():
     schema = text("references/report-schema.md")
     status = json_example(schema, "v5-status")

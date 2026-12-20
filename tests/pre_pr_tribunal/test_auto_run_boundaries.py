@@ -4,11 +4,13 @@ from dataclasses import replace
 import hashlib
 import json
 import os
+from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 
-from pre_pr_tribunal import auto_run, review_store, verdict_store
+from pre_pr_tribunal import auto_run, cli, review_store, verdict_store
 from pre_pr_tribunal.gate import evaluate_gate
 from pre_pr_tribunal.model import SchemaError, TribunalError
 from pre_pr_tribunal.verdict_store import begin_round, finalize_round, read_verdict
@@ -137,6 +139,357 @@ def test_cancelled_lineage_cannot_reset_round_budget(git_repo, completed_round):
         _replacement_grant(git_repo)
     assert path.read_bytes() == before
     assert not (git_repo / ".review/auto-run-active.json").exists()
+
+
+def test_integrity_stopped_pending_lineage_keeps_gate_and_evidence_closed(git_repo):
+    grant = _grant(git_repo)
+    _begin(git_repo, grant)
+    verdict_path = git_repo / ".review/verdict.json"
+    verdict_before = verdict_path.read_bytes()
+    auto_run.stop(
+        git_repo, auto_run_id=grant["id"], reason="INTEGRITY_ERROR", now=NOW,
+    )
+    _commit(git_repo, "fix after integrity stop")
+    store_path = git_repo / ".review/auto-runs.json"
+    store_before = store_path.read_bytes()
+
+    assert evaluate_gate(git_repo, COMMAND, runtime="codex").block
+    with pytest.raises(SchemaError, match="^ROUND_TRANSITION_INVALID$"):
+        begin_round(git_repo, base="master", runtime="codex", round_number=1, now=NOW)
+    with pytest.raises(SchemaError, match="^AUTO_RUN_PENDING_VERDICT$"):
+        _replacement_grant(git_repo)
+
+    state = auto_run.status(git_repo, auto_run_id=grant["id"])
+    assert state["status"] == "stopped"
+    assert state["stop_reason"] == "INTEGRITY_ERROR"
+    assert state["current"]["round"] == 1
+    assert state["rounds"] == []
+    assert verdict_path.read_bytes() == verdict_before
+    assert store_path.read_bytes() == store_before
+    assert not (git_repo / ".review/auto-run-active.json").exists()
+
+
+def _integrity_stopped_with_fix(repo):
+    grant = _grant(repo)
+    _begin(repo, grant)
+    auto_run.stop(repo, auto_run_id=grant["id"], reason="INTEGRITY_ERROR", now=NOW)
+    head = _commit(repo, "fix after stopped integrity review")
+    binding = auto_run.successor_preview(
+        repo, predecessor_id=grant["id"], base="master", runtime="codex", now=NOW,
+    )
+    return grant, head, binding
+
+
+def _successor(repo, predecessor, binding, *, hook=lambda _phase: None):
+    return auto_run.record_successor_grant(
+        repo, predecessor_id=predecessor["id"], base="master", runtime="codex",
+        expected_binding_sha256=binding["binding_sha256"],
+        choice="후속 심사 승인", reason="중단 계보의 독립 후속 심사 승인",
+        channel="relayed", now=NOW, token_hex=lambda _size: "2" * 32,
+        transition_hook=hook,
+    )
+
+
+def test_successor_archives_pending_evidence_and_requires_fresh_pass(git_repo):
+    predecessor, head, binding = _integrity_stopped_with_fix(git_repo)
+    successor = _successor(git_repo, predecessor, binding)
+
+    assert successor["max_rounds"] == 2
+    archive = git_repo / ".review/auto-run-predecessors" / predecessor["id"]
+    assert (archive / "canonical/verdict.json").is_file()
+    assert not (git_repo / ".review/verdict.json").exists()
+    assert evaluate_gate(git_repo, COMMAND, runtime="codex").block
+
+    pending = begin_round(
+        git_repo, base="master", runtime="codex", round_number=1,
+        auto_run_id=successor["id"], expected_head=head, now=NOW,
+    )
+    final = _submit_round(git_repo, pending.snapshot, round_number=1, fail=False)
+    assert final.gate.status.value == "pass"
+    assert auto_run.status(git_repo, auto_run_id=successor["id"])["stop_reason"] == "PASS"
+    assert not evaluate_gate(git_repo, COMMAND, runtime="codex").block
+
+
+@pytest.mark.parametrize("phase", (
+    "stage-created", "stage-store", "stage-manifest", "prepared", "entry",
+    "archived", "stored", "activated",
+))
+def test_successor_interruption_retries_without_duplicate_or_manual_bypass(git_repo, phase):
+    predecessor, _head, binding = _integrity_stopped_with_fix(git_repo)
+
+    def interrupt(current):
+        if current == phase:
+            raise RuntimeError("simulated interruption")
+
+    with pytest.raises(RuntimeError, match="simulated interruption"):
+        _successor(git_repo, predecessor, binding, hook=interrupt)
+    if phase != "activated":
+        with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_PENDING$"):
+            begin_round(git_repo, base="master", runtime="codex", round_number=1, now=NOW)
+        with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_PENDING$"):
+            auto_run.preview(git_repo, base="master", runtime="codex", now=NOW)
+
+    restored = _successor(git_repo, predecessor, binding)
+    store = json.loads((git_repo / ".review/auto-runs.json").read_bytes())
+    assert [run["id"] for run in store["runs"]].count(restored["id"]) == 1
+    assert json.loads((git_repo / ".review/auto-run-active.json").read_bytes())["id"] == restored["id"]
+
+
+def test_successor_resume_rejects_staged_manifest_changed_after_approval(git_repo):
+    predecessor, _head, binding = _integrity_stopped_with_fix(git_repo)
+
+    def interrupt(phase):
+        if phase == "stage-manifest":
+            raise RuntimeError("simulated interruption")
+
+    with pytest.raises(RuntimeError, match="simulated interruption"):
+        _successor(git_repo, predecessor, binding, hook=interrupt)
+    staged = (
+        git_repo / ".review/auto-run-predecessors"
+        / f".{predecessor['id']}.staging/manifest.json"
+    )
+    manifest = json.loads(staged.read_bytes())
+    manifest["entries"][0]["record"]["mode"] = 0o600
+    staged.write_text(
+        json.dumps(manifest, ensure_ascii=False, separators=(",", ":"), sort_keys=True),
+        encoding="utf-8",
+    )
+    staged.chmod(0o600)
+
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_PREDECESSOR_CHANGED$"):
+        _successor(git_repo, predecessor, binding)
+    assert not (git_repo / ".review/auto-run-active.json").exists()
+
+
+def test_successor_begin_rejects_changed_predecessor_canonical(git_repo):
+    predecessor, head, binding = _integrity_stopped_with_fix(git_repo)
+    successor = _successor(git_repo, predecessor, binding)
+    archived = (
+        git_repo / ".review/auto-run-predecessors" / predecessor["id"]
+        / "canonical/verdict.json"
+    )
+    archived.write_bytes(archived.read_bytes() + b"\n")
+
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_PREDECESSOR_CHANGED$"):
+        begin_round(
+            git_repo, base="master", runtime="codex", round_number=1,
+            auto_run_id=successor["id"], expected_head=head, now=NOW,
+        )
+    assert not (git_repo / ".review/verdict.json").exists()
+
+
+def test_successor_begin_rejects_canonical_and_manifest_changed_together(git_repo):
+    predecessor, head, binding = _integrity_stopped_with_fix(git_repo)
+    successor = _successor(git_repo, predecessor, binding)
+    root = git_repo / ".review/auto-run-predecessors" / predecessor["id"]
+    archived = root / "canonical/verdict.json"
+    archived.write_bytes(archived.read_bytes() + b"\n")
+    manifest_path = root / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    entry = next(
+        item for item in manifest["entries"]
+        if bytes.fromhex(item["name"]) == b"verdict.json"
+    )
+    entry["record"]["size"] = archived.stat().st_size
+    entry["record"]["sha256"] = hashlib.sha256(archived.read_bytes()).hexdigest()
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, separators=(",", ":"), sort_keys=True),
+        encoding="utf-8",
+    )
+    manifest_path.chmod(0o600)
+
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_PREDECESSOR_CHANGED$"):
+        begin_round(
+            git_repo, base="master", runtime="codex", round_number=1,
+            auto_run_id=successor["id"], expected_head=head, now=NOW,
+        )
+    assert not (git_repo / ".review/verdict.json").exists()
+
+
+def test_successor_common_validator_recomputes_binding_payload(git_repo):
+    predecessor, head, binding = _integrity_stopped_with_fix(git_repo)
+    successor = _successor(git_repo, predecessor, binding)
+    manifest_path = (
+        git_repo / ".review/auto-run-predecessors" / predecessor["id"]
+        / "manifest.json"
+    )
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest["successor"]["binding"]["max_rounds"] = 1
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, separators=(",", ":"), sort_keys=True),
+        encoding="utf-8",
+    )
+    manifest_path.chmod(0o600)
+
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_PREDECESSOR_CHANGED$"):
+        auto_run.successor_preview(
+            git_repo, predecessor_id=predecessor["id"], base="master",
+            runtime="codex", now=NOW,
+        )
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_PREDECESSOR_CHANGED$"):
+        begin_round(
+            git_repo, base="master", runtime="codex", round_number=1,
+            auto_run_id=successor["id"], expected_head=head, now=NOW,
+        )
+
+
+def test_successor_finalize_keeps_pending_when_predecessor_changes(git_repo):
+    predecessor, head, binding = _integrity_stopped_with_fix(git_repo)
+    successor = _successor(git_repo, predecessor, binding)
+    pending = begin_round(
+        git_repo, base="master", runtime="codex", round_number=1,
+        auto_run_id=successor["id"], expected_head=head, now=NOW,
+    )
+    archived = (
+        git_repo / ".review/auto-run-predecessors" / predecessor["id"]
+        / "canonical/verdict.json"
+    )
+    archived.write_bytes(archived.read_bytes() + b"\n")
+
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_PREDECESSOR_CHANGED$"):
+        _submit_round(git_repo, pending.snapshot, round_number=1, fail=False)
+    assert read_verdict(git_repo).gate.status.value == "in_progress"
+    assert evaluate_gate(git_repo, COMMAND, runtime="codex").block
+
+
+def test_successor_preview_binds_all_canonical_evidence(git_repo):
+    predecessor, _head, binding = _integrity_stopped_with_fix(git_repo)
+    attempt = git_repo / ".review/attempts"
+    attempt.mkdir(mode=0o700)
+    (attempt / "late.json").write_text("{}", encoding="utf-8")
+    (attempt / "late.json").chmod(0o600)
+
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_BINDING_CHANGED$"):
+        _successor(git_repo, predecessor, binding)
+    assert not (git_repo / ".review/auto-run-predecessors").exists()
+
+
+def test_successor_round_budget_is_inherited_across_lineage(git_repo):
+    predecessor, head, binding = _integrity_stopped_with_fix(git_repo)
+    first = _successor(git_repo, predecessor, binding)
+    begin_round(
+        git_repo, base="master", runtime="codex", round_number=1,
+        auto_run_id=first["id"], expected_head=head, now=NOW,
+    )
+    auto_run.stop(git_repo, auto_run_id=first["id"], reason="INTEGRITY_ERROR", now=NOW)
+    _commit(git_repo, "second fix after stopped successor")
+    second_binding = auto_run.successor_preview(
+        git_repo, predecessor_id=first["id"], base="master", runtime="codex", now=NOW,
+    )
+    second = auto_run.record_successor_grant(
+        git_repo, predecessor_id=first["id"], base="master", runtime="codex",
+        expected_binding_sha256=second_binding["binding_sha256"],
+        choice="후속 심사 승인", reason="마지막 독립 후속 심사 승인", channel="relayed",
+        now=NOW, token_hex=lambda _size: "3" * 32,
+    )
+    assert second["max_rounds"] == 1
+
+
+def test_successor_accepts_authenticated_ancestor_round_archive_additions(git_repo):
+    predecessor = _grant(git_repo)
+    first = _begin(git_repo, predecessor)
+    _submit_round(git_repo, first.snapshot, round_number=1, fail=True)
+    fix = _commit(git_repo, "first bounded fix")
+    decisions = write_json(
+        git_repo / ".review/inbox/round-1/decisions.json",
+        [{
+            "id": "D-R1-A-001",
+            "finding_ref": {"round": 1, "id": "A-R1-001", "reviewer": "A"},
+            "disposition": "fixed",
+            "rationale": "Covered by a focused regression.",
+            "executions": [execution("D-R1-E001")],
+        }],
+    )
+    second = begin_round(
+        git_repo, base="master", runtime="codex", round_number=2,
+        decisions_path=decisions, auto_run_id=predecessor["id"],
+        expected_head=fix, fix_commits=(fix,), now=NOW,
+    )
+    auto_run.stop(
+        git_repo, auto_run_id=predecessor["id"], reason="INTEGRITY_ERROR", now=NOW,
+    )
+    successor_head = _commit(git_repo, "second bounded fix")
+    binding = auto_run.successor_preview(
+        git_repo, predecessor_id=predecessor["id"], base="master",
+        runtime="codex", now=NOW,
+    )
+    successor = _successor(git_repo, predecessor, binding)
+    assert successor["max_rounds"] == 1
+    assert (git_repo / f".review/auto-run-archive/{predecessor['id']}/round-1/verdict.json").is_file()
+    pending = begin_round(
+        git_repo, base="master", runtime="codex", round_number=1,
+        auto_run_id=successor["id"], expected_head=successor_head, now=NOW,
+    )
+    assert pending.head_sha == successor_head
+    assert _submit_round(git_repo, pending.snapshot, round_number=1, fail=False).gate.status.value == "pass"
+
+
+def test_successor_cli_dispatches_preview_and_explicit_grant(
+    git_repo, monkeypatch, capsys,
+):
+    predecessor, _head, binding = _integrity_stopped_with_fix(git_repo)
+    monkeypatch.chdir(git_repo)
+    assert cli.main([
+        "auto-run-successor-preview", "--auto-run", predecessor["id"],
+        "--base", "master", "--runtime", "codex",
+    ], wall_clock=NOW) == 0
+    assert json.loads(capsys.readouterr().out)["binding_sha256"] == binding["binding_sha256"]
+    assert cli.main([
+        "auto-run-successor-grant", "--auto-run", predecessor["id"],
+        "--base", "master", "--runtime", "codex",
+        "--binding-sha256", binding["binding_sha256"],
+        "--choice", "후속 심사 승인", "--reason", "명시적 후속 승인", "--relayed",
+    ], wall_clock=NOW) == 0
+    created = json.loads(capsys.readouterr().out)
+    assert len(created["id"]) == 32
+    assert auto_run.status(git_repo, auto_run_id=created["id"])["binding_sha256"] == binding["binding_sha256"]
+
+
+def test_successor_candidate_cli_runs_in_separate_process_with_private_artifact_kinds(git_repo):
+    predecessor, _head, _binding = _integrity_stopped_with_fix(git_repo)
+    for name in ("attempts", "telemetry", "evidence"):
+        directory = git_repo / ".review" / name
+        directory.mkdir(mode=0o700, exist_ok=True)
+        marker = directory / "synthetic-private.json"
+        marker.write_text("{}", encoding="utf-8")
+        marker.chmod(0o600)
+    cli_path = Path(auto_run.__file__).with_name("cli.py")
+    preview_result = subprocess.run(
+        [
+            sys.executable, str(cli_path), "auto-run-successor-preview",
+            "--auto-run", predecessor["id"], "--base", "master",
+            "--runtime", "codex",
+        ],
+        cwd=git_repo, text=True, capture_output=True, check=False,
+    )
+    assert preview_result.returncode == 0, preview_result.stderr
+    preview = json.loads(preview_result.stdout)
+    grant_result = subprocess.run(
+        [
+            sys.executable, str(cli_path), "auto-run-successor-grant",
+            "--auto-run", predecessor["id"], "--base", "master",
+            "--runtime", "codex", "--binding-sha256", preview["binding_sha256"],
+            "--choice", "후속 심사 승인", "--reason", "별도 프로세스 승인",
+            "--relayed",
+        ],
+        cwd=git_repo, text=True, capture_output=True, check=False,
+    )
+    assert grant_result.returncode == 0, grant_result.stderr
+    created = json.loads(grant_result.stdout)
+    archive = git_repo / ".review/auto-run-predecessors" / predecessor["id"] / "canonical"
+    for name in ("attempts", "telemetry", "evidence"):
+        marker = archive / name / "synthetic-private.json"
+        assert marker.read_text(encoding="utf-8") == "{}"
+        assert (marker.stat().st_mode & 0o777) == 0o600
+    assert auto_run.status(git_repo, auto_run_id=created["id"])["id"] == created["id"]
+
+
+def test_successor_uses_existing_review_lock(git_repo):
+    predecessor, _head, binding = _integrity_stopped_with_fix(git_repo)
+    with review_store.locked_review(git_repo, create=False):
+        with pytest.raises(SchemaError, match="^STORE_LOCKED$"):
+            _successor(git_repo, predecessor, binding)
+    assert not (git_repo / ".review/auto-run-predecessors").exists()
 
 
 def test_new_branch_can_receive_separate_automatic_consent(git_repo):

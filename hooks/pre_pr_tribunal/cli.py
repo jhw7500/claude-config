@@ -153,6 +153,18 @@ def _parser() -> argparse.ArgumentParser:
     auto_grant.add_argument("--choice", required=True)
     auto_grant.add_argument("--reason", required=True)
     auto_grant.add_argument("--relayed", action="store_true")
+    successor_preview = commands.add_parser("auto-run-successor-preview", add_help=False)
+    successor_preview.add_argument("--auto-run", required=True)
+    successor_preview.add_argument("--base", required=True)
+    successor_preview.add_argument("--runtime", required=True, choices=("claude", "codex"))
+    successor_grant = commands.add_parser("auto-run-successor-grant", add_help=False)
+    successor_grant.add_argument("--auto-run", required=True)
+    successor_grant.add_argument("--base", required=True)
+    successor_grant.add_argument("--runtime", required=True, choices=("claude", "codex"))
+    successor_grant.add_argument("--binding-sha256", required=True)
+    successor_grant.add_argument("--choice", required=True)
+    successor_grant.add_argument("--reason", required=True)
+    successor_grant.add_argument("--relayed", action="store_true")
     auto_status = commands.add_parser("auto-run-status", add_help=False)
     auto_status.add_argument("--auto-run")
     auto_stop = commands.add_parser("auto-run-stop", add_help=False)
@@ -1528,6 +1540,51 @@ def main(argv: list[str] | None = None, *, wall_clock=utc_now, monotonic_ns=time
                     raise TribunalError("AUTO_RUN_CONFIRMATION_MISMATCH")
             payload = auto_run.record_grant(
                 cwd,
+                base=arguments.base,
+                runtime=arguments.runtime,
+                expected_binding_sha256=arguments.binding_sha256,
+                choice=arguments.choice,
+                reason=arguments.reason,
+                channel="relayed" if arguments.relayed else "tty",
+                now=wall_clock,
+            )
+        elif arguments.command == "auto-run-successor-preview":
+            payload = auto_run.successor_preview(
+                cwd,
+                predecessor_id=arguments.auto_run,
+                base=arguments.base,
+                runtime=arguments.runtime,
+                now=wall_clock,
+            )
+        elif arguments.command == "auto-run-successor-grant":
+            if not arguments.relayed:
+                if not sys.stdin.isatty():
+                    raise TribunalError("AUTO_RUN_TTY_REQUIRED")
+                confirmation = arguments.choice
+                if confirmation not in auto_run._SUCCESSOR_CHOICES:
+                    raise TribunalError("AUTO_RUN_SUCCESSOR_CONSENT_REQUIRED")
+                binding = auto_run.successor_preview(
+                    cwd,
+                    predecessor_id=arguments.auto_run,
+                    base=arguments.base,
+                    runtime=arguments.runtime,
+                    now=wall_clock,
+                )
+                predecessor = binding["predecessor"]
+                sys.stderr.write(
+                    "pre-pr-tribunal stopped-run successor consent\n"
+                    f"  predecessor {predecessor['id']}  consumed rounds {predecessor['consumed_rounds']}\n"
+                    f"  successor head {binding['snapshot']['head_sha']}  diff {binding['snapshot']['diff_sha256']}\n"
+                    f"  remaining rounds {binding['max_rounds']}  reviewers {', '.join(binding['active_reviewers'])}\n"
+                    "  prior evidence is retained; a fresh independent review is required before the PR gate opens\n"
+                    f"Type {json.dumps(confirmation, ensure_ascii=False)} to authorize this successor: "
+                )
+                sys.stderr.flush()
+                if sys.stdin.readline().strip() != confirmation:
+                    raise TribunalError("AUTO_RUN_CONFIRMATION_MISMATCH")
+            payload = auto_run.record_successor_grant(
+                cwd,
+                predecessor_id=arguments.auto_run,
                 base=arguments.base,
                 runtime=arguments.runtime,
                 expected_binding_sha256=arguments.binding_sha256,
