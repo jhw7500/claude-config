@@ -190,6 +190,34 @@ def _successor(repo, predecessor, binding, *, hook=lambda _phase: None):
     )
 
 
+def _seed_stopped_runs(repo, predecessor, total):
+    store_path = repo / ".review/auto-runs.json"
+    store = json.loads(store_path.read_bytes())
+    current = auto_run.status(repo, auto_run_id=predecessor["id"])
+    template = {**current, "current": None, "rounds": [], "stop_reason": "CANCELLED"}
+    store["runs"] = [
+        {**template, "id": f"{number:032x}"}
+        for number in range(3, total + 2)
+    ] + [current]
+    raw = json.dumps(store, ensure_ascii=False, separators=(",", ":")).encode()
+    assert len(store["runs"]) == total
+    assert len(raw) <= auto_run.MAX_STORE_BYTES
+    store_path.write_bytes(raw)
+    store_path.chmod(0o600)
+
+
+def _review_layout(repo):
+    root = repo / ".review"
+    return {
+        path.relative_to(root).as_posix(): (
+            "directory" if path.is_dir() else "file",
+            path.stat().st_mode & 0o777,
+            None if path.is_dir() else path.read_bytes(),
+        )
+        for path in sorted(root.rglob("*"))
+    }
+
+
 def test_successor_archives_pending_evidence_and_requires_fresh_pass(git_repo):
     predecessor, head, binding = _integrity_stopped_with_fix(git_repo)
     successor = _successor(git_repo, predecessor, binding)
@@ -208,6 +236,72 @@ def test_successor_archives_pending_evidence_and_requires_fresh_pass(git_repo):
     assert final.gate.status.value == "pass"
     assert auto_run.status(git_repo, auto_run_id=successor["id"])["stop_reason"] == "PASS"
     assert not evaluate_gate(git_repo, COMMAND, runtime="codex").block
+
+
+@pytest.mark.parametrize("capacity", ("run-count", "serialized-size"))
+def test_successor_capacity_rejection_precedes_all_persistent_changes(
+    git_repo, monkeypatch, capacity,
+):
+    predecessor, _head, _binding = _integrity_stopped_with_fix(git_repo)
+    if capacity == "run-count":
+        _seed_stopped_runs(git_repo, predecessor, 64)
+        error = "AUTO_RUN_STORE_FULL"
+    else:
+        error = "AUTO_RUN_TOO_LARGE"
+    binding = auto_run.successor_preview(
+        git_repo, predecessor_id=predecessor["id"], base="master",
+        runtime="codex", now=NOW,
+    )
+    if capacity == "serialized-size":
+        store_size = (git_repo / ".review/auto-runs.json").stat().st_size
+        monkeypatch.setattr(auto_run, "MAX_STORE_BYTES", store_size + 1)
+    before = _review_layout(git_repo)
+    phases = []
+    with pytest.raises(SchemaError, match=f"^{error}$"):
+        _successor(git_repo, predecessor, binding, hook=phases.append)
+
+    assert phases == []
+    assert _review_layout(git_repo) == before
+    state = auto_run.stop(
+        git_repo, auto_run_id=predecessor["id"], reason="INTEGRITY_ERROR", now=NOW,
+    )
+    assert state["current"]["round"] == 1
+    assert _review_layout(git_repo) == before
+
+
+def test_successor_at_sixty_three_runs_reuses_stored_transition(git_repo):
+    predecessor, _head, _binding = _integrity_stopped_with_fix(git_repo)
+    _seed_stopped_runs(git_repo, predecessor, 63)
+    binding = auto_run.successor_preview(
+        git_repo, predecessor_id=predecessor["id"], base="master",
+        runtime="codex", now=NOW,
+    )
+
+    def interrupt(phase):
+        if phase == "stored":
+            raise RuntimeError("simulated interruption")
+
+    with pytest.raises(RuntimeError, match="simulated interruption"):
+        _successor(git_repo, predecessor, binding, hook=interrupt)
+    store_after_interruption = (git_repo / ".review/auto-runs.json").read_bytes()
+    recorded = auto_run.status(git_repo)
+    layout_after_interruption = _review_layout(git_repo)
+
+    restored = _successor(git_repo, predecessor, binding)
+    store = json.loads((git_repo / ".review/auto-runs.json").read_bytes())
+    assert len(store["runs"]) == 64
+    assert [run["id"] for run in store["runs"]].count(restored["id"]) == 1
+    assert restored == recorded
+    assert (git_repo / ".review/auto-runs.json").read_bytes() == store_after_interruption
+    final_layout = _review_layout(git_repo)
+    added = final_layout.keys() - layout_after_interruption.keys()
+    assert added == {"auto-run-active.json"}
+    active = final_layout["auto-run-active.json"]
+    assert active[:2] == ("file", 0o600)
+    assert json.loads(active[2])["id"] == restored["id"]
+    assert {name: final_layout[name] for name in layout_after_interruption} == layout_after_interruption
+    assert _successor(git_repo, predecessor, binding) == restored
+    assert _review_layout(git_repo) == final_layout
 
 
 @pytest.mark.parametrize("phase", (

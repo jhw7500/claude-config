@@ -1092,14 +1092,6 @@ def record_successor_grant(
             finally:
                 os.close(predecessor_fd)
             predecessor_store = _parse_store(store_raw)
-        _publish_successor_manifest(
-            review_fd, predecessor_id, store_raw=store_raw, manifest=manifest,
-            transition_hook=transition_hook,
-        )
-        _finish_successor_archive(
-            review_fd, predecessor_id, manifest,
-            transition_hook=transition_hook,
-        )
         current_store = _read_store_locked(review_fd, missing_ok=False)
         matches = [
             run for run in current_store["runs"]
@@ -1110,10 +1102,23 @@ def record_successor_grant(
                 raise m.SchemaError("AUTO_RUN_SUCCESSOR_STATE_INCONSISTENT")
             if len(current_store["runs"]) >= 64:
                 raise m.SchemaError("AUTO_RUN_STORE_FULL")
-            current_store["runs"].append(successor)
-            _write_store_locked(review_fd, current_store)
+            next_store = {**current_store, "runs": [*current_store["runs"], successor]}
+            # Check the serialized size before publishing any successor evidence.
+            _store_bytes(next_store)
         elif len(matches) != 1 or matches[0] != successor:
             raise m.SchemaError("AUTO_RUN_SUCCESSOR_STATE_INCONSISTENT")
+        _publish_successor_manifest(
+            review_fd, predecessor_id, store_raw=store_raw, manifest=manifest,
+            transition_hook=transition_hook,
+        )
+        _finish_successor_archive(
+            review_fd, predecessor_id, manifest,
+            transition_hook=transition_hook,
+        )
+        if _read_store_locked(review_fd, missing_ok=False) != current_store:
+            raise m.SchemaError("AUTO_RUN_SUCCESSOR_STATE_INCONSISTENT")
+        if not matches:
+            _write_store_locked(review_fd, next_store)
         transition_hook("stored")
         active = _active_locked(review_fd)
         if active is None:
