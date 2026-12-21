@@ -26,7 +26,7 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
-    uses: jhw7500/automation/.github/workflows/gemini-triage.yml@940c41752162dbee0e913e6f5e9c319e23b87f69
+    uses: jhw7500/automation/.github/workflows/gemini-triage.yml@8c7c5a19b2ff8cdaf3b62328ead4c7c9a7629a61
     with:
       issue_number: ${{ inputs.issue_number }}
       issue_title: ${{ inputs.issue_title }}
