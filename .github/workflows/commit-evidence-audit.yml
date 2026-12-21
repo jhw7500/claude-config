@@ -10,4 +10,4 @@ jobs:
     permissions:
       actions: read
       contents: read
-    uses: jhw7500/automation/.github/workflows/commit-evidence-audit.yml@940c41752162dbee0e913e6f5e9c319e23b87f69
+    uses: jhw7500/automation/.github/workflows/commit-evidence-audit.yml@8c7c5a19b2ff8cdaf3b62328ead4c7c9a7629a61
