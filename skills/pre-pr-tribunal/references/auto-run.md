@@ -72,8 +72,8 @@ After interruption, inspect `auto-run-status` and the normal `status`. A pending
 A replacement automatic grant for the same repository, branch, base and prior-verdict lineage is rejected with `AUTO_RUN_LINEAGE_RESTART_FORBIDDEN`, including after cancellation and a fix commit. Keep the original history rather than creating a fresh three-round budget. A genuinely separate branch has its own consent boundary.
 
 A stopped `INTEGRITY_ERROR` run whose canonical verdict remains pending can continue only through
-one explicit successor approval. First commit the bounded fix on the same branch, base and
-original path scope. Preview the successor binding without changing the ledger:
+one explicit successor approval. First commit the bounded fix on the same branch within the original path scope.
+Use the original base for the normal successor. The limited exception for an advancing main is described below. Preview the successor binding without changing the ledger:
 
 ```bash
 /usr/bin/python3 "$HOME/.local/share/claude-config/pre_pr_tribunal/cli.py" auto-run-successor-preview --auto-run "$STOPPED_AUTO_RUN_ID" --base "$BASE" --runtime "$RUNTIME"
@@ -91,13 +91,46 @@ The transition uses the existing `.review/lock`. It authenticates and moves the 
 reports, attempts, decisions, telemetry and other canonical evidence into the private
 `auto-run-predecessors` archive, retains the prior ledger and per-round archives, carries every
 completed or reserved round against the original three-round cap, and publishes the successor
-active marker last. A changed byte, owner/mode/type, branch, base, policy, reviewer, contract,
-HEAD ancestry, diff scope or approval binding rejects the transition. An interruption leaves a
+active marker last. A mismatch in evidence bytes, owner/mode/type, branch, previewed base, policy, reviewers,
+contract, HEAD ancestry, diff scope or approval binding rejects the transition. An interruption leaves a
 recoverable manifest; rerun the same command with the same binding, choice, reason and channel.
 While that manifest is incomplete, ordinary begin and grant entry points fail closed.
 
+### When the same main has advanced
+
+For a successor targeting `main`, refresh the origin tracking ref before preview. For a base advance, preview,
+grant (including recovery), round reservation, initial finalization and the PR gate compare the captured base
+OID with GitHub's current main using a read-only ref lookup via the authenticated GitHub CLI.
+The existing same-base successor uses its normal local snapshot. An unavailable or inconsistent
+ref stops the operation. The Tribunal does not fetch, merge or prepare the candidate.
+
+A changed base is eligible only when old main is an ancestor of new main and of the reserved
+HEAD. The candidate must end in a two-parent integration commit. Its first parent is the
+tip of the linear scoped fix after the reserved HEAD. Its second parent is the new main.
+The two sides must fork at the old main, have disjoint changed paths, and the complete
+path, mode and object delta from the new main to the integration commit must match the
+old main to fix-tip delta. Other integration shapes require a separate decision.
+
+Show the full successor preview, including `base_advance.old_base_sha`, `new_base_sha`,
+`fix_head_sha`, the final HEAD and its complete diff digest, the upstream diff digest,
+all changed paths with workflow and policy paths called out, prior and resolved policy,
+reviewer models, evidence digest, consumed rounds and remaining budget. Inspect both complete
+diffs at those OIDs. Use the Tribunal diff recipe for each pair. A reviewer enabled previously
+must remain active. Obtain the user's distinct choice `main 전진 후속 심사 승인` for that
+exact preview. Pass it as `--choice` in the successor grant command above. For an unchanged
+base continue to use the ordinary successor choice. Each independent reviewer receives the old/new OIDs, upstream diff digest and successor
+approval digest in its authenticated role context (`base_advance`). In the detached
+view each reviewer reads both Git diffs directly, checks their digests, and reviews the effects
+of upstream workflow and policy changes on the integrated HEAD. Include the measured upstream digest in the raw report as `snapshot.base_diff_sha256`.
+The CLI requires both diff digests and binds each receipt to that role context. Send no controller-authored change summary or peer evidence. Historical reports remain evidence of earlier work.
+
+The live check observes main at each boundary. If the completed ledger was written and publication
+of the canonical verdict was interrupted, an exact retry authenticates the completed record
+and original snapshot. A later advance of remote main leaves that historical result intact.
+The PR gate checks live main again before allowing use of the result.
+
 Start successor round 1 with the returned successor ID and bound new HEAD. It uses fresh reviewer
-reports and the original policy with independent reviewers. The PR gate stays closed until this
+reports and the previewed policy with independent reviewers. The PR gate stays closed until this
 new HEAD reaches PASS. A successor that stops again can consume only the remaining lineage budget;
 it cannot reset the original cap. Changing to a nominally different branch only to obtain a fresh
 consent budget is not a successor-review procedure.

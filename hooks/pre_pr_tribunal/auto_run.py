@@ -14,7 +14,7 @@ import stat
 import subprocess
 
 from . import model as m
-from .git_state import capture_snapshot
+from .git_state import DIFF_ARGUMENTS, _command_output, capture_snapshot
 from .review_context import current_contract_binding
 from .review_store import (
     atomic_create_bytes,
@@ -39,6 +39,7 @@ _CHOICES = frozenset(("100 자동", "100 auto", "100 automatic"))
 _CHANNELS = frozenset(("tty", "relayed"))
 _RUNTIMES = frozenset(("claude", "codex"))
 _SUCCESSOR_CHOICES = frozenset(("후속 심사 승인", "successor review approved"))
+_MAIN_ADVANCE_CHOICE = "main 전진 후속 심사 승인"
 _SUCCESSOR_ARCHIVE = "auto-run-predecessors"
 _TREE_ENTRY_LIMIT = 4096
 _TREE_BYTE_LIMIT = 128 * 1024 * 1024
@@ -337,6 +338,86 @@ def preview(
         return _binding_locked(root, review_fd, base=base, runtime=runtime, now=now)
 
 
+def _remote_main_oid(repository: str) -> str:
+    # capture_snapshot already validates the canonical GitHub repository.
+    try:
+        result = subprocess.run(
+            ["/usr/bin/gh", "api", "--hostname", "github.com",
+             f"repos/{repository}/git/ref/heads/main", "--jq", ".object.sha"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            check=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise m.SchemaError("AUTO_RUN_SUCCESSOR_BASE_UNVERIFIED") from None
+    if not re.fullmatch(rb"[0-9a-f]{40}\n", result.stdout):
+        raise m.SchemaError("AUTO_RUN_SUCCESSOR_BASE_UNVERIFIED")
+    return result.stdout[:-1].decode("ascii")
+
+
+def _verify_current_main(snapshot: m.Snapshot) -> None:
+    if snapshot.base_ref != "main" or _remote_main_oid(snapshot.repository) != snapshot.base_sha:
+        raise m.SchemaError("AUTO_RUN_SUCCESSOR_BASE_UNVERIFIED")
+
+
+def _main_advance(
+    root: Path, old: dict, snapshot: m.Snapshot, reserved_head: str, prior_policy: dict,
+) -> dict:
+    from .policy import CONFIG_NAME
+
+    before, after = old["base_sha"], snapshot.base_sha
+    if (
+        snapshot.base_ref != "main"
+        or not isinstance(before, str) or not _SHA1.fullmatch(before)
+        or old.get("merge_base_sha") != before
+        or snapshot.merge_base_sha != after
+        or _git(root, "merge-base", "--all", before, after) != before
+        or _git(root, "merge-base", "--all", before, reserved_head) != before
+    ):
+        raise m.SchemaError("AUTO_RUN_SUCCESSOR_BINDING_CHANGED")
+    _verify_current_main(snapshot)
+    parents = _git(root, "show", "-s", "--format=%P", snapshot.head_sha).split()
+    if (
+        len(parents) != 2 or parents[1] != after or parents[0] == reserved_head
+        or _git(root, "merge-base", "--all", parents[0], after) != before
+    ):
+        raise m.SchemaError("AUTO_RUN_SUCCESSOR_INTEGRATION_UNVERIFIED")
+    fix_head = parents[0]
+    paths = _commit_paths(root, before, after)
+    # Compare every changed path, before/after blob or gitlink OID, and mode.
+    delta = ("diff-tree", "-r", "--raw", "-z", "--no-abbrev", "--no-renames",
+             "--no-commit-id", "--ignore-submodules=none")
+    original_delta = _git_bytes(root, *delta, before, fix_head)
+    integrated_delta = _git_bytes(root, *delta, after, snapshot.head_sha)
+    if paths.intersection(old["initial_paths"]) or original_delta != integrated_delta:
+        raise m.SchemaError("AUTO_RUN_SUCCESSOR_INTEGRATION_UNVERIFIED")
+    return {
+        "old_base_sha": before,
+        "new_base_sha": after,
+        "fix_head_sha": fix_head,
+        "integration_head_sha": snapshot.head_sha,
+        "integration_parents": parents,
+        "fix_main_merge_base_sha": before,
+        "delta_arguments": list(delta),
+        "fix_delta_sha256": hashlib.sha256(original_delta).hexdigest(),
+        "integration_delta_sha256": hashlib.sha256(integrated_delta).hexdigest(),
+        "base_diff_sha256": hashlib.sha256(
+            _command_output(root, (*DIFF_ARGUMENTS, f"{before}..{after}"))
+        ).hexdigest(),
+        "changed_paths": sorted(paths),
+        "workflow_paths": sorted(p for p in paths if p.startswith(".github/workflows/")
+                                 or p == ".github/workflow-config.yml"),
+        "policy_paths": sorted(paths.intersection({CONFIG_NAME})),
+        "prior_policy": prior_policy,
+        "required_choice": _MAIN_ADVANCE_CHOICE,
+    }
+
+
+def _check_successor_choice(binding: dict, choice: str) -> None:
+    allowed = {_MAIN_ADVANCE_CHOICE} if "base_advance" in binding else _SUCCESSOR_CHOICES
+    if choice not in allowed:
+        raise m.SchemaError("AUTO_RUN_SUCCESSOR_CONSENT_REQUIRED")
+
+
 def _successor_binding_locked(
     root: Path,
     review_fd: int,
@@ -402,11 +483,12 @@ def _successor_binding_locked(
     old_snapshot = binding.get("snapshot")
     if (
         not isinstance(old_snapshot, dict)
+        or old_snapshot.get("base_sha") != verdict.snapshot.base_sha
+        or old_snapshot.get("base_ref") != verdict.snapshot.base_ref
         or binding.get("repository_root") != os.fspath(root)
         or binding.get("runtime") != runtime
         or old_snapshot.get("repository") != snapshot.repository
         or old_snapshot.get("base_ref") != snapshot.base_ref
-        or old_snapshot.get("base_sha") != snapshot.base_sha
         or old_snapshot.get("head_ref") != snapshot.head_ref
         or old_snapshot.get("initial_paths") != list(snapshot.initial_paths)
         or binding.get("contract") != _contract()
@@ -417,19 +499,26 @@ def _successor_binding_locked(
     from .policy import resolve_policy
 
     policy = resolve_policy(root, snapshot, runtime=runtime, request=_intensity_request())
-    if (
+    advance = None
+    fix_head = snapshot.head_sha
+    if old_snapshot.get("base_sha") != snapshot.base_sha:
+        advance = _main_advance(root, old_snapshot, snapshot, current["head_sha"], binding["policy"])
+        fix_head = advance["fix_head_sha"]
+        if not set(binding["active_reviewers"]).issubset(policy.active_reviewers):
+            raise m.SchemaError("AUTO_RUN_SUCCESSOR_POLICY_CHANGED")
+    elif (
         policy.to_json() != binding.get("policy")
         or list(policy.active_reviewers) != binding.get("active_reviewers")
     ):
         raise m.SchemaError("AUTO_RUN_SUCCESSOR_POLICY_CHANGED")
     commits = _git(
         root, "rev-list", "--reverse", "--ancestry-path",
-        f"{current['head_sha']}..{snapshot.head_sha}",
+        f"{current['head_sha']}..{fix_head}",
     ).splitlines()
     commits = _verify_fix_commits(
         root,
         prior_head=str(current["head_sha"]),
-        target_head=snapshot.head_sha,
+        target_head=fix_head,
         fix_commits=commits,
         allowed_paths=old_snapshot["initial_paths"],
     )
@@ -462,6 +551,8 @@ def _successor_binding_locked(
             "canonical_evidence_sha256": evidence_sha256,
         },
     }
+    if advance is not None:
+        result["base_advance"] = advance
     result["binding_sha256"] = _digest(result)
     return result, store, store_raw
 
@@ -768,6 +859,8 @@ def _validate_successor_target(
     ):
         raise m.SchemaError("AUTO_RUN_SUCCESSOR_BINDING_CHANGED")
     snapshot = capture_snapshot(root, base, now=now)
+    if "base_advance" in binding:
+        _verify_current_main(snapshot)
     if binding.get("snapshot") != _snapshot(snapshot):
         raise m.SchemaError("AUTO_RUN_SUCCESSOR_BINDING_CHANGED")
     from .policy import resolve_policy
@@ -984,7 +1077,7 @@ def record_successor_grant(
 ) -> dict[str, object]:
     from .policy import MAX_REASON_BYTES, _bounded_text
 
-    if choice not in _SUCCESSOR_CHOICES:
+    if choice not in _SUCCESSOR_CHOICES and choice != _MAIN_ADVANCE_CHOICE:
         raise m.SchemaError("AUTO_RUN_SUCCESSOR_CONSENT_REQUIRED")
     if channel not in _CHANNELS:
         raise m.SchemaError("AUTO_RUN_SUCCESSOR_GRANT_INVALID")
@@ -1092,6 +1185,7 @@ def record_successor_grant(
             finally:
                 os.close(predecessor_fd)
             predecessor_store = _parse_store(store_raw)
+        _check_successor_choice(successor["binding"], choice)
         current_store = _read_store_locked(review_fd, missing_ok=False)
         matches = [
             run for run in current_store["runs"]
@@ -1888,6 +1982,16 @@ def _decision_evidence(decisions: Sequence[m.Decision]) -> str | None:
     return _digest(_decision_execution_sha256s(decisions))
 
 
+def _review_scope(binding: dict) -> m.BaseAdvanceReview | None:
+    advance = binding.get("base_advance")
+    if advance is None:
+        return None
+    return m.BaseAdvanceReview(
+        advance["old_base_sha"], advance["new_base_sha"],
+        advance["base_diff_sha256"], binding["binding_sha256"],
+    )
+
+
 def reserve_begin_locked(
     root: Path,
     review_fd: int,
@@ -1902,7 +2006,7 @@ def reserve_begin_locked(
     decisions_raw: bytes | None,
     decisions_sha256: str | None,
     now: Callable[[], str],
-) -> None:
+) -> m.BaseAdvanceReview | None:
     if not isinstance(expected_head, str) or _SHA1.fullmatch(expected_head) is None:
         raise m.SchemaError("AUTO_RUN_EXPECTED_HEAD_INVALID")
     store = _read_store_locked(review_fd, missing_ok=False)
@@ -1934,6 +2038,10 @@ def reserve_begin_locked(
         or binding.get("max_rounds") != run_limit
     ):
         raise m.SchemaError("AUTO_RUN_BINDING_CHANGED")
+    if "base_advance" in binding:
+        _verify_current_main(pending.snapshot)
+        if pending.snapshot.base_sha != binding["snapshot"]["base_sha"]:
+            raise m.SchemaError("AUTO_RUN_BINDING_CHANGED")
     if pending.round == 1:
         if run.get("status") != "granted" or expected_head != pending.head_sha or fix_commits:
             raise m.SchemaError("AUTO_RUN_BINDING_CHANGED")
@@ -1992,6 +2100,7 @@ def reserve_begin_locked(
     decisions_archive_sha256 = (
         hashlib.sha256(decisions_raw).hexdigest() if pending.round > 1 else None
     )
+    scope = _review_scope(binding)
     run["status"] = "begin_reserved"
     run["current"] = {
         "round": pending.round,
@@ -2016,6 +2125,7 @@ def reserve_begin_locked(
         finally:
             os.close(archive_fd)
     _write_store_locked(review_fd, store)
+    return scope
 
 
 def finalize_locked(
@@ -2044,7 +2154,8 @@ def finalize_locked(
             raise m.SchemaError("AUTO_RUN_STATE_INCONSISTENT")
         run, record = completed[0]
         if (
-            run.get("current") is not None
+            verdict.base_advance != _review_scope(run["binding"])
+            or run.get("current") is not None
             or run.get("status") not in {"stopped", "awaiting_fix"}
             or record.get("verdict_sha256") != hashlib.sha256(_verdict_raw(verdict)).hexdigest()
         ):
@@ -2060,12 +2171,16 @@ def finalize_locked(
             raise m.SchemaError("AUTO_RUN_STATE_INCONSISTENT")
         return
     if not matches:
-        if _active_locked(review_fd) is not None:
+        if verdict.base_advance is not None or _active_locked(review_fd) is not None:
             raise m.SchemaError("AUTO_RUN_STATE_INCONSISTENT")
         return
     if len(matches) != 1:
         raise m.SchemaError("AUTO_RUN_STATE_INCONSISTENT")
     run = matches[0]
+    if verdict.base_advance != _review_scope(run["binding"]):
+        raise m.SchemaError("AUTO_RUN_BINDING_CHANGED")
+    if "base_advance" in run["binding"]:
+        _verify_current_main(verdict.snapshot)
     run_limit = run.get("max_rounds")
     if type(run_limit) is not int or not 1 <= run_limit <= MAX_ROUNDS:
         raise m.SchemaError("AUTO_RUN_STATE_INCONSISTENT")

@@ -1561,8 +1561,6 @@ def main(argv: list[str] | None = None, *, wall_clock=utc_now, monotonic_ns=time
                 if not sys.stdin.isatty():
                     raise TribunalError("AUTO_RUN_TTY_REQUIRED")
                 confirmation = arguments.choice
-                if confirmation not in auto_run._SUCCESSOR_CHOICES:
-                    raise TribunalError("AUTO_RUN_SUCCESSOR_CONSENT_REQUIRED")
                 binding = auto_run.successor_preview(
                     cwd,
                     predecessor_id=arguments.auto_run,
@@ -1570,6 +1568,11 @@ def main(argv: list[str] | None = None, *, wall_clock=utc_now, monotonic_ns=time
                     runtime=arguments.runtime,
                     now=wall_clock,
                 )
+                auto_run._check_successor_choice(binding, confirmation)
+                if binding["binding_sha256"] != arguments.binding_sha256:
+                    raise TribunalError("AUTO_RUN_SUCCESSOR_BINDING_CHANGED")
+                if "base_advance" in binding:
+                    sys.stderr.write(json.dumps(binding, ensure_ascii=False, indent=2) + "\n")
                 predecessor = binding["predecessor"]
                 sys.stderr.write(
                     "pre-pr-tribunal stopped-run successor consent\n"
@@ -1723,7 +1726,7 @@ def main(argv: list[str] | None = None, *, wall_clock=utc_now, monotonic_ns=time
                     _report_stdin(),
                     expected_reviewer=reviewer,
                     expected_round=verdict.round,
-                    snapshot=snapshot,
+                    snapshot=snapshot, base_advance=verdict.base_advance,
                 )
                 payload = _report_projection(reviewer, verdict.round, "valid", digest)
         elif arguments.command == "finalize":
