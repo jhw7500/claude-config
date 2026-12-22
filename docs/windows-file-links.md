@@ -15,7 +15,21 @@
 
 `ssh_alias`는 Windows의 VS Code Remote SSH에서 사용하는 별칭 또는 `user@host` 대상이다. `smb_root`는 해당 공유의 루트에 대응하는 서버 디렉터리다. 편집 파일만 제공하는 서버는 `ssh_alias`만, 문서 공유만 제공하는 서버는 `smb_`로 시작하는 세 항목만 기록할 수 있다. Windows 탐색기나 VS Code에서 원본을 열어 확인한 값을 사용한다.
 
-설정에 정수형 `receiver_port`를 추가하면 해당 호스트의 Windows 링크 생성 포트를 변경할 수 있다. 기본값은 8765다. Windows 시작 바로가기의 `-ListenPort`와 값을 맞춘다. 시작 등록 스크립트에 `-ListenPort 8766`을 주면 기존 바로가기도 갱신된다.
+설정에 정수형 `receiver_port`를 추가하면 해당 호스트의 Windows 링크 생성 포트를 변경할 수 있다. 기본값은 8765다. 답변에는 `receiver_port`를 적은 호스트에서만 로컬 HTTP 링크를 표시하므로, 수신기를 설치한 뒤에는 8765를 쓰더라도 값을 적는다. Windows 시작 바로가기의 `-ListenPort`와 값을 맞춘다. 시작 등록 스크립트에 `-ListenPort 8766`을 주면 기존 바로가기도 갱신된다.
+
+## 답변에 표시하는 링크
+
+열어 볼 파일을 안내하는 답변은 요청이 없어도 첫 답변부터 제목 링크와 Windows 링크를 한 줄에 함께 둔다. 매핑으로 확인되지 않는 파일에는 제목 링크만 둔다.
+
+| 파일 | Claude Code | Codex CLI |
+|---|---|---|
+| PDF·Word·PowerPoint | `Windows에서 열기`, `--register`가 출력한 로컬 HTTP 주소 | 같음 |
+| 편집 파일(`.md`, `.txt`, 소스) | `VS Code로 열기`, `--copy`가 출력한 `vscode://` 주소 | 제목 링크만 두고 짧은 Windows 링크가 없다고 밝힌다 |
+| 그 밖의 파일(Excel, 이미지, 압축 파일) | 제목 링크만 둔다 | 같음 |
+
+SSH로 접속한 Claude Code는 터미널의 링크 지원을 감지하지 못하면 링크를 `이름 (주소)` 글자로 출력한다. 터미널이 OSC 8 링크를 지원하면 `FORCE_HYPERLINK=1`을 셸 환경이나 `~/.claude/settings.json`의 `env`에 설정해 이름만 보이는 링크로 출력할 수 있다. [Claude Code 환경 변수](https://code.claude.com/docs/en/env-vars)
+
+제목 링크는 서버의 절대 경로다. Codex CLI는 클릭하면 내장 파일 뷰어로 연다. Claude Code 2.1.355 터미널과 Claude 모바일 앱(Android)에서는 눌러도 열리지 않았다.
 
 ## Windows용 짧은 링크 시험
 
@@ -37,7 +51,7 @@ Linux에서 PowerShell 7.4.13으로 수신기를 실행하고 Chromium으로 등
 
 1. 현재 사용자만 쓸 수 있는 서버 레코드 디렉터리를 Windows에서 SMB로 읽을 수 있어야 한다. 수신기 PC의 `report.json` 옆에 `documents.json`을 둔다. `registry`는 레코드 디렉터리, `share`는 허용한 문서 공유 루트다. 아래 예시는 가상 값이다.
 2. 기존 자동 시작 설치를 갱신할 때는 새 수신기를 `open.ps1`로 준비하고, `documents.json` 및 `scripts/update-windows-report-documents.ps1`과 함께 Windows 임시 폴더로 복사한다. 그 폴더에서 업데이트 스크립트를 실행하면 기존 수신기와 자동 시작 바로가기를 사용해 다시 시작한다.
-3. 서버에서 `python3 ~/.claude/scripts/windows-file-link.py --register '/build/output/회의 자료(1).pptx'`를 실행한다. 출력된 짧은 주소를 기존 터미널용 파일 링크 옆의 **Windows에서 열기** 대상으로 사용한다. 새 문서를 추가할 때마다 Windows 설치를 갱신할 필요는 없다.
+3. 서버에서 `python3 ~/.claude/scripts/windows-file-link.py --register '/build/output/회의 자료(1).pptx'`를 실행한다. 출력된 짧은 주소를 기존 터미널용 파일 링크 옆의 **Windows에서 열기** 대상으로 사용한다. 새 문서를 추가할 때마다 Windows 설치를 갱신할 필요는 없다. 같은 대상을 다시 등록하면 가장 오래된 기존 레코드의 주소를 그대로 출력하므로 레코드가 늘지 않는다. Markdown은 줄과 열까지 같아야 같은 대상이다.
 
 ```json
 {
@@ -71,7 +85,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "$dir\install-wind
 
 ## Windows PowerShell에서 원본 열기
 
-문서 제목에는 기존 터미널용 절대 경로를 연결한다. Windows 열기는 별도 동작으로 제공한다. Codex CLI 0.178.0의 실제 화면에서 Markdown 제목은 일반 텍스트로 표시되고 괄호 안의 긴 VS Code URI만 파란 링크로 표시됐다. 사용자는 줄이 바뀐 지점에서 클릭 대상이 잘린다고 확인했다. 26단계 Markdown 보고서의 짧은 로컬 HTTP 링크는 Windows에서 검증했다. 다음 PowerShell 예시는 클릭이 실패하거나 사용자가 명령을 요청했을 때 사용한다. 아래는 가상 매핑 예시다.
+Codex CLI 0.178.0의 실제 화면에서 Markdown 제목은 일반 텍스트로 표시되고 괄호 안의 긴 VS Code URI만 파란 링크로 표시됐다. 사용자는 줄이 바뀐 지점에서 클릭 대상이 잘린다고 확인했다. 26단계 Markdown 보고서의 짧은 로컬 HTTP 링크는 Windows에서 검증했다. 다음 PowerShell 예시는 클릭이 실패하거나 사용자가 명령을 요청했을 때 사용한다. 아래는 가상 매핑 예시다.
 
 ```powershell
 $share = '\\files.example.invalid\build-share'
@@ -106,7 +120,7 @@ python3 ~/.claude/scripts/windows-file-link.py '/build/output/source.md' --line 
 ## 실제 환경에서 확인할 항목
 
 1. Windows Terminal과 Codex 버전, 일반 창과 분할 창 각각의 열 수(`tput cols`), SSH 대상과 사용한 클릭 조합을 기록한다.
-2. 새 Codex 세션 두 곳에서 같은 파일을 요청한다. 각 첫 응답에 기본 링크와 별도의 짧은 Windows 링크가 있는지, 긴 URI가 보이는지 기록한다. 매핑이 없는 호스트에서는 기본 링크만 나와야 한다.
+2. 새 Codex 세션 두 곳에서 같은 파일을 요청한다. PDF·Word·PowerPoint의 첫 응답에는 기본 링크와 별도의 짧은 Windows 링크가 있는지, 편집 파일의 첫 응답에는 기본 링크와 짧은 링크가 없다는 안내가 있는지, 긴 URI가 보이는지 기록한다. 매핑이 없는 호스트에서는 기본 링크만 나와야 한다.
 3. 각 창에서 ASCII 이름과 한글·공백·괄호가 들어간 긴 이름으로 PDF, Word, 편집 파일을 시험한다. 표시명, 클릭 결과, 실제로 열린 원본 경로와 앱을 각각 기록한다. 편집 파일은 원격 호스트 및 줄·열까지 대조한다.
 4. 클릭이 실패하면 같은 파일을 복사 경로로 연 결과도 기록한다. 표시명이 짧게 나왔다는 사실만으로 원본이 열렸다고 판정하지 않는다.
 
@@ -124,3 +138,20 @@ PowerShell을 첫 응답에 제공하도록 변경한 뒤, 새 Codex 세션 두 
 후속 실측에서 8765 링크로는 열리지 않았다. 세 문서가 열린 8766을 이 호스트의 링크 생성 포트로 설정했다. 사용자가 Windows 시작 바로가기를 8766으로 변경하고 재부팅 없이 바로가기를 실행한 뒤 PDF 링크가 열린 것을 확인했다. 로그아웃 후 재로그인에 의한 자동 실행은 별도로 실측하지 않았다.
 
 최종 8766 설정에서 수신기가 켜져 있음을 명시하고 새 Codex 세션 두 곳에 같은 시험용 PDF를 요청했다. 두 첫 응답 모두 터미널용 제목 링크와 별도의 8766 Windows 링크를 제공했다. 각 ID의 등록 경로를 원본과 대조했다.
+
+## 2026-12-22 확인 결과
+
+Windows를 언급하지 않고 같은 PDF와 텍스트 파일을 안내해 달라고 새 세션에 요청했다. 조건마다 두 번씩 실행했다.
+
+| 도구 | 변경 전 지침 | 변경 후 지침 |
+|---|---|---|
+| Claude Code 2.1.355 | 두 파일 모두 두 링크를 표시했다. PDF는 `file://` 주소였다. | 두 파일 모두 두 링크를 표시했다. PDF는 로컬 HTTP 주소였다. |
+| Codex CLI | 두 파일 모두 제목 링크만 표시했다. | PDF에 로컬 HTTP 링크를 붙였고, 텍스트 파일에는 짧은 Windows 링크가 없다고 밝혔다. |
+
+Claude Code는 File links 절만 바꿔 시스템 프롬프트에 넣었다. Codex의 변경 후 지침은 프로젝트 `AGENTS.md`로 미리 본 결과다. 이 시험의 샌드박스에는 레코드 폴더 쓰기를 허용했다. 전역 설치 후의 새 세션은 아직 확인하지 않았다.
+
+리뷰 후 지침에 등록 오류 처리와 그 밖의 파일 기준을 추가하고 Excel 파일을 포함해 다시 요청했다. 레코드 폴더 쓰기를 허용하지 않은 `codex exec` 세션 두 개는 PDF 등록에 실패했고, 두 답변 모두 제목 링크 옆에 실패 사실을 밝혔다. Claude Code 세션 한 개는 PDF와 텍스트 파일에 두 링크를 표시했다. 세 답변 모두 Excel 파일에는 제목 링크만 두었다. Codex에서 새 문서의 Windows 링크를 만들려면 `~/.config/claude-config` 쓰기를 승인하거나 샌드박스의 `writable_roots`에 추가해야 한다.
+
+사용자 화면에서 SSH로 접속한 Claude Code의 링크는 `이름 (주소)` 글자로 나왔다. 의사 터미널에서 환경별로 한 번씩 출력한 결과도 같았고, `FORCE_HYPERLINK=1`에서는 파일, `http://`, `vscode://` 링크가 모두 OSC 8로 나왔다. 사용자는 이 설정으로 다시 연 세션에서 Windows 링크가 Shift 없이 클릭으로 열렸다고 확인했다. 링크별 결과, 편집기 커서 위치, 터미널 이름과 버전은 기록하지 못했다.
+
+제목 링크는 의사 터미널에 마우스 입력을 보내 확인했다. Codex CLI 0.179.0에서는 한글·괄호 이름과 작업 폴더 밖 파일을 포함한 네 링크가 각 파일의 내용을 내장 뷰어에 표시했다. Claude Code 2.1.355에서는 `FORCE_HYPERLINK` 설정과 관계없이 파일 내용이 표시되지 않았다. Claude Code는 사용자 설정과 플러그인을 제외한 상태로 시험했다. 사용자가 Claude 모바일 앱(Android)에서 작업 폴더 안팎의 제목 링크 세 개를 눌렀을 때도 열리지 않았다.

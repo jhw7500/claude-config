@@ -43,25 +43,37 @@ This file (`~/.claude/global-guidance.md`) is imported from `~/.claude/CLAUDE.md
 <!-- claude-config:file-links:START -->
 ## File links
 
-Keep the document title as the usual clickable absolute-path link for the terminal. When a Windows action is requested, put it beside the title as a separate action. Check the host mapping in `~/.config/claude-config/windows-file-links.json` with the installed helper; offer only the terminal link for an unverified target.
+When an answer hands over a file to open (a deliverable, draft or report), put two links on one line from the first answer, without waiting for a request: the title as the usual clickable absolute-path link for the terminal, then a separate Windows link. A path in code formatting is not a link. Source locations cited in an explanation (`file:line`) need no Windows link.
 
-In Codex CLI over Windows Terminal SSH, direct Markdown `vscode://` links display the full URI and can break on wrapping. Retain the terminal title link. Offer a separate short Windows link only when its destination and click behavior are verified for this viewer. If no such link exists, say so. Provide the verified PowerShell fallback when requested. When the operator has enabled the Windows document receiver, register requested PDF, Word or PowerPoint originals with the installed helper (`--register`) and use its returned loopback URL for the separate Windows action. During setup, identify such links as tests until the Windows app launch is confirmed. For the original Markdown trial use the ID loaded by the receiver.
+Get the Windows link from the installed helper, `python3 ~/.claude/scripts/windows-file-link.py`, which checks the host mapping in `~/.config/claude-config/windows-file-links.json`. If it rejects the file, offer only the terminal link. A write or permission error is not a rejection: rerun it with the needed approval, or report the failure beside the terminal link.
+
+| File | Claude Code | Codex CLI |
+|---|---|---|
+| PDF, Word, PowerPoint | `Windows에서 열기` with the loopback URL printed by `--register PATH` | same |
+| Editable (`.md`, `.txt`, source) | `VS Code로 열기` with the `vscode://` URI printed by `--copy PATH --line N --column N` | terminal link only; say that no short Windows link is available |
+| Anything else (Excel, images, archives) | terminal link only | same |
+
+The loopback URL opens on the Windows PC where the operator's document receiver runs, and `--register` returns the same URL for the same target. If the host mapping sets no `receiver_port`, the receiver is not confirmed: offer only the terminal link.
+
+In a terminal, do not substitute a `file://` link: Windows Terminal restricts clicks on remote shares. In Codex CLI, direct Markdown `vscode://` links display the full URI and can break on wrapping, and the receiver opens a Markdown record only if it loaded that record at startup.
+
+Give the PowerShell fallback when a click fails or the user requests it:
 
 - For PDF, Word and PowerPoint, set the UNC share and relative directory in short variables, build the exact document path with `Join-Path`, then use `Get-Item -LiteralPath` and `Invoke-Item -LiteralPath $file.FullName`. For several documents in one directory reuse the directory and open only the requested filenames.
 - For editable files, set `$remote` to the verified `ssh-remote+TARGET`, build the absolute Linux path in `$path`, then use `code --remote $remote --goto "${path}:LINE:COLUMN"`. Default each unspecified position to 1.
 - Use PowerShell literal strings for filename data and split long paths at directory boundaries. Keep expanded URIs out of the answer. If Windows reports a missing document, inspect the share with `Get-Item -LiteralPath` and the parent directory with `Get-ChildItem -LiteralPath`.
 
-For other viewers, place the Windows Markdown link beside the default link on the same line.
+URI forms:
 
-- For editable files, use the label `VS Code로 열기` with `vscode://vscode-remote/ssh-remote+HOST/ENCODED_PATH:LINE:COLUMN#open`. Use the verified SSH alias and absolute path. Append the requested line and column, and use `1` for each unavailable position. Keep the final `#open` for the terminal click behavior observed in #300.
-- For PDF, Word and PowerPoint files, use `Windows 기본 앱으로 열기` with `file://HOST/SHARE/ENCODED_PATH` when a verified SMB mapping covers the file. Use the file's path relative to the mapped root under its confirmed share. Windows uses the file's associated app.
+- Editable files: `vscode://vscode-remote/ssh-remote+HOST/ENCODED_PATH:LINE:COLUMN#open` with the verified SSH alias and absolute path. Use `1` for each unavailable position. Keep the final `#open` for the terminal click behavior observed in #300.
+- When the user says they are reading outside a terminal, link PDF, Word and PowerPoint as `Windows 기본 앱으로 열기` with `file://HOST/SHARE/ENCODED_PATH`, using the path relative to the mapped root under its confirmed share.
 - Percent-encode each URI path component as UTF-8. Encode spaces, parentheses, and literal `%`, `#`, and `?`. Preserve the `/` separators and the editor position suffix.
 
 The fictional examples use SSH alias `build.example.invalid` and map `/build/output` to `\\files.example.invalid\build-share`.
 
 ```markdown
 [최종 정리본](</build/output/한 글(1).md:1>) · [VS Code로 열기](vscode://vscode-remote/ssh-remote+build.example.invalid/build/output/%ED%95%9C%20%EA%B8%80%281%29.md:1:1#open)
-[결과 PDF](</build/output/한 글(1).pdf>) · [Windows 기본 앱으로 열기](file://files.example.invalid/build-share/%ED%95%9C%20%EA%B8%80%281%29.pdf)
+[결과 PDF](</build/output/한 글(1).pdf>) · [Windows에서 열기](http://127.0.0.1:8765/r/0123456789abcdef)
 ```
 <!-- claude-config:file-links:END -->
 
