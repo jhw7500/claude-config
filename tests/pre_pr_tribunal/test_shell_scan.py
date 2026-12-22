@@ -3064,30 +3064,9 @@ def test_issue_340_an_unknown_value_elsewhere_after_gh_stays_no_match(command):
     assert result.kind is ScanKind.NO_MATCH, result
 
 
-# gh creates no PR after --version, whatever follows. A later word can take --help
-# back, so there, and after -h, only a separator joined to the flag ends gh.
-@pytest.mark.parametrize(
-    ("flag", "after"),
-    [
-        ("--version", "; echo '$X'"),
-        ("--version", "\necho '$X'"),
-        ("--version", " '$X'"),
-        ("--version", " | grep '$X'"),
-        ("--help", "; echo '$X'"),
-        ("--help", "|grep '$X'"),
-        ("-h", "; echo '$X'"),
-        ("-h", "&& echo '$X'"),
-    ],
-)
-def test_issue_340_gh_that_prints_its_version_or_help_stays_no_match(flag, after):
-    for code in (f"gh {flag}{after}", f"cd /x && /usr/bin/gh pr {flag}{after}"):
-        result = scan_pr_create(f'"$S" host "{code}"', expected_base="master")
-        assert result.kind is ScanKind.NO_MATCH, (code, result)
-
-
-# The same flags when gh still reads on: as an option's value, with a value of
-# their own, or before another gh. A `;` may be part of a word: env does not
-# split there.
+# No flag of gh and no `;` ends its command here, though gh prints and creates
+# nothing after --version. The flag may be the value of an option, also of one in
+# an earlier argument, and a `;` may be part of a word: env does not split there.
 @pytest.mark.parametrize(
     "code",
     [
@@ -3113,14 +3092,21 @@ def test_issue_340_gh_that_prints_its_version_or_help_stays_no_match(flag, after
         "gh pr -t 'use gh --version' '$X'",
         "gh pr -t 'use gh -h; then' '$X'",
         "gh pr -t 'a deploy-gh' '$X'",
-        # A later word takes --help back, and -h is held to the same rule.
+        # A later word takes --help back, also behind a redirection.
         "gh --help --help=false pr '$X'",
         "gh pr --help -R o/r --help=false '$X'",
         "gh pr --help '$Y' '$X'",
         "gh -h --help=false pr '$X'",
+        "gh --help&>/dev/null --help=false pr '$X'",
+        "gh pr --help&>>/dev/null --help=false '$X'",
+        # These create no PR.
+        "gh --help; echo '$X'",
+        "gh pr -h|grep '$X'",
+        "gh --version; echo '$X'",
+        "cd /x && gh pr --version '$X'",
     ],
 )
-def test_issue_340_gh_that_reads_on_after_a_flag_or_semicolon_is_refused(code, tmp_path):
+def test_issue_340_an_unknown_value_after_a_flag_of_gh_is_refused(code, tmp_path):
     command = f'"$E" -S "{code}"'
     for text in (command, command + "\necho x)"):
         result = scan_pr_create(text, expected_base="master")
@@ -3128,24 +3114,9 @@ def test_issue_340_gh_that_reads_on_after_a_flag_or_semicolon_is_refused(code, t
     assert evaluate_gate(tmp_path, command).block
 
 
-@pytest.mark.parametrize(
-    "code",
-    [
-        "deploy-gh '$X'",
-        "/opt/bin/deploy-gh '$X'",
-        "cd /x; run-the-gh pr '$X'",
-        "deploy-gh --env '$X'",
-        "deploy-gh x; notify-gh '$X'",
-    ],
-)
-def test_issue_340_another_command_named_like_gh_stays_no_match(code):
-    for text in (f'"$S" host "{code}"', f'"$S" host "{code}"\necho x)'):
-        result = scan_pr_create(text, expected_base="master")
-        assert result.kind is ScanKind.NO_MATCH, (text, result)
-
-
-# A `-` before gh that belongs to no name: make drops it, perl, ruby and sed take
-# it as a delimiter, and a shell reads the default of an unset variable after it.
+# A `-` before gh may belong to no name: make drops it, perl, ruby and sed take it
+# as a delimiter, and a shell reads the default of an unset variable after it. So
+# another command whose name ends in -gh is refused as well.
 @pytest.mark.parametrize(
     "code",
     [
@@ -3161,6 +3132,8 @@ def test_issue_340_another_command_named_like_gh_stays_no_match(code):
         "\\${deploy-gh pr $X}",
         "$Y-gh pr $X",
         "gh pr -t deploy-gh $X",
+        "deploy-gh '$X'",
+        "cd /x; /opt/bin/deploy-gh --env '$X'",
         # The delimiter opened before the word that looks like a name.
         "s-/foo-gh pr $X-e",
         "s-.*/foo-gh pr $X-e",
@@ -3171,8 +3144,26 @@ def test_issue_340_another_command_named_like_gh_stays_no_match(code):
         "$Y foo-gh pr $X-e",
     ],
 )
-def test_issue_340_a_dash_before_gh_that_is_no_name_is_refused(code, tmp_path):
+def test_issue_340_a_dash_before_gh_is_refused(code, tmp_path):
     command = f'"$E" -e "{code}"'
+    for text in (command, command + "\necho x)"):
+        result = scan_pr_create(text, expected_base="master")
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (text, result)
+    assert evaluate_gate(tmp_path, command).block
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # eval joins its arguments, so the delimiter may stand in an earlier one.
+        """"$E" "echo 'x foo' | sed 's-x" "foo-gh pr $X-e'\"""",
+        # A later command of the script shortens the name to gh.
+        """"$S" -c "echo x | sed 's/x/deploy-gh pr $X/;s/deploy-//e'\"""",
+        # The option whose value names gh stands in an earlier argument.
+        """"$E" "{ gh -t" "'use gh --version;' pr '$X'; }\"""",
+    ],
+)
+def test_issue_340_gh_that_its_own_argument_does_not_show_is_refused(command, tmp_path):
     for text in (command, command + "\necho x)"):
         result = scan_pr_create(text, expected_base="master")
         assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (text, result)
@@ -3194,6 +3185,8 @@ def test_issue_340_a_dash_before_gh_that_is_no_name_is_refused(code, tmp_path):
         "spawnSync('gh', ['pr', '$X'])",
         "run(['gh'\n, 'pr'\n, '$X'])",
         "run({'argv': ['gh', 'pr', '$X']})",
+        # This one creates no PR.
+        "run(['gh', '--version'], '$X')",
     ],
 )
 def test_issue_340_an_unknown_value_in_a_list_after_gh_is_refused(code, tmp_path):
@@ -3210,7 +3203,6 @@ def test_issue_340_an_unknown_value_in_a_list_after_gh_is_refused(code, tmp_path
     [
         "run(['gh', 'pr', 'view', '$X'])",
         "run(['gh', 'api', '$X'])",
-        "run(['gh', '--version'], '$X')",
         "print('gh', 'is', '$X')",
         "tool(name='gh', value='$X')",
         "with 'tool':'gh','name':'$X'",
