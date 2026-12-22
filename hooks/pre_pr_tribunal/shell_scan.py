@@ -1120,6 +1120,7 @@ def _scan_context(
 ) -> ScanResult:
     budget = _Budget(environment=_shell_environment(command))
     context = _Parser(command, budget).parse(depth)
+    _settle_literal_references(command, context)
     if _scan_parsed_context(context, budget, expected_base, inherited_stdin=False):
         return ScanResult(ScanKind.PR_CREATE)
     if budget.has_function_definition and _has_unquoted_candidate_hint(command):
@@ -3003,6 +3004,279 @@ def _literal_gh_option_states(value: str) -> tuple[int, int] | None:
     if value.startswith("-"):
         return _REACH_G | _REACH_GV, _REACH_R | _REACH_RV
     return None
+
+
+# Issue #312: a variable the command itself assigned one plain word. Bash splits
+# and globs an unquoted reference to it into exactly that word, so the reference
+# is judged as its double-quoted form: only the number of words is settled, and
+# every rule for a quoted word of unknown value still applies.
+#
+# Only the arguments of a program that is known to run none of them are judged so.
+# The rules for quoted words miss some words that another program runs, as in
+# `"$E" '-Sgh ...'` (#340), so there an unquoted reference stays unsettled.
+#
+# The variable's own name, outside plain references, stands in the text only
+# once, at the assignment, and nothing is settled in a command that may change a
+# variable its text does not name.
+_REFERENCE = re.compile(
+    r"\$(?:([A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_])|\{([A-Za-z_][A-Za-z0-9_]*)\})"
+)
+_PLAIN_VALUE = re.compile(r"[A-Za-z0-9_./:,+@%=-]+")
+# The source of a word whose only expansions are plain references.
+_REFERENCE_WORD = re.compile(
+    rf"(?:[A-Za-z0-9_./:,+@%=-]|{_REFERENCE.pattern}|'[^'\"$]*'"
+    rf"|\"(?:[^'\"$`\\]|{_REFERENCE.pattern})*\")+"
+)
+_LITERAL_ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.DOTALL)
+_WORD_CHARACTERS = re.compile(r"[A-Za-z0-9_]+")
+# Text the settling pass does not read: a backquoted command; a line break after a
+# backslash, which joins two lines or, as in a comment, does not; arithmetic and
+# subscripts, which evaluate a variable's value as an expression; and the `${...}`
+# forms other than `${name}`, some of which do so too, or fail.
+_UNREAD_TEXT = re.compile(
+    r"`|\S\\\n\S|\(\(|\$\[|[A-Za-z0-9_]\[|\$\{(?![A-Za-z_][A-Za-z0-9_]*\})"
+)
+# `IFS`, and the variables bash sets itself or whose new value it evaluates.
+_SHELL_SET_VARIABLES = frozenset(
+    {
+        "_", "BASHOPTS", "BASHPID", "BASH_ALIASES", "BASH_ARGC", "BASH_ARGV",
+        "BASH_ARGV0", "BASH_CMDS", "BASH_COMMAND", "BASH_EXECUTION_STRING",
+        "BASH_LINENO", "BASH_REMATCH", "BASH_SOURCE", "BASH_SUBSHELL",
+        "BASH_VERSINFO", "BASH_VERSION", "COLUMNS", "COMPREPLY", "COMP_CWORD",
+        "COMP_KEY", "COMP_LINE", "COMP_POINT", "COMP_TYPE", "COMP_WORDBREAKS",
+        "COMP_WORDS", "COPROC", "COPROC_PID", "DIRSTACK", "EPOCHREALTIME",
+        "EPOCHSECONDS", "EUID", "FUNCNAME", "GROUPS", "HISTCMD", "IFS", "LINENO",
+        "LINES", "MAPFILE", "OLDPWD", "OPTARG", "OPTERR", "OPTIND", "PIPESTATUS",
+        "PPID", "PWD", "RANDOM", "READLINE_LINE", "READLINE_MARK",
+        "READLINE_POINT", "REPLY", "SECONDS", "SHELLOPTS", "SHLVL", "SRANDOM",
+        "UID",
+    }
+)
+# Variables that choose the program a name runs, or name a program to start.
+_PROGRAM_VARIABLE = re.compile(
+    r"PATH|BROWSER|VISUAL|[A-Z_]*(?:PAGER|EDITOR)|(?:GIT|GH|LESS|MAN)[A-Z0-9_]*"
+)
+# Programs that run none of their arguments, whatever these are, and the forms of
+# git, gh and sed that do not: `git -c alias.x=!...`, `git fetch --upload-pack`,
+# `gh repo clone -- -u ...` and sed's `e` do.
+_RUN_NO_ARGUMENT = frozenset(
+    {
+        "basename", "cat", "cd", "chmod", "cksum", "cmp", "cp", "cut", "date",
+        "diff", "dirname", "du", "echo", "egrep", "fgrep", "file", "grep", "head",
+        "jq", "ln", "ls", "md5sum", "mkdir", "mv", "readlink", "realpath", "rm",
+        "rmdir", "sha1sum", "sha256sum", "stat", "tail", "tee", "touch", "tr",
+        "uniq", "wc",
+    }
+)
+_GIT_READS = frozenset(
+    {
+        "add", "blame", "cat-file", "check-ignore", "describe", "diff",
+        "for-each-ref", "log", "ls-files", "ls-tree", "merge-base", "rev-list",
+        "rev-parse", "show", "show-ref", "status",
+    }
+)
+_GH_READS = frozenset(
+    {
+        ("issue", "list"), ("issue", "view"), ("pr", "checks"), ("pr", "diff"),
+        ("pr", "list"), ("pr", "view"), ("run", "list"), ("run", "view"),
+    }
+)
+_SED_PRINTS = re.compile(r"(?:(?:[0-9]+|\$)(?:,(?:[0-9]+|\$))?p(?:;|$))+")
+# The builtins but `cd` and `echo`, and three reserved words. Many of them assign a
+# variable, or run code, that the text does not name.
+_UNREAD_COMMANDS = frozenset(
+    {
+        ".", ":", "[", "alias", "bg", "bind", "break", "builtin", "caller",
+        "command", "compgen", "complete", "compopt", "continue", "coproc",
+        "declare", "dirs", "disown", "enable", "eval", "exec", "exit", "export",
+        "false", "fc", "fg", "function", "getopts", "hash", "help", "history",
+        "jobs", "kill", "let", "local", "logout", "mapfile", "popd", "printf",
+        "pushd", "pwd", "read", "readarray", "readonly", "return", "set", "shift",
+        "shopt", "source", "suspend", "test", "time", "times", "trap", "true",
+        "type", "typeset", "ulimit", "umask", "unalias", "unset", "wait",
+    }
+)
+# Reserved words after which a command starts, and the words that may stand before
+# one of them in the same statement.
+_COMMAND_INTRODUCERS = frozenset(
+    {"!", "do", "elif", "else", "if", "then", "until", "while", "{"}
+)
+_BEFORE_INTRODUCERS = frozenset({"done", "esac", "fi", "for", "select", "}"})
+
+
+def _reference_text(source: str, known: dict[str, str]) -> str | None:
+    """The one word source becomes, or None unless known gives every reference."""
+    if _REFERENCE_WORD.fullmatch(source) is None:
+        return None
+    names = [first or second for first, second in _REFERENCE.findall(source)]
+    if any(name not in known for name in names):
+        return None
+    if len(source) + sum(len(known[name]) for name in names) > _MATCH_TEXT_LIMIT:
+        return None
+    text = _REFERENCE.sub(lambda match: known[match[1] or match[2]], source)
+    return text.replace("'", "").replace('"', "")
+
+
+def _names_written(command: str) -> dict[str, int]:
+    """How often each name stands in the command other than as `$name` or `${name}`."""
+    written: dict[str, int] = {}
+    for match in _WORD_CHARACTERS.finditer(command):
+        start, end = match.span()
+        if command[start - 1 : start] == "$" or (
+            command[max(0, start - 2) : start] == "${" and command[end : end + 1] == "}"
+        ):
+            continue
+        written[match[0]] = written.get(match[0], 0) + 1
+    return written
+
+
+def _settle_literal_references(command: str, context: _Context) -> None:
+    written = _names_written(command)
+    if not _SHELL_SET_VARIABLES.isdisjoint(written) or _UNREAD_TEXT.search(command):
+        return
+    if any(_PROGRAM_VARIABLE.fullmatch(name) for name in written):
+        return
+    settled: list[_Word] = []
+    if _collect_literal_references(command, context, {}, written, settled):
+        for word in settled:
+            word.quoted = True
+            word.shell_expansion = word.may_expand_to_multiple_words = False
+
+
+def _collect_literal_references(
+    command: str,
+    context: _Context,
+    known: dict[str, str],
+    written: dict[str, int],
+    settled: list[_Word],
+) -> bool:
+    """Collect the unquoted references known settles; False settles none at all."""
+    known = dict(known)
+    segment: list[_Token] = []
+    in_block = joined = ran = False
+    line_start = True
+    for token in context.tokens + [_Token("OP", -1, -1, ";")]:
+        children: list[_Context] = []
+        if token.kind == "NESTED" and token.nested is not None:
+            children = [token.nested]
+        elif token.word is not None:
+            children = token.word.nested
+        for child in children:
+            if not _collect_literal_references(command, child, known, written, settled):
+                return False
+        if token.kind not in {"OP", "NESTED"}:
+            segment.append(token)
+            source = command[token.start : token.end]
+            if token.word is not None and token.role == "NORMAL" and "$" in source:
+                text = _reference_text(source, known)
+                if text is not None and (text in _VALUE_TRAITS or _basename(text) == "gh"):
+                    return False
+            continue
+        if segment:
+            ran = True
+            for (program, _, name), *arguments in _simple_commands(command, segment, known):
+                if name is None or name in _UNREAD_COMMANDS:
+                    return False
+                if _runs_no_argument(program, [text for _, _, text in arguments]):
+                    settled += [
+                        word
+                        for word, source, text in arguments
+                        if "$" in source and text is not None
+                    ]
+            first = segment[0].word
+            in_block |= (
+                first is not None and not first.quoted and first.text in _ALIASABLE_PREFIXES
+            )
+            # A statement of its own runs in this shell, unless an error before
+            # or in it made bash drop the rest of its line.
+            assigned: dict[str, str] = {}
+            if line_start and not in_block and not joined and token.value in {";", "\n"}:
+                assigned = _literal_assignments(command, segment, known, written)
+                known.update(assigned)
+            line_start = bool(assigned)
+            segment = []
+        if token.kind == "NESTED":
+            ran, line_start = True, False
+        elif token.value in {"&&", "||", "|"}:
+            joined, ran = True, False
+        elif ran or token.value == ";":
+            # A line break, and the `&` of `|&`, leave the list open.
+            joined = ran = False
+        line_start |= token.value == "\n"
+    return True
+
+
+def _literal_assignments(
+    command: str,
+    segment: list[_Token],
+    known: dict[str, str],
+    written: dict[str, int],
+) -> dict[str, str]:
+    """The variables of a statement that only gives variables one plain word each."""
+    assigned: dict[str, str] = {}
+    for token in segment:
+        match = _LITERAL_ASSIGNMENT.fullmatch(command[token.start : token.end])
+        if token.kind != "WORD" or token.role != "NORMAL" or match is None:
+            return {}
+        value = _reference_text(match[2], known | assigned)
+        if (
+            value is None
+            or _PLAIN_VALUE.fullmatch(value) is None
+            or written.get(match[1]) != 1
+        ):
+            return {}
+        assigned[match[1]] = value
+    return assigned
+
+
+def _simple_commands(
+    command: str, segment: list[_Token], known: dict[str, str]
+) -> list[list[tuple[_Word, str, str | None]]]:
+    """The commands of a statement: the words of each, from its program on, with
+    their source and their text, or None for a word the gate cannot read."""
+    commands: list[list[tuple[_Word, str, str | None]]] = []
+    name: str | None = None
+    for token in segment:
+        word = token.word
+        if token.kind != "WORD" or token.role != "NORMAL" or word is None:
+            continue
+        source = command[token.start : token.end]
+        if not word.dynamic and (not word.shell_expansion or source in {"{", "}"}):
+            text: str | None = word.text
+        else:
+            text = _reference_text(source, known)
+        if text in _COMMAND_INTRODUCERS and (name is None or name in _BEFORE_INTRODUCERS):
+            name = None
+        elif name is not None:
+            commands[-1].append((word, source, text))
+        elif not _is_assignment(word):
+            commands.append([(word, source, text)])
+            name = text or ""
+    return commands
+
+
+def _runs_no_argument(program: _Word, arguments: list[str | None]) -> bool:
+    """Whether a program, named literally, is known to run none of these."""
+    if program.dynamic or program.shell_expansion:
+        return False
+    directory, _, name = program.text.rpartition("/")
+    if directory not in {"", "/bin", "/usr/bin"}:
+        return False
+    if name == "git":
+        while arguments[:1] in (["-C"], ["--no-pager"]):
+            arguments = arguments[2 if arguments[0] == "-C" else 1 :]
+        return bool(arguments) and arguments[0] in _GIT_READS
+    if name == "gh":
+        return tuple(arguments[:2]) in _GH_READS
+    if name == "sed":
+        # An option may stand after the operands, and may carry a script.
+        return (
+            arguments[:1] == ["-n"]
+            and len(arguments) > 1
+            and _SED_PRINTS.fullmatch(arguments[1] or "") is not None
+            and all(text is not None and text[:1] != "-" for text in arguments[2:])
+        )
+    return name in _RUN_NO_ARGUMENT
 
 
 def _summary_step(word: _Word, after: int) -> int:
