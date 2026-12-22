@@ -41,6 +41,7 @@ _CHANNELS = frozenset(("tty", "relayed"))
 _RUNTIMES = frozenset(("claude", "codex"))
 _SUCCESSOR_CHOICES = frozenset(("후속 심사 승인", "successor review approved"))
 _MAIN_ADVANCE_CHOICE = "main 전진 후속 심사 승인"
+_SAME_HEAD_CHOICE = "같은 커밋 후속 심사 승인"
 _SUCCESSOR_ARCHIVE = "auto-run-predecessors"
 _TREE_ENTRY_LIMIT = 4096
 _TREE_BYTE_LIMIT = 128 * 1024 * 1024
@@ -414,9 +415,86 @@ def _main_advance(
 
 
 def _check_successor_choice(binding: dict, choice: str) -> None:
-    allowed = {_MAIN_ADVANCE_CHOICE} if "base_advance" in binding else _SUCCESSOR_CHOICES
+    if "same_head" in binding:
+        allowed = {_SAME_HEAD_CHOICE}
+    elif "base_advance" in binding:
+        allowed = {_MAIN_ADVANCE_CHOICE}
+    else:
+        allowed = _SUCCESSOR_CHOICES
     if choice not in allowed:
         raise m.SchemaError("AUTO_RUN_SUCCESSOR_CONSENT_REQUIRED")
+
+
+def _same_head_restart_locked(
+    review_fd: int, verdict: m.Verdict, rounds: list, stop_reason: str,
+) -> dict[str, object]:
+    """Describe a same-commit restart, refusing one that would set aside a known non-pass result."""
+    from .attempt_store import retained_answers
+
+    if any(item.get("head_sha") == verdict.head_sha for item in rounds):
+        raise m.SchemaError("AUTO_RUN_SUCCESSOR_SAME_HEAD_BLOCKED")
+    unsealed: list[dict[str, object]] = []
+    for name in verdict.policy.active_reviewers:
+        slot = verdict.reviewers[name]
+        if slot.report is not None:
+            # The same conditions that make finalization FAIL or INCONCLUSIVE.
+            if any(
+                finding.severity in {m.Severity.CRITICAL, m.Severity.HIGH}
+                for finding in slot.report.findings
+            ) or any(claim.result == "unverified" for claim in slot.report.claims):
+                raise m.SchemaError("AUTO_RUN_SUCCESSOR_SAME_HEAD_BLOCKED")
+            continue
+        # Publication precedes sealing, so an interrupted submission can leave findings on disk.
+        if _stored_report_exists(review_fd, verdict.round, name):
+            raise m.SchemaError("AUTO_RUN_SUCCESSOR_REPORT_UNSEALED")
+        rejected = retained_answers(
+            review_fd, round_number=verdict.round, reviewer=m.Reviewer(name),
+        )
+        if any(_answer_names_blocker(raw) for raw in rejected):
+            raise m.SchemaError("AUTO_RUN_SUCCESSOR_SAME_HEAD_BLOCKED")
+        unsealed.append({
+            "reviewer": name,
+            "attempt_count": slot.attempt_count,
+            "last_error": slot.last_error,
+            "rejected_answers": len(rejected),
+        })
+    return {
+        "head_sha": verdict.head_sha,
+        "stop_reason": stop_reason,
+        "unsealed_reviewers": unsealed,
+        "required_choice": _SAME_HEAD_CHOICE,
+    }
+
+
+def _answer_names_blocker(raw: bytes) -> bool:
+    """Read a rejected answer leniently; one that cannot be read is only counted for disclosure."""
+    try:
+        value = json.loads(raw[raw.find(b"{"):raw.rfind(b"}") + 1])
+    except (ValueError, RecursionError):
+        return False
+    findings = value.get("findings") if isinstance(value, dict) else None
+    return isinstance(findings, list) and any(
+        isinstance(item, dict)
+        and str(item.get("severity")).strip().upper() in {"CRITICAL", "HIGH"}
+        for item in findings
+    )
+
+
+def _stored_report_exists(review_fd: int, round_number: int, reviewer: str) -> bool:
+    descriptors: list[int] = []
+    parent = review_fd
+    try:
+        for name in ("inbox", f"round-{round_number}"):
+            if not _entry_exists(parent, name.encode()):
+                return False
+            parent = open_directory(
+                parent, name, create=False, code="AUTO_RUN_SUCCESSOR_ARCHIVE_UNSAFE",
+            )
+            descriptors.append(parent)
+        return _entry_exists(parent, f"{reviewer}.json".encode())
+    finally:
+        for descriptor in descriptors:
+            os.close(descriptor)
 
 
 def _successor_binding_locked(
@@ -496,8 +574,11 @@ def _successor_binding_locked(
         or binding.get("contract") != _contract()
     ):
         raise m.SchemaError("AUTO_RUN_SUCCESSOR_BINDING_CHANGED")
+    same_head = None
     if snapshot.head_sha == current.get("head_sha"):
-        raise m.SchemaError("AUTO_RUN_NO_PROGRESS")
+        same_head = _same_head_restart_locked(
+            review_fd, verdict, rounds, predecessor["stop_reason"],
+        )
     from .policy import resolve_policy
 
     policy = resolve_policy(root, snapshot, runtime=runtime, request=_intensity_request())
@@ -559,6 +640,8 @@ def _successor_binding_locked(
     }
     if advance is not None:
         result["base_advance"] = advance
+    if same_head is not None:
+        result["same_head"] = same_head
     result["binding_sha256"] = _digest(result)
     return result, store, store_raw
 
@@ -1106,7 +1189,7 @@ def record_successor_grant(
 ) -> dict[str, object]:
     from .policy import MAX_REASON_BYTES, _bounded_text
 
-    if choice not in _SUCCESSOR_CHOICES and choice != _MAIN_ADVANCE_CHOICE:
+    if choice not in _SUCCESSOR_CHOICES | {_MAIN_ADVANCE_CHOICE, _SAME_HEAD_CHOICE}:
         raise m.SchemaError("AUTO_RUN_SUCCESSOR_CONSENT_REQUIRED")
     if channel not in _CHANNELS:
         raise m.SchemaError("AUTO_RUN_SUCCESSOR_GRANT_INVALID")

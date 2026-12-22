@@ -24,6 +24,7 @@ from tests.pre_pr_tribunal.test_auto_run import _commit, _grant, _submit_round
 from tests.pre_pr_tribunal.test_model_store import (
     NOW,
     execution,
+    finding,
     honest_captures,
     report,
     write_json,
@@ -1138,6 +1139,412 @@ def test_successor_accepts_authenticated_ancestor_round_archive_additions(git_re
     )
     assert pending.head_sha == successor_head
     assert _submit_round(git_repo, pending.snapshot, round_number=1, fail=False).gate.status.value == "pass"
+
+
+_SAME_HEAD_CHOICE = "같은 커밋 후속 심사 승인"
+
+
+def _stop_for_integrity(repo, grant):
+    auto_run.stop(repo, auto_run_id=grant["id"], reason="INTEGRITY_ERROR", now=NOW)
+
+
+def _same_head_preview(repo, predecessor, *, base="master"):
+    return auto_run.successor_preview(
+        repo, predecessor_id=predecessor["id"], base=base, runtime="codex", now=NOW,
+    )
+
+
+def _same_head_successor(
+    repo, predecessor, binding, *, base="master", choice=_SAME_HEAD_CHOICE, run_id="5" * 32,
+    hook=lambda _phase: None,
+):
+    return auto_run.record_successor_grant(
+        repo, predecessor_id=predecessor["id"], base=base, runtime="codex",
+        expected_binding_sha256=binding["binding_sha256"], choice=choice,
+        reason="도구 문제로 멈춘 심사를 같은 커밋에서 재개", channel="relayed", now=NOW,
+        token_hex=lambda _size: run_id, transition_hook=hook,
+    )
+
+
+def _report_bytes(pending, reviewer, *severities, **fields):
+    number = pending.round
+    prior = ()
+    if number > 1 and reviewer == "A":
+        prior = ({
+            "decision_id": f"D-R{number - 1}-A-001",
+            "outcome": "accepted",
+            "replacement_finding_id": None,
+        },)
+    return json.dumps(report(
+        pending.snapshot, reviewer, round_number=number, prior_decisions=prior,
+        findings=[
+            finding(
+                f"{reviewer}-R{number}-{index:03d}", reviewer=reviewer, severity=severity,
+                execution_ids=(f"B-R{number}-E999",) if reviewer == "B" else (),
+            )
+            for index, severity in enumerate(severities, 1)
+        ],
+        **fields,
+    )).encode()
+
+
+def _seal(repo, pending, reviewer, *severities, **fields):
+    raw = _report_bytes(pending, reviewer, *severities, **fields)
+    submit_reviewer_report(
+        repo, reviewer=Reviewer(reviewer), raw=raw, now=NOW,
+        captures=honest_captures(repo, raw) if reviewer == "B" else None,
+    )
+    return raw
+
+
+def _begin_pending_round(repo, run, round_number):
+    """Return round 1 of the run, or round 2 on a fix commit after a failed round 1."""
+    pending = _begin(repo, run)
+    if round_number == 1:
+        return pending
+    _submit_round(repo, pending.snapshot, round_number=1, fail=True)
+    fix = _commit(repo, "fix after round 1")
+    decisions = write_json(
+        repo / ".review/inbox/round-1/decisions.json",
+        [{
+            "id": "D-R1-A-001",
+            "finding_ref": {"round": 1, "id": "A-R1-001", "reviewer": "A"},
+            "disposition": "fixed",
+            "rationale": "Covered by a new regression test.",
+            "executions": [execution("D-R1-E001")],
+        }],
+    )
+    return begin_round(
+        repo, base="master", runtime="codex", round_number=2,
+        decisions_path=decisions, auto_run_id=run["id"],
+        expected_head=fix, fix_commits=(fix,), now=NOW,
+    )
+
+
+def test_same_head_successor_preview_discloses_what_the_restart_sets_aside(git_repo):
+    predecessor = _grant(git_repo)
+    pending = _begin(git_repo, predecessor)
+    _seal(git_repo, pending, "A", "MEDIUM")
+    verdict_store.record_reviewer_failure(
+        git_repo, reviewer=Reviewer.B, reason_code="REVIEWER_FAILED",
+    )
+    _stop_for_integrity(git_repo, predecessor)
+
+    binding = _same_head_preview(git_repo, predecessor)
+
+    assert binding["snapshot"]["head_sha"] == pending.head_sha
+    assert binding["predecessor"]["fix_commits"] == []
+    assert binding["predecessor"]["consumed_rounds"] == 1
+    assert binding["max_rounds"] == 2
+    assert binding["same_head"] == {
+        "head_sha": pending.head_sha,
+        "stop_reason": "INTEGRITY_ERROR",
+        "unsealed_reviewers": [
+            {
+                "reviewer": "B", "attempt_count": 1, "last_error": "REVIEWER_FAILED",
+                "rejected_answers": 0,
+            },
+            {
+                "reviewer": "C", "attempt_count": 0, "last_error": None,
+                "rejected_answers": 0,
+            },
+        ],
+        "required_choice": _SAME_HEAD_CHOICE,
+    }
+
+
+@pytest.mark.parametrize("choice", (
+    "후속 심사 승인", "successor review approved", "main 전진 후속 심사 승인",
+))
+def test_same_head_successor_rejects_every_other_consent(git_repo, choice):
+    predecessor = _grant(git_repo)
+    _begin(git_repo, predecessor)
+    _stop_for_integrity(git_repo, predecessor)
+    binding = _same_head_preview(git_repo, predecessor)
+    before = _review_layout(git_repo)
+
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_CONSENT_REQUIRED$"):
+        _same_head_successor(git_repo, predecessor, binding, choice=choice)
+    assert _review_layout(git_repo) == before
+
+
+def test_same_head_consent_cannot_authorize_a_changed_head(git_repo):
+    predecessor, _head, binding = _integrity_stopped_with_fix(git_repo)
+    assert "same_head" not in binding
+    before = _review_layout(git_repo)
+
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_CONSENT_REQUIRED$"):
+        _same_head_successor(git_repo, predecessor, binding)
+    assert _review_layout(git_repo) == before
+
+
+def test_same_head_successor_retains_evidence_and_requires_fresh_pass(git_repo):
+    predecessor = _grant(git_repo)
+    pending = _begin(git_repo, predecessor)
+    sealed = _seal(git_repo, pending, "A")
+    _stop_for_integrity(git_repo, predecessor)
+    old_store = (git_repo / ".review/auto-runs.json").read_bytes()
+    old_verdict = (git_repo / ".review/verdict.json").read_bytes()
+
+    successor = _same_head_successor(
+        git_repo, predecessor, _same_head_preview(git_repo, predecessor),
+    )
+
+    archive = git_repo / ".review/auto-run-predecessors" / predecessor["id"]
+
+    def assert_retained():
+        assert (archive / "auto-runs.json").read_bytes() == old_store
+        assert (archive / "canonical/verdict.json").read_bytes() == old_verdict
+        assert (archive / "canonical/inbox/round-1/A.json").read_bytes() == sealed
+
+    assert_retained()
+    assert successor["max_rounds"] == 2
+    assert evaluate_gate(git_repo, COMMAND, runtime="codex").block
+
+    fresh = _begin(git_repo, successor)
+    assert fresh.head_sha == pending.head_sha
+    assert {slot.status for slot in fresh.reviewers.values()} == {"pending"}
+    assert evaluate_gate(git_repo, COMMAND, runtime="codex").block
+    assert _submit_round(
+        git_repo, fresh.snapshot, round_number=1, fail=False,
+    ).gate.status.value == "pass"
+    assert not evaluate_gate(git_repo, COMMAND, runtime="codex").block
+    assert_retained()
+
+
+@pytest.mark.parametrize(("round_number", "reviewer", "severity"), (
+    (1, "A", "CRITICAL"), (1, "A", "HIGH"), (1, "B", "HIGH"), (1, "C", "HIGH"),
+    (2, "A", "HIGH"), (2, "B", "CRITICAL"),
+))
+def test_same_head_successor_refuses_a_sealed_blocker(
+    git_repo, round_number, reviewer, severity,
+):
+    predecessor = _grant(git_repo)
+    pending = _begin_pending_round(git_repo, predecessor, round_number)
+    _seal(git_repo, pending, reviewer, "LOW", severity)
+    _stop_for_integrity(git_repo, predecessor)
+    before = _review_layout(git_repo)
+
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_SAME_HEAD_BLOCKED$"):
+        _same_head_preview(git_repo, predecessor)
+    assert _review_layout(git_repo) == before
+
+
+def test_same_head_successor_refuses_a_sealed_unverified_claim(git_repo):
+    predecessor = _grant(git_repo)
+    pending = _begin(git_repo, predecessor)
+    # Finalizing this report would be INCONCLUSIVE, so a restart would discard that result.
+    _seal(git_repo, pending, "B", claims=({
+        "id": "B-R1-C001",
+        "statement": "The required environment was unavailable.",
+        "result": "unverified",
+        "execution_ids": [],
+        "reason": "UNAVAILABLE: the test target was unavailable.",
+    },))
+    _stop_for_integrity(git_repo, predecessor)
+
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_SAME_HEAD_BLOCKED$"):
+        _same_head_preview(git_repo, predecessor)
+
+
+@pytest.mark.parametrize(("wrapper", "code"), (
+    (b"%s", "EXECUTION_UNATTESTED"), (b"Report:\n```json\n%s\n```\n", "JSON_INVALID"),
+), ids=("exact", "fenced"))
+def test_same_head_successor_refuses_a_rejected_answer_with_a_blocker(
+    git_repo, wrapper, code,
+):
+    predecessor = _grant(git_repo)
+    pending = _begin(git_repo, predecessor)
+    raw = wrapper % _report_bytes(pending, "B", "CRITICAL")
+    with pytest.raises(SchemaError, match=f"^{code}$"):
+        submit_reviewer_report(
+            git_repo, reviewer=Reviewer.B, raw=raw, now=NOW, captures=(),
+        )
+    # A later operational failure replaces last_error but not the kept answer.
+    verdict_store.record_reviewer_failure(
+        git_repo, reviewer=Reviewer.B, reason_code="REVIEWER_FAILED",
+    )
+    _stop_for_integrity(git_repo, predecessor)
+
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_SAME_HEAD_BLOCKED$"):
+        _same_head_preview(git_repo, predecessor)
+
+
+@pytest.mark.parametrize("raw", (b"not json CRITICAL", None), ids=("unreadable", "clean"))
+def test_same_head_successor_discloses_other_rejected_answers(git_repo, raw):
+    predecessor = _grant(git_repo)
+    pending = _begin(git_repo, predecessor)
+    with pytest.raises(SchemaError):
+        submit_reviewer_report(
+            git_repo, reviewer=Reviewer.B, now=NOW, captures=(),
+            raw=_report_bytes(pending, "B", "LOW") if raw is None else raw,
+        )
+    _stop_for_integrity(git_repo, predecessor)
+
+    disclosed = {
+        item["reviewer"]: item["rejected_answers"]
+        for item in _same_head_preview(git_repo, predecessor)["same_head"]["unsealed_reviewers"]
+    }
+    assert disclosed == {"A": 0, "B": 1, "C": 0}
+
+
+@pytest.mark.parametrize(("round_number", "reviewer"), ((1, "A"), (1, "B"), (2, "C")))
+def test_same_head_successor_refuses_a_stored_report_that_was_never_sealed(
+    git_repo, monkeypatch, round_number, reviewer,
+):
+    predecessor = _grant(git_repo)
+    pending = _begin_pending_round(git_repo, predecessor, round_number)
+
+    def interrupted(*_args, **_kwargs):
+        raise SchemaError("VERDICT_WRITE_FAILED")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(verdict_store, "_atomic_write", interrupted)
+        with pytest.raises(SchemaError, match="^VERDICT_WRITE_FAILED$"):
+            _seal(git_repo, pending, reviewer, "HIGH")
+    assert (git_repo / f".review/inbox/round-{round_number}/{reviewer}.json").is_file()
+    assert read_verdict(git_repo).reviewers[reviewer].status == "pending"
+    _stop_for_integrity(git_repo, predecessor)
+
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_REPORT_UNSEALED$"):
+        _same_head_preview(git_repo, predecessor)
+
+    # Resubmitting recovers the stored bytes, not the new ones, so the finding still blocks.
+    _seal(git_repo, pending, reviewer)
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_SAME_HEAD_BLOCKED$"):
+        _same_head_preview(git_repo, predecessor)
+
+
+def test_same_head_successor_refuses_a_head_that_already_failed(git_repo):
+    predecessor = _grant(git_repo)
+    first = _begin(git_repo, predecessor)
+    assert _submit_round(
+        git_repo, first.snapshot, round_number=1, fail=True,
+    ).gate.status.value == "fail"
+    decisions = write_json(
+        git_repo / ".review/inbox/round-1/decisions.json",
+        [{
+            "id": "D-R1-A-001",
+            "finding_ref": {"round": 1, "id": "A-R1-001", "reviewer": "A"},
+            "disposition": "rebutted",
+            "rationale": "New independent evidence.",
+            "executions": [
+                {**execution("D-R1-E001"), "command": "python3 -m pytest rebuttal_probe.py"},
+            ],
+        }],
+    )
+    second = begin_round(
+        git_repo, base="master", runtime="codex", round_number=2,
+        decisions_path=decisions, auto_run_id=predecessor["id"],
+        expected_head=first.head_sha, fix_commits=(), now=NOW,
+    )
+    assert second.head_sha == first.head_sha
+    _stop_for_integrity(git_repo, predecessor)
+
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_SAME_HEAD_BLOCKED$"):
+        _same_head_preview(git_repo, predecessor)
+
+
+@pytest.mark.parametrize("phase", ("prepared", "stored"))
+def test_interrupted_same_head_grant_resumes_only_with_its_own_consent(git_repo, phase):
+    predecessor = _grant(git_repo)
+    _begin(git_repo, predecessor)
+    _stop_for_integrity(git_repo, predecessor)
+    binding = _same_head_preview(git_repo, predecessor)
+    reached = []
+
+    def interrupt(current):
+        reached.append(current)
+        if current == phase:
+            raise RuntimeError("interrupted transition")
+
+    with pytest.raises(RuntimeError, match="^interrupted transition$"):
+        _same_head_successor(git_repo, predecessor, binding, hook=interrupt)
+    assert reached[-1] == phase
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_CONSENT_REQUIRED$"):
+        _same_head_successor(git_repo, predecessor, binding, choice="후속 심사 승인")
+
+    successor = _same_head_successor(git_repo, predecessor, binding)
+    assert successor["binding"] == binding
+    assert auto_run.status(git_repo, auto_run_id=successor["id"])["status"] == "granted"
+
+
+def test_same_head_successors_share_the_three_round_cap(git_repo):
+    run = _grant(git_repo)
+    for consumed, run_id in ((1, "5" * 32), (2, "6" * 32)):
+        _begin(git_repo, run)
+        _stop_for_integrity(git_repo, run)
+        binding = _same_head_preview(git_repo, run)
+        assert binding["predecessor"]["consumed_rounds"] == consumed
+        assert binding["max_rounds"] == 3 - consumed
+        run = _same_head_successor(git_repo, run, binding, run_id=run_id)
+    _begin(git_repo, run)
+    _stop_for_integrity(git_repo, run)
+
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_BUDGET_EXHAUSTED$"):
+        _same_head_preview(git_repo, run)
+
+
+def test_empty_commit_is_still_not_a_successor_target(git_repo):
+    predecessor = _grant(git_repo)
+    _begin(git_repo, predecessor)
+    _stop_for_integrity(git_repo, predecessor)
+    subprocess.run(
+        ["/usr/bin/git", "-C", str(git_repo), "commit", "--allow-empty", "-qm", "empty"],
+        check=True,
+    )
+
+    with pytest.raises(SchemaError, match="^AUTO_RUN_NO_PROGRESS$"):
+        _same_head_preview(git_repo, predecessor)
+
+
+def test_same_head_successor_carries_the_main_advance_obligation(git_repo, monkeypatch):
+    original, fix_head = _integrity_stopped_with_main_fix(git_repo)
+    _old_base, new_base, final_head = _advance_main_and_integrate(git_repo, original, fix_head)
+    monkeypatch.setattr(auto_run, "_remote_main_oid", lambda *_args: new_base)
+    approval = _same_head_preview(git_repo, original, base="main")
+    assert "same_head" not in approval
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_CONSENT_REQUIRED$"):
+        _main_advance_successor(git_repo, original, approval, choice=_SAME_HEAD_CHOICE)
+    advanced = _main_advance_successor(git_repo, original, approval)
+    begin_round(
+        git_repo, base="main", runtime="codex", round_number=1,
+        auto_run_id=advanced["id"], expected_head=final_head, now=NOW,
+    )
+    _stop_for_integrity(git_repo, advanced)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(auto_run, "_remote_main_oid", lambda *_args: "0" * 40)
+        with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_BASE_UNVERIFIED$"):
+            _same_head_preview(git_repo, advanced, base="main")
+    binding = _same_head_preview(git_repo, advanced, base="main")
+    assert binding["base_advance"] == advanced["binding"]["base_advance"]
+    assert binding["same_head"]["head_sha"] == final_head
+    assert binding["max_rounds"] == 1
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_CONSENT_REQUIRED$"):
+        _same_head_successor(
+            git_repo, advanced, binding, base="main", choice="main 전진 후속 심사 승인",
+        )
+    successor = _same_head_successor(git_repo, advanced, binding, base="main")
+    pending = begin_round(
+        git_repo, base="main", runtime="codex", round_number=1,
+        auto_run_id=successor["id"], expected_head=final_head, now=NOW,
+    )
+    assert _submit_main_advance_round(git_repo, pending, binding).gate.status.value == "pass"
+
+
+def test_same_head_successor_does_not_absorb_a_newer_main(git_repo, monkeypatch):
+    predecessor, fix_head = _integrity_stopped_with_main_fix(git_repo)
+    _old_base, new_base, _final = _advance_main_and_integrate(git_repo, predecessor, fix_head)
+    monkeypatch.setattr(auto_run, "_remote_main_oid", lambda *_args: new_base)
+    stopped_head = predecessor["binding"]["snapshot"]["head_sha"]
+    subprocess.run(
+        ["/usr/bin/git", "-C", str(git_repo), "switch", "-q", "-C", "feature", stopped_head],
+        check=True,
+    )
+
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_BINDING_CHANGED$"):
+        _same_head_preview(git_repo, predecessor, base="main")
 
 
 def test_successor_cli_dispatches_preview_and_explicit_grant(
