@@ -38,7 +38,9 @@ workflows:
     description: "Issue triage and labeling"
 
   gemini-auto-review:
-    enabled: true
+    # 꺼 둠: 2026-12-08~22에 끝난 리뷰 10건에 지적이 없었고 모델 과부하(503)나 시간 초과(504)로 9건이 실패했다.
+    # 실제 결함에 지적이 나오는 것을 확인하면 true 로 되돌린다.
+    enabled: false
     description: "Automatic PR review with Gemini"
 
   gemini-scheduled-triage:
