@@ -14,7 +14,7 @@
 | `scripts/` | 개인 hook/toggle과 **jhw-control-host.py** secure launcher: stop-text-required.py, timestamp-hook.py, bg-hud-complete.py, context-bar.sh, apex-toggle.sh, setup-mcp.sh, artifact-outbox.py |
 | `hooks/` | 커스텀 훅 6개: carl·notion-continuous·general-continuation·post-info·post-action·bg-task. install.sh가 env-aware **자동 배선**(notion-continuous·post-info·bg-task는 소음으로 배선하지 않음, 스크립트 파일만 유지) |
 | `commands/` | session-handoff 사용자 커맨드: `/handoff [세션명]`, `/resume [세션명]` |
-| `manifest/` | `mcp.json` — MCP 서버 정의(공개 6 + 사내 4). `setup-mcp.sh`가 사용 |
+| `manifest/` | `mcp.json` — MCP 서버 정의(공개 5 + 사내 4). `setup-mcp.sh`가 사용 |
 | `claude-md/` | 글로벌 지침: **global-guidance.md**(공통·항상) + CLAUDE-notion.md(notion 환경) + RTK.md(rtk 환경) |
 
 ## 설치 (다른 호스트)
