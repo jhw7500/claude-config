@@ -1615,6 +1615,9 @@ def main(argv: list[str] | None = None, *, wall_clock=utc_now, monotonic_ns=time
                     item["reviewer"] + (
                         f" (rejected answers kept: {item['rejected_answers']})"
                         if item["rejected_answers"] else ""
+                    ) + (
+                        f" (fixes not yet accepted: {' '.join(item['unconfirmed_fixes'])})"
+                        if item["unconfirmed_fixes"] else ""
                     )
                     for item in (same_head or {}).get("unsealed_reviewers", ())
                 )

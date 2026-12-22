@@ -838,6 +838,10 @@ def test_auto_run_reference_defines_the_same_commit_restart():
         "reviewer-response",
         "number of findings",
         "before asking",
+        "unconfirmed_fixes",
+        "`refuted` or `unverified` claim",
+        "ATTEMPT_EVIDENCE_UNSAFE",
+        "finish the stopped round",
     ):
         assert token in section
 

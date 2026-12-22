@@ -450,13 +450,18 @@ def _same_head_restart_locked(
         rejected = retained_answers(
             review_fd, round_number=verdict.round, reviewer=m.Reviewer(name),
         )
-        if any(_answer_names_blocker(raw) for raw in rejected):
+        if any(_answer_has_open_result(raw) for raw in rejected):
+            raise m.SchemaError("AUTO_RUN_SUCCESSOR_SAME_HEAD_BLOCKED")
+        decisions = [item for item in verdict.decisions if item.reviewer.value == name]
+        # A rebuttal changed nothing, so only this reviewer's answer can close that blocker.
+        if any(item.disposition == "rebutted" for item in decisions):
             raise m.SchemaError("AUTO_RUN_SUCCESSOR_SAME_HEAD_BLOCKED")
         unsealed.append({
             "reviewer": name,
             "attempt_count": slot.attempt_count,
             "last_error": slot.last_error,
             "rejected_answers": len(rejected),
+            "unconfirmed_fixes": [item.finding_id for item in decisions],
         })
     return {
         "head_sha": verdict.head_sha,
@@ -466,17 +471,22 @@ def _same_head_restart_locked(
     }
 
 
-def _answer_names_blocker(raw: bytes) -> bool:
+def _answer_has_open_result(raw: bytes) -> bool:
     """Read a rejected answer leniently; one that cannot be read is only counted for disclosure."""
     try:
         value = json.loads(raw[raw.find(b"{"):raw.rfind(b"}") + 1])
     except (ValueError, RecursionError):
         return False
-    findings = value.get("findings") if isinstance(value, dict) else None
-    return isinstance(findings, list) and any(
-        isinstance(item, dict)
-        and str(item.get("severity")).strip().upper() in {"CRITICAL", "HIGH"}
-        for item in findings
+    if not isinstance(value, dict):
+        return False
+    return any(
+        isinstance(item, dict) and str(item.get(field)).strip().upper() in blocking
+        for section, field, blocking in (
+            ("findings", "severity", {"CRITICAL", "HIGH"}),
+            ("claims", "result", {"REFUTED", "UNVERIFIED"}),
+        )
+        if isinstance(value.get(section), list)
+        for item in value[section]
     )
 
 

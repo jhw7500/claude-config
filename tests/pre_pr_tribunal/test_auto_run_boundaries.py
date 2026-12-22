@@ -10,7 +10,7 @@ import sys
 
 import pytest
 
-from pre_pr_tribunal import auto_run, cli, review_store, verdict_store
+from pre_pr_tribunal import auto_run, cli, review_store, round_grant, verdict_store
 from pre_pr_tribunal.gate import GateCode, evaluate_gate
 from pre_pr_tribunal.model import Reviewer, SchemaError, TribunalError
 from pre_pr_tribunal.review_context import reviewer_context_envelope
@@ -1176,7 +1176,8 @@ def _report_bytes(pending, reviewer, *severities, **fields):
             "replacement_finding_id": None,
         },)
     return json.dumps(report(
-        pending.snapshot, reviewer, round_number=number, prior_decisions=prior,
+        pending.snapshot, reviewer, round_number=number,
+        prior_decisions=fields.pop("prior_decisions", prior),
         findings=[
             finding(
                 f"{reviewer}-R{number}-{index:03d}", reviewer=reviewer, severity=severity,
@@ -1243,10 +1244,12 @@ def test_same_head_successor_preview_discloses_what_the_restart_sets_aside(git_r
             {
                 "reviewer": "B", "attempt_count": 1, "last_error": "REVIEWER_FAILED",
                 "rejected_answers": 0,
+                "unconfirmed_fixes": [],
             },
             {
                 "reviewer": "C", "attempt_count": 0, "last_error": None,
                 "rejected_answers": 0,
+                "unconfirmed_fixes": [],
             },
         ],
         "required_choice": _SAME_HEAD_CHOICE,
@@ -1347,6 +1350,152 @@ def test_same_head_successor_refuses_a_sealed_unverified_claim(git_repo):
         _same_head_preview(git_repo, predecessor)
 
 
+@pytest.mark.parametrize(("result", "code"), (
+    ("refuted", "REFUTED_CLAIM_REQUIRES_BLOCKER"), ("unverified", "UNVERIFIED_REASON_INVALID"),
+))
+def test_same_head_successor_refuses_a_rejected_answer_with_an_open_claim(git_repo, result, code):
+    predecessor = _grant(git_repo)
+    pending = _begin(git_repo, predecessor)
+    refuted = result == "refuted"
+    raw = _report_bytes(
+        pending, "B",
+        executions=(execution("B-R1-E001"),) if refuted else (),
+        claims=({
+            "id": "B-R1-C001",
+            "statement": "The commit message says every test passed.",
+            "result": result,
+            "execution_ids": ["B-R1-E001"] if refuted else [],
+            "reason": "" if refuted else "The environment was missing.",
+        },),
+    )
+    with pytest.raises(SchemaError, match=f"^{code}$"):
+        submit_reviewer_report(
+            git_repo, reviewer=Reviewer.B, raw=raw, now=NOW, captures=honest_captures(git_repo, raw),
+        )
+    # A later operational failure replaces last_error but not the kept answer.
+    verdict_store.record_reviewer_failure(
+        git_repo, reviewer=Reviewer.B, reason_code="REVIEWER_FAILED",
+    )
+    _stop_for_integrity(git_repo, predecessor)
+    before = _review_layout(git_repo)
+
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_SAME_HEAD_BLOCKED$"):
+        _same_head_preview(git_repo, predecessor)
+    assert _review_layout(git_repo) == before
+
+
+def _begin_round_two_with_a_rebuttal(repo, run):
+    """Fail round 1 with two blockers, fix the first, rebut the second, and begin round 2."""
+    first = _begin(repo, run)
+    _seal(repo, first, "A", "HIGH", "HIGH")
+    for reviewer in "BC":
+        _seal(repo, first, reviewer)
+    assert finalize_round(repo, now=NOW).gate.status.value == "fail"
+    fix = _commit(repo, "fix one of two blockers")
+    decisions = write_json(
+        repo / ".review/inbox/round-1/decisions.json",
+        [{
+            "id": f"D-R1-A-{index:03d}",
+            "finding_ref": {"round": 1, "id": f"A-R1-{index:03d}", "reviewer": "A"},
+            "disposition": disposition,
+            "rationale": "Independent evidence for this decision.",
+            "executions": [execution(f"D-R1-E{index:03d}")],
+        } for index, disposition in enumerate(("fixed", "rebutted"), 1)],
+    )
+    return begin_round(
+        repo, base="master", runtime="codex", round_number=2,
+        decisions_path=decisions, auto_run_id=run["id"],
+        expected_head=fix, fix_commits=(fix,), now=NOW,
+    )
+
+
+def test_same_head_successor_refuses_a_rebuttal_its_reviewer_has_not_accepted(git_repo):
+    predecessor = _grant(git_repo)
+    pending = _begin_round_two_with_a_rebuttal(git_repo, predecessor)
+    for reviewer in "BC":
+        _seal(git_repo, pending, reviewer)
+    _stop_for_integrity(git_repo, predecessor)
+    before = _review_layout(git_repo)
+
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_SAME_HEAD_BLOCKED$"):
+        _same_head_preview(git_repo, predecessor)
+    assert _review_layout(git_repo) == before
+
+
+def test_same_head_successor_allows_a_rebuttal_its_reviewer_accepted(git_repo):
+    predecessor = _grant(git_repo)
+    pending = _begin_round_two_with_a_rebuttal(git_repo, predecessor)
+    _seal(git_repo, pending, "A", prior_decisions=[
+        {"decision_id": f"D-R1-A-{index:03d}", "outcome": "accepted", "replacement_finding_id": None}
+        for index in (1, 2)
+    ])
+    _stop_for_integrity(git_repo, predecessor)
+
+    same_head = _same_head_preview(git_repo, predecessor)["same_head"]
+    assert [item["reviewer"] for item in same_head["unsealed_reviewers"]] == ["B", "C"]
+
+
+def test_same_head_successor_discloses_a_fix_its_reviewer_has_not_accepted(git_repo):
+    predecessor = _grant(git_repo)
+    _begin_pending_round(git_repo, predecessor, 2)
+    _stop_for_integrity(git_repo, predecessor)
+
+    assert {
+        item["reviewer"]: item["unconfirmed_fixes"]
+        for item in _same_head_preview(git_repo, predecessor)["same_head"]["unsealed_reviewers"]
+    } == {"A": ["A-R1-001"], "B": [], "C": []}
+
+
+def test_refused_same_head_round_can_finish_without_a_candidate_change(git_repo):
+    """The documented remedy for an open claim or rebuttal: submit the missing reports and finalize."""
+    predecessor = _grant(git_repo)
+    pending = _begin(git_repo, predecessor)
+    _seal(git_repo, pending, "B", claims=({
+        "id": "B-R1-C001",
+        "statement": "The required environment was unavailable.",
+        "result": "unverified",
+        "execution_ids": [],
+        "reason": "UNAVAILABLE: the test target was unavailable.",
+    },))
+    _stop_for_integrity(git_repo, predecessor)
+    with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_SAME_HEAD_BLOCKED$"):
+        _same_head_preview(git_repo, predecessor)
+
+    for reviewer in "AC":
+        _seal(git_repo, pending, reviewer)
+    assert finalize_round(git_repo, now=NOW).gate.status.value == "inconclusive"
+    options = {"base": "master", "runtime": "codex", "round_number": 1, "now": NOW}
+    with pytest.raises(SchemaError, match="^RE_REVIEW_GRANT_REQUIRED$"):
+        begin_round(git_repo, **options)
+    preview = round_grant.preview_grant_binding(git_repo, **options)
+    round_grant.record_grant(
+        git_repo, expected_verdict_sha256=preview["verdict_sha256"],
+        expected_binding_sha256=preview["binding_sha256"],
+        reason="빠진 증거를 확보했다", channel="relayed", **options,
+    )
+    again = begin_round(git_repo, **options)
+    assert again.head_sha == pending.head_sha
+    assert _submit_round(
+        git_repo, again.snapshot, round_number=1, fail=False,
+    ).gate.status.value == "pass"
+
+
+def test_same_head_successor_recovers_from_an_interrupted_attempt_record(git_repo):
+    predecessor = _grant(git_repo)
+    pending = _begin(git_repo, predecessor)
+    with pytest.raises(SchemaError, match="^JSON_INVALID$"):
+        submit_reviewer_report(git_repo, reviewer=Reviewer.B, raw=b"x", now=NOW, captures=())
+    # The raw answer is written before its metadata, so an interruption leaves only the former.
+    (git_repo / ".review/attempts/round-1/B/attempt-1.meta.json").unlink()
+    _stop_for_integrity(git_repo, predecessor)
+    with pytest.raises(SchemaError, match="^ATTEMPT_EVIDENCE_UNSAFE$"):
+        _same_head_preview(git_repo, predecessor)
+
+    _seal(git_repo, pending, "B")
+    same_head = _same_head_preview(git_repo, predecessor)["same_head"]
+    assert [item["reviewer"] for item in same_head["unsealed_reviewers"]] == ["A", "C"]
+
+
 @pytest.mark.parametrize(("wrapper", "code"), (
     (b"%s", "EXECUTION_UNATTESTED"), (b"Report:\n```json\n%s\n```\n", "JSON_INVALID"),
 ), ids=("exact", "fenced"))
@@ -1439,6 +1588,8 @@ def test_same_head_successor_refuses_a_head_that_already_failed(git_repo):
         expected_head=first.head_sha, fix_commits=(), now=NOW,
     )
     assert second.head_sha == first.head_sha
+    # The accepted rebuttal leaves only the earlier verdict on this HEAD to refuse the restart.
+    _seal(git_repo, second, "A")
     _stop_for_integrity(git_repo, predecessor)
 
     with pytest.raises(SchemaError, match="^AUTO_RUN_SUCCESSOR_SAME_HEAD_BLOCKED$"):

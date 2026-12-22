@@ -10,6 +10,7 @@ from pre_pr_tribunal import auto_run, cli
 from pre_pr_tribunal.model import Reviewer, SchemaError
 from pre_pr_tribunal.verdict_store import begin_round, submit_reviewer_report
 from tests.pre_pr_tribunal.test_auto_run import _grant
+from tests.pre_pr_tribunal.test_auto_run_boundaries import _begin_pending_round
 from tests.pre_pr_tribunal.test_model_store import NOW
 
 
@@ -144,3 +145,25 @@ def test_terminal_same_head_consent_discloses_the_restart_before_answer(
     assert "consumed rounds 1" in visible and "remaining rounds 2" in visible
     assert f"Type {json.dumps(choice, ensure_ascii=False)} to authorize" in visible
     assert json.loads(capsys.readouterr().out)["id"]
+
+
+def test_terminal_same_head_consent_names_fixes_not_yet_accepted(git_repo, monkeypatch, capsys):
+    predecessor = _grant(git_repo)
+    _begin_pending_round(git_repo, predecessor, 2)
+    auto_run.stop(git_repo, auto_run_id=predecessor["id"], reason="INTEGRITY_ERROR", now=NOW)
+    binding = auto_run.successor_preview(
+        git_repo, predecessor_id=predecessor["id"], base="master", runtime="codex", now=NOW,
+    )
+    monkeypatch.chdir(git_repo)
+    monkeypatch.setattr(sys, "stdin", TerminalAnswer("no\n"))
+
+    assert cli.main([
+        "auto-run-successor-grant", "--auto-run", predecessor["id"],
+        "--base", "master", "--runtime", "codex",
+        "--binding-sha256", binding["binding_sha256"],
+        "--choice", "같은 커밋 후속 심사 승인", "--reason", "Declined at the terminal",
+    ], wall_clock=NOW) == 1
+    assert (
+        "reviewers without an accepted report: A (fixes not yet accepted: A-R1-001), B, C\n"
+        in capsys.readouterr().err
+    )

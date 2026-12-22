@@ -106,14 +106,16 @@ HEAD; an empty commit is refused with `AUTO_RUN_NO_PROGRESS`.
 1. Run the same `auto-run-successor-preview` with the branch still at the stopped HEAD. The preview
    then contains `same_head`: the stopped HEAD, `stop_reason`, `required_choice`, and
    `unsealed_reviewers`, which lists each active reviewer without an accepted report with its
-   `attempt_count`, `last_error` and `rejected_answers`.
+   `attempt_count`, `last_error`, `rejected_answers` and `unconfirmed_fixes`, the earlier blockers
+   whose fix that reviewer has not yet accepted.
 2. The CLI cannot see an answer that was never submitted and does not judge a rejected answer it
    cannot read. For every entry in `unsealed_reviewers`, look for the reviewer's terminal answer:
    the `rejected_answers` kept as `.review/attempts/round-N/X/attempt-*.raw`, a controller-private
    file, or `reviewer-response` on the original transcript. Tell the user for each one whether an
-   answer exists and its number of findings by severity, before asking for approval. If you could
-   not check one, say so; the tool keeps only the last three attempts per reviewer. A CRITICAL or
-   HIGH finding in any of them needs a fix commit, not a restart.
+   answer exists, its number of findings by severity, any `refuted` or `unverified` claim, and its
+   `unconfirmed_fixes`, before asking for approval. If you could not check one, say so; the tool
+   keeps only the last three attempts per reviewer. A CRITICAL or HIGH finding, or a `refuted` or
+   `unverified` claim, in any of them rules out the restart as described below.
 3. Show the stop cause and why it is resolved, the consumed rounds and the remaining budget. The
    restart consumes one round of the same three-round cap even though the commit is unchanged.
 4. Only the distinct choice `같은 커밋 후속 심사 승인` authorizes that exact preview. Pass it as
@@ -124,11 +126,23 @@ HEAD; an empty commit is refused with `AUTO_RUN_NO_PROGRESS`.
 
 The preview refuses a restart that would set aside a known result:
 
-- `AUTO_RUN_SUCCESSOR_SAME_HEAD_BLOCKED`: an accepted report has a CRITICAL or HIGH finding or an
-  `unverified` claim, a kept rejected answer that is readable has a CRITICAL or HIGH finding, or a
-  completed round of this run already judged this HEAD. Commit a fix and use the ordinary successor.
+- `AUTO_RUN_SUCCESSOR_SAME_HEAD_BLOCKED`: an accepted report or a readable rejected answer has a
+  CRITICAL or HIGH finding or a `refuted` or `unverified` claim, a reviewer has not yet accepted the
+  rebuttal of its earlier blocker, or a completed round of this run already judged this HEAD. If the
+  candidate needs a change, commit the fix and use the ordinary successor. If it does not, as with
+  most `unverified` claims and an open rebuttal, finish the stopped round instead.
 - `AUTO_RUN_SUCCESSOR_REPORT_UNSEALED`: a stored report was never sealed because its submission was
   interrupted. Submit that role's report again to recover the stored bytes, then preview again.
+- `ATTEMPT_EVIDENCE_UNSAFE`: the record of a rejected answer under `.review/attempts/round-N/X/` is
+  incomplete or altered, for example because the tool was interrupted between writing the answer and
+  its metadata. Do not delete, edit or complete those files. A valid report for that role is still
+  accepted; submit it, then preview again. If that role cannot produce one, stop and ask the user.
+
+To finish the stopped round, follow the pending-round recovery contract at the same HEAD: collect the
+missing reports, submit them and finalize. This consumes no additional round and records the real
+result. An INCONCLUSIVE result can be reviewed again at the same HEAD once the missing evidence
+exists and the user approves a new `re-review-grant`; any other non-pass result follows the default
+one-round rules.
 
 A base that moved after the stop is not covered by this restart. A verdict this HEAD received before
 the automatic run started is not checked; if you know of one, tell the user before asking.
