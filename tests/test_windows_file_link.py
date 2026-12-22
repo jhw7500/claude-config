@@ -1,4 +1,5 @@
 import json
+import os
 import stat
 import re
 import socket
@@ -232,6 +233,89 @@ def test_register_windows_documents_with_unc_record(tmp_path, monkeypatch):
             "id": record_id,
             "unc_path": f"\\\\files.example.invalid\\build-share\\release docs\\한 글(1){suffix}",
         }
+
+
+def registered(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".config").mkdir()
+    root, config = configured(tmp_path)
+    document = root / "한 글(1).pdf"
+    document.touch()
+    return root, config, document, tmp_path / ".config/claude-config/windows-report-links"
+
+
+def test_registering_the_same_target_reuses_its_record(tmp_path, monkeypatch):
+    root, config, document, folder = registered(tmp_path, monkeypatch)
+    report = root / "report.md"
+    other = root / "other.pdf"
+    report.touch()
+    other.touch()
+
+    first = run(document, config, "--register")
+    assert first.returncode == 0, first.stderr
+    assert run(document, config, "--register").stdout == first.stdout
+    assert len(list(folder.iterdir())) == 1
+
+    position = run(report, config, "--register", "--line", "3")
+    assert run(report, config, "--register", "--line", "3").stdout == position.stdout
+    different = {
+        first.stdout,
+        position.stdout,
+        run(report, config, "--register", "--line", "4").stdout,
+        run(other, config, "--register").stdout,
+    }
+    assert len(different) == len(list(folder.iterdir())) == 4
+
+
+def test_registration_reuses_only_the_oldest_well_formed_record(tmp_path, monkeypatch):
+    root, config, document, folder = registered(tmp_path, monkeypatch)
+    created = run(document, config, "--register").stdout.strip().rsplit("/", 1)[1]
+    record = json.loads((folder / f"{created}.json").read_text())
+
+    def write(name, data, age, mode=0o600):
+        path = folder / f"{name}.json"
+        path.write_text(data if isinstance(data, str) else json.dumps(data))
+        path.chmod(mode)
+        os.utime(path, (age, age))
+        return path
+
+    write("0" * 16, "{broken", 1)
+    write("1" * 16, {**record, "id": "2" * 16}, 1)
+    write("3" * 16, {**record, "id": "3" * 16, "extra": True}, 1)
+    write("4" * 16, {**record, "id": "4" * 16}, 1, mode=0o644)
+    write("not-an-id", {**record, "id": "not-an-id"}, 1)
+    target = tmp_path / "outside.json"
+    target.write_text(json.dumps({**record, "id": "5" * 16}))
+    target.chmod(0o600)
+    os.utime(target, (1, 1))
+    (folder / ("5" * 16 + ".json")).symlink_to(target)
+    assert run(document, config, "--register").stdout.strip().endswith(created)
+
+    write("6" * 16, {**record, "id": "6" * 16}, 100)
+    write("7" * 16, {**record, "id": "7" * 16}, 50)
+    assert run(document, config, "--register").stdout.strip().endswith("7" * 16)
+
+
+def test_registration_ignores_records_the_receiver_would_reject(tmp_path, monkeypatch):
+    root, config, _, folder = registered(tmp_path, monkeypatch)
+    report = root / "report.md"
+    report.touch()
+    created = run(report, config, "--register").stdout.strip().rsplit("/", 1)[1]
+    record = json.loads((folder / f"{created}.json").read_text())
+    # 1.0 and true equal 1 in Python, but the receiver accepts only an integer.
+    rejected = {
+        "1" * 16: json.dumps({**record, "id": "1" * 16, "line": 1.0}),
+        "2" * 16: json.dumps({**record, "id": "2" * 16, "column": True}),
+        "3" * 16: "[" * 100_000,
+    }
+    for name, text in rejected.items():
+        path = folder / f"{name}.json"
+        path.write_text(text)
+        path.chmod(0o600)
+        os.utime(path, (1, 1))
+    again = run(report, config, "--register")
+    assert again.returncode == 0, again.stderr[-300:]
+    assert again.stdout.strip().endswith(created)
 
 
 def test_document_registration_rejects_unsafe_windows_components(tmp_path, monkeypatch):
