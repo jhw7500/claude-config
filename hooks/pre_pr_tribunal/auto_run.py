@@ -471,6 +471,7 @@ def _successor_binding_locked(
         verdict.gate.status is not m.GateStatus.IN_PROGRESS
         or verdict.lifecycle_id != current.get("lifecycle_id")
         or verdict.round != current.get("round")
+        or verdict.base_advance != _review_scope(binding)
         or verdict.head_sha != current.get("head_sha")
         or verdict.producer_runtime != runtime
         or verdict.policy is None
@@ -499,9 +500,11 @@ def _successor_binding_locked(
     from .policy import resolve_policy
 
     policy = resolve_policy(root, snapshot, runtime=runtime, request=_intensity_request())
-    advance = None
+    advance = binding.get("base_advance")
     fix_head = snapshot.head_sha
     if old_snapshot.get("base_sha") != snapshot.base_sha:
+        if advance is not None:
+            raise m.SchemaError("AUTO_RUN_SUCCESSOR_BASE_ADVANCE_PENDING")
         advance = _main_advance(root, old_snapshot, snapshot, current["head_sha"], binding["policy"])
         fix_head = advance["fix_head_sha"]
         if not set(binding["active_reviewers"]).issubset(policy.active_reviewers):
@@ -511,6 +514,8 @@ def _successor_binding_locked(
         or list(policy.active_reviewers) != binding.get("active_reviewers")
     ):
         raise m.SchemaError("AUTO_RUN_SUCCESSOR_POLICY_CHANGED")
+    elif advance is not None:
+        _verify_current_main(snapshot)
     commits = _git(
         root, "rev-list", "--reverse", "--ancestry-path",
         f"{current['head_sha']}..{fix_head}",
@@ -591,13 +596,13 @@ def _read_successor_manifest(
             missing="AUTO_RUN_SUCCESSOR_MANIFEST_MISSING",
             unsafe="AUTO_RUN_SUCCESSOR_ARCHIVE_UNSAFE", exact_mode=0o600,
         )
-        return _parse_successor_manifest(raw, predecessor_id)
+        return _parse_successor_manifest(raw, predecessor_id, directory_fd)
     finally:
         if directory_fd >= 0:
             os.close(directory_fd)
 
 
-def _parse_successor_manifest(raw: bytes, predecessor_id: str) -> dict[str, object]:
+def _parse_successor_manifest(raw: bytes, predecessor_id: str, directory_fd: int) -> dict[str, object]:
     try:
         value = json.loads(raw)
     except (TypeError, ValueError, RecursionError):
@@ -616,6 +621,26 @@ def _parse_successor_manifest(raw: bytes, predecessor_id: str) -> dict[str, obje
     ):
         raise m.SchemaError("AUTO_RUN_SUCCESSOR_MANIFEST_INVALID")
     _validate_successor_approval_manifest(value)
+    # Old manifests can have a valid digest but omit an inherited review obligation.
+    binding = value["successor"]["binding"]
+    store_raw = read_named_file(
+        directory_fd, "auto-runs.json", maximum=MAX_STORE_BYTES,
+        missing="AUTO_RUN_SUCCESSOR_MANIFEST_MISSING",
+        unsafe="AUTO_RUN_SUCCESSOR_ARCHIVE_UNSAFE", exact_mode=0o600,
+    )
+    if hashlib.sha256(store_raw).hexdigest() != binding["predecessor"].get("store_sha256"):
+        raise m.SchemaError("AUTO_RUN_SUCCESSOR_PREDECESSOR_CHANGED")
+    parent = _find(_parse_store(store_raw), predecessor_id)
+    if not isinstance(parent.get("binding"), dict):
+        raise m.SchemaError("AUTO_RUN_SUCCESSOR_PREDECESSOR_CHANGED")
+    inherited = parent["binding"].get("base_advance")
+    if inherited is not None and (
+        not isinstance(inherited, dict)
+        or binding.get("base_advance") != inherited
+        or not isinstance(binding.get("snapshot"), dict)
+        or binding["snapshot"].get("base_sha") != inherited.get("new_base_sha")
+    ):
+        raise m.SchemaError("AUTO_RUN_SUCCESSOR_BASE_ADVANCE_PENDING")
     return value
 
 
@@ -687,7 +712,7 @@ def _staged_successor_manifest(
             if error.code == "AUTO_RUN_SUCCESSOR_MANIFEST_MISSING":
                 return None
             raise
-        return _parse_successor_manifest(raw, predecessor_id)
+        return _parse_successor_manifest(raw, predecessor_id, staging_fd)
     finally:
         for descriptor in (staging_fd, archive_fd):
             if descriptor >= 0:

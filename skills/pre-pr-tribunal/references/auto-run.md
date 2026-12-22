@@ -101,7 +101,7 @@ While that manifest is incomplete, ordinary begin and grant entry points fail cl
 For a successor targeting `main`, refresh the origin tracking ref before preview. For a base advance, preview,
 grant (including recovery), round reservation, initial finalization and the PR gate compare the captured base
 OID with GitHub's current main using a read-only ref lookup via the authenticated GitHub CLI.
-The existing same-base successor uses its normal local snapshot. An unavailable or inconsistent
+A same-base successor with no outstanding base advance uses its normal local snapshot. An unavailable or inconsistent
 ref stops the operation. The Tribunal does not fetch, merge or prepare the candidate.
 
 A changed base is eligible only when old main is an ancestor of new main and of the reserved
@@ -117,8 +117,11 @@ all changed paths with workflow and policy paths called out, prior and resolved 
 reviewer models, evidence digest, consumed rounds and remaining budget. Inspect both complete
 diffs at those OIDs. Use the Tribunal diff recipe for each pair. A reviewer enabled previously
 must remain active. Obtain the user's distinct choice `main 전진 후속 심사 승인` for that
-exact preview. Pass it as `--choice` in the successor grant command above. For an unchanged
-base continue to use the ordinary successor choice. Each independent reviewer receives the old/new OIDs, upstream diff digest and successor
+exact preview. Pass it as `--choice` in the successor grant command above. If an interrupted successor already carried an upstream diff, its next scoped fix on
+the same main retains the original integration record and requires this same explicit choice
+bound to the new HEAD. A second main advance while that scope is pending stops with
+`AUTO_RUN_SUCCESSOR_BASE_ADVANCE_PENDING`. Only a same-base successor without that
+obligation uses the ordinary successor choice. Each independent reviewer receives the old/new OIDs, upstream diff digest and successor
 approval digest in its authenticated role context (`base_advance`). In the detached
 view each reviewer reads both Git diffs directly, checks their digests, and reviews the effects
 of upstream workflow and policy changes on the integrated HEAD. Include the measured upstream digest in the raw report as `snapshot.base_diff_sha256`.
