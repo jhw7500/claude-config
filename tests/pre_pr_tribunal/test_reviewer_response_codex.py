@@ -137,6 +137,58 @@ def test_writes_the_final_answer_payload_bytes_privately_and_reports_their_diges
     }
 
 
+def nested_exchange(controller, name, text):
+    sender = f"{controller}/{name}"
+    request = call("spawn_agent", {"task_name": name})
+    answer = final_answer(text, recipient=controller)
+    answer["payload"]["author"] = sender
+    answer["payload"]["content"][0]["text"] = (
+        f"Message Type: FINAL_ANSWER\nTask name: {controller}\nSender: {sender}\nPayload:\n{text}"
+    )
+    return [request, result(request, json.dumps({"task_name": sender})), answer]
+
+
+@pytest.mark.parametrize("case,success", [
+    ("bare", True), ("absolute", True), ("followup", True),
+    ("sibling", False), ("same-leaf-elsewhere", False), ("other-controller", False),
+    ("inherited-only", False), ("wrong-recipient", False), ("wrong-author", False),
+])
+def test_nested_controller_selects_its_own_direct_child(tmp_path, case, success):
+    controller = "/root/transition313"
+    sender = f"{controller}/{AGENT}"
+    spawn_meta = {"agent_path": controller, "depth": 1, "parent_thread_id": OTHER_THREAD}
+    meta = session_meta(source={"subagent": {"thread_spawn": spawn_meta}})
+    meta["payload"].update(agent_path=controller, parent_thread_id=OTHER_THREAD)
+    start = {"type": "event_msg", "payload": {"type": "thread_settings_applied", "thread_id": THREAD}}
+    inherited = nested_exchange(controller, AGENT, "parent history")
+    exchange = nested_exchange(controller, AGENT, TERMINAL)
+    agent = AGENT
+    if case == "absolute":
+        agent = sender
+    elif case == "followup":
+        exchange = nested_exchange(controller, AGENT, "first") + follow_up(sender) + exchange[-1:]
+    elif case == "sibling":
+        agent = OTHER_AGENT
+    elif case == "same-leaf-elsewhere":
+        agent = f"/root/other/{AGENT}"
+    elif case == "other-controller":
+        start["payload"]["thread_id"] = OTHER_THREAD
+    elif case == "inherited-only":
+        exchange = []
+    elif case == "wrong-recipient":
+        exchange[-1]["payload"]["recipient"] = "/root/other"
+    elif case == "wrong-author":
+        exchange[-1]["payload"]["author"] = f"/root/other/{AGENT}"
+
+    response, output = extract(tmp_path, [*inherited, start, *exchange], head=[meta], agent=agent)
+    if success:
+        assert response.returncode == 0
+        assert output.read_bytes() == TERMINAL.encode()
+    else:
+        assert response.returncode != 0
+        assert not output.exists()
+
+
 @pytest.mark.parametrize("target", [f"/root/{AGENT}", AGENT])
 def test_selects_the_answer_to_the_latest_follow_up(tmp_path, target):
     result, output = extract(tmp_path, [
