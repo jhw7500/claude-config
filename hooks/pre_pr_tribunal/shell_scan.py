@@ -3032,6 +3032,15 @@ _WORD_CHARACTERS = re.compile(r"[A-Za-z0-9_]+")
 _UNREAD_TEXT = re.compile(
     r"`|\S\\\n\S|\(\(|\$\[|[A-Za-z0-9_]\[|\$\{(?![A-Za-z_][A-Za-z0-9_]*\})"
 )
+# A settled word may name the program the next words go to, and the programs that
+# run a word as code, alone or after an option's letters as in `env '-Sgh ...'`,
+# cannot be listed. So nothing is settled in a command that may spell the PR
+# command: one with a word that holds gh and more than a path to it, or with `pr`
+# and `create` or `new` anywhere in its text.
+_QUOTING = re.compile(r"[\\'\"]")
+_GH_ENDING = re.compile(r"gh(?![A-Za-z0-9_])")
+_PR_ENDING = re.compile(r"pr(?![A-Za-z0-9_])")
+_CREATE_ENDING = re.compile(r"(?:create|new)(?![A-Za-z0-9_])")
 # `IFS`, and the variables bash sets itself or whose new value it evaluates.
 _SHELL_SET_VARIABLES = frozenset(
     {
@@ -3100,6 +3109,9 @@ def _settle_literal_references(command: str, context: _Context) -> None:
     written = _names_written(command)
     if not _SHELL_SET_VARIABLES.isdisjoint(written) or _UNREAD_TEXT.search(command):
         return
+    text = _QUOTING.sub("", command)
+    if _PR_ENDING.search(text) and _CREATE_ENDING.search(text):
+        return
     settled: list[_Word] = []
     if _collect_literal_references(command, context, {}, written, settled):
         for word in settled:
@@ -3127,6 +3139,10 @@ def _collect_literal_references(
             children = token.word.nested
         for child in children:
             if not _collect_literal_references(command, child, known, written, settled):
+                return False
+        if token.word is not None:
+            text = _QUOTING.sub("", command[token.start : token.end])
+            if _GH_ENDING.search(text) and _basename(text) != "gh":
                 return False
         if token.kind not in {"OP", "NESTED"}:
             segment.append(token)

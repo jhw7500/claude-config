@@ -1563,6 +1563,9 @@ def test_issue_312_commands_that_can_still_form_pr_create(command, reason):
         ("A=1 B=/y; cat $A $B", 'A=1 B=/y; cat "$A" "$B"'),
         ("cd /x\nB=/y; ls $B/z", 'cd /x\nB=/y; ls "$B/z"'),
         ("N=312; gh pr view $N", 'N=312; gh pr view "$N"'),
+        ("N=312; /usr/bin/gh pr view $N", 'N=312; /usr/bin/gh pr view "$N"'),
+        ("R=a/b; gh api repos/$R/pulls", 'R=a/b; gh api "repos/$R/pulls"'),
+        ("B=/x; ls $B/new; cat $B/create", 'B=/x; ls "$B/new"; cat "$B/create"'),
         ('B=/x; n=$(ls $B | wc -l); echo "$n"', 'B=/x; n=$(ls "$B" | wc -l); echo "$n"'),
         ("B=/x; for i in 1 2; do cat $B/a; done", 'B=/x; for i in 1 2; do cat "$B/a"; done'),
         ("(B=/x; ls $B/y)", '(B=/x; ls "$B/y")'),
@@ -1589,9 +1592,9 @@ def test_issue_312_literally_assigned_variable_is_judged_as_quoted(command, quot
     ("command", "words"),
     [
         # The value holds several words, or there are several values.
-        ("R='gh pr create'; xargs $R", "3:<gh><pr><create>"),
-        ("R=abc\nR='gh pr create'; xargs $R", "3:<gh><pr><create>"),
-        ("R=abc\nfor i in 1 2; do xargs $R; R='gh pr create'; done", "3:<gh><pr><create>"),
+        ("R='a b c'; xargs $R", "3:<a><b><c>"),
+        ("R=abc\nR='a b c'; xargs $R", "3:<a><b><c>"),
+        ("R=abc\nfor i in 1 2; do xargs $R; R='a b c'; done", "3:<a><b><c>"),
         # The shell does not run the assignment, or runs it in another process.
         ("R=abc xargs $R", "0:<>"),
         ("xargs $R; R=abc", "0:<>"),
@@ -1602,51 +1605,52 @@ def test_issue_312_literally_assigned_variable_is_judged_as_quoted(command, quot
         ("/bin/true |&\nR=abc; xargs $R", "0:<>"),
         ("R=abc | echo; xargs $R", "0:<>"),
         ("R=abc & xargs $R", "0:<>"),
-        ("R=abc && echo & xargs $R", "0:<>"),
+        ("R=abc && /bin/true & xargs $R", "0:<>"),
         ("(R=abc); xargs $R", "0:<>"),
         ("while /bin/false; do echo\nR=abc; done; xargs $R", "0:<>"),
         ("if /bin/false; then echo\nR=abc\nfi\nxargs $R", "0:<>"),
         # An error makes bash drop the rest of the line, the assignment included.
+        # Bash 5.2 and later end the shell there, so xargs does not run at all.
         ("echo $(if); AB=abc\nxargs $AB", "0:<>"),
         ("B=$(if) AB=abc\nxargs $AB", "0:<>"),
         ("UID=1\nAB=abc; UID=1; B=abc\nxargs $B", "0:<>"),
         # A builtin changes the variable, or IFS, which the text may not name.
         ("R=abc; unset R; xargs $R", "0:<>"),
-        ("R=abc; read 'R' <<< 'gh pr create'; xargs $R", "3:<gh><pr><create>"),
-        ("AB=abc; read A\"B\" <<< 'gh pr create'; xargs $AB", "3:<gh><pr><create>"),
-        ("AB=abc; read do A\"B\" <<< 'x gh pr create'; xargs $AB", "3:<gh><pr><create>"),
-        ("P=A; AB=abc; read ${P}B <<< 'gh pr create'; xargs $AB", "3:<gh><pr><create>"),
-        ("P=I; R=gh/pr/create; printf -v ${P}FS /; xargs $R", "3:<gh><pr><create>"),
-        ("P=I; R=gh/pr/create; export ${P}FS=/; xargs $R", "3:<gh><pr><create>"),
-        ("P=A; AB=abc; declare -n X=${P}B; X='gh pr create'; xargs $AB", "3:<gh><pr><create>"),
-        ("W=read; P=A; AB=abc; $W ${P}B <<< 'gh pr create'; xargs $AB", "3:<gh><pr><create>"),
-        ("W=read; P=A; AB=abc; command $W ${P}B <<< 'gh pr create'; xargs $AB", "3:<gh><pr><create>"),
+        ("R=abc; read 'R' <<< 'a b c'; xargs $R", "3:<a><b><c>"),
+        ("AB=abc; read A\"B\" <<< 'a b c'; xargs $AB", "3:<a><b><c>"),
+        ("AB=abc; read do A\"B\" <<< 'x a b c'; xargs $AB", "3:<a><b><c>"),
+        ("P=A; AB=abc; read ${P}B <<< 'a b c'; xargs $AB", "3:<a><b><c>"),
+        ("P=I; R=a/b/c; printf -v ${P}FS /; xargs $R", "3:<a><b><c>"),
+        ("P=I; R=a/b/c; export ${P}FS=/; xargs $R", "3:<a><b><c>"),
+        ("P=A; AB=abc; declare -n X=${P}B; X='a b c'; xargs $AB", "3:<a><b><c>"),
+        ("W=read; P=A; AB=abc; $W ${P}B <<< 'a b c'; xargs $AB", "3:<a><b><c>"),
+        ("W=read; P=A; AB=abc; command $W ${P}B <<< 'a b c'; xargs $AB", "3:<a><b><c>"),
         ("BASH_COMPAT=4.3; shopt -s compat42; xargs $BASH_COMPAT", "1:<42>"),
         ("IGNOREEOF=abc; set +o ignoreeof; xargs $IGNOREEOF", "0:<>"),
-        ("AB=abc; . ./lib.sh; xargs $AB", "3:<gh><pr><create>"),
-        ("AB=abc; time -p . ./lib.sh; xargs $AB", "3:<gh><pr><create>"),
-        ("AB=abc; jobs -x . ./lib.sh; xargs $AB", "3:<gh><pr><create>"),
+        ("AB=abc; . ./lib.sh; xargs $AB", "3:<a><b><c>"),
+        ("AB=abc; time -p . ./lib.sh; xargs $AB", "3:<a><b><c>"),
+        ("AB=abc; jobs -x . ./lib.sh; xargs $AB", "3:<a><b><c>"),
         # The command's name is unknown.
         (
-            "AB=abc\nW=$(echo read); P=$(echo A-B | tr -d -); \"$W\" \"$P\" <<< 'gh pr create'; xargs $AB",
-            "3:<gh><pr><create>",
+            "AB=abc\nW=$(echo read); P=$(echo A-B | tr -d -); \"$W\" \"$P\" <<< 'a b c'; xargs $AB",
+            "3:<a><b><c>",
         ),
         # The command starts inside a statement, after a reserved word.
-        ("AB=abc; if { echo; } then . ./lib.sh; fi; xargs $AB", "3:<gh><pr><create>"),
-        ("AB=abc; if if /bin/true; then echo; fi then . ./lib.sh; fi; xargs $AB", "3:<gh><pr><create>"),
-        ("AB=abc; for i do . ./lib.sh; done; xargs $AB", "3:<gh><pr><create>"),
-        ("AB=abc; ! . ./lib.sh; xargs $AB", "3:<gh><pr><create>"),
+        ("AB=abc; if { echo; } then . ./lib.sh; fi; xargs $AB", "3:<a><b><c>"),
+        ("AB=abc; if if /bin/true; then echo; fi then . ./lib.sh; fi; xargs $AB", "3:<a><b><c>"),
+        ("AB=abc; for i do . ./lib.sh; done; xargs $AB", "3:<a><b><c>"),
+        ("AB=abc; ! . ./lib.sh; xargs $AB", "3:<a><b><c>"),
         # A line break after a backslash does not always join two lines.
-        ("# x\\\nIFS=/\nR=gh/pr/create; xargs $R", "3:<gh><pr><create>"),
-        ("# x\\\nI\\\nFS=/\nR=gh/pr/create; xargs $R", "3:<gh><pr><create>"),
-        ("R=abc\n# x\\\nR='gh pr create'; xargs $R", "3:<gh><pr><create>"),
+        ("# x\\\nIFS=/\nR=a/b/c; xargs $R", "3:<a><b><c>"),
+        ("# x\\\nI\\\nFS=/\nR=a/b/c; xargs $R", "3:<a><b><c>"),
+        ("R=abc\n# x\\\nR='a b c'; xargs $R", "3:<a><b><c>"),
         # Bash sets the variable itself, or splits on the IFS the command set.
-        ("_=abc; echo 'gh pr create'; xargs $_", "3:<gh><pr><create>"),
-        ("IFS=/\nR=gh/pr/create; xargs $R", "3:<gh><pr><create>"),
+        ("_=abc; echo 'a b c'; xargs $_", "3:<a><b><c>"),
+        ("IFS=/\nR=a/b/c; xargs $R", "3:<a><b><c>"),
         # Arithmetic evaluates a variable's value as an expression, which can
         # assign IFS an integer.
         ("P=I; X=${P}FS=5\nR=a5bash; ((X)); xargs $R", "2:<a><bash>"),
-        ("P=I; X=${P}FS=-1\nR=gh-pr-create; ((X)); xargs $R", "3:<gh><pr><create>"),
+        ("P=I; X=${P}FS=-1\nR=a-b-c; ((X)); xargs $R", "3:<a><b><c>"),
         ("P=I; X=${P}FS=5\nR=a5bash; echo \"$[X]\"; xargs $R", "2:<a><bash>"),
         ("P=I; X=${P}FS=5\nR=a5bash; echo {Z[X]}>f; xargs $R", "2:<a><bash>"),
         ("P=I; X=${P}FS=5\nR=a5bash; Z=abcdef; echo \"${Z:X}\"; xargs $R", "2:<a><bash>"),
@@ -1662,7 +1666,7 @@ def test_issue_312_literally_assigned_variable_is_judged_as_quoted(command, quot
     ],
 )
 def test_issue_312_assignments_that_do_not_settle_a_reference(command, words, tmp_path):
-    (tmp_path / "lib.sh").write_text("AB='gh pr create'\n", encoding="utf-8")
+    (tmp_path / "lib.sh").write_text("AB='a b c'\n", encoding="utf-8")
     show = "() { printf '%s:' \"$#\"; printf '<%s>' \"$@\"; echo; }\n"
     ran = subprocess.run(
         ["bash", "--norc", "--noprofile", "-c", f"xargs{show}env{show}{command}", "bash", "1"],
@@ -1672,7 +1676,8 @@ def test_issue_312_assignments_that_do_not_settle_a_reference(command, words, tm
         timeout=10,
         cwd=tmp_path,
     )
-    assert words in ran.stdout.splitlines(), (ran.stdout, ran.stderr)
+    ended = "$(if)" in command and ran.returncode != 0 and ran.stdout == ""
+    assert ended or words in ran.stdout.splitlines(), (ran.stdout, ran.stderr)
 
     for base in (None, "master"):
         result = scan_pr_create(command, expected_base=base)
@@ -1730,7 +1735,7 @@ def test_issue_312_values_and_commands_the_gate_cannot_read(command):
         ("G=gh; $G pr create --base master", "DYNAMIC_PR_ARGUMENT"),
         ("T=/x/tool.sh; $T pr create --base master", "DYNAMIC_PR_ARGUMENT"),
         ("E=env; $E gh pr create", "DYNAMIC_PR_ARGUMENT"),
-        ("E=bash; $E -c 'gh pr create'", "UNKNOWN_LAUNCHER"),
+        ("E=bash; $E -c 'gh pr create'", "DYNAMIC_PR_ARGUMENT"),
         ("E=bash; echo x | $E", "SHELL_STDIN_SCRIPT"),
         ("X=issue; gh $X create", "DYNAMIC_PR_ARGUMENT"),
         ("X=view; gh pr $X", "DYNAMIC_PR_ARGUMENT"),
@@ -1742,6 +1747,57 @@ def test_issue_312_a_settled_reference_keeps_its_value_unknown(command, reason):
     for base in (None, "master"):
         result = scan_pr_create(command, expected_base=base)
         assert (result.kind, result.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, reason), (base, result)
+
+
+# Issue #312: once a reference is one word, the word may be the program the next
+# words go to, or stand beside code another program runs. In real bash each of
+# these runs gh, so a command whose text may spell the PR command settles nothing.
+@pytest.mark.parametrize(
+    "command",
+    [
+        # The code is attached to an option, whatever runs the program.
+        "E=env; $E '-Sgh pr create'",
+        "E=env; $E '--split-string=gh pr create'",
+        "E=env; nice $E '-Sgh pr create'",
+        "E=env; ./run $E '-Sgh pr create'",
+        "D=/usr/bin; $D/env '-Sgh pr create'",
+        "E=env; for i in 1; do $E '-Sgh pr create'; done",
+        # The program runs code that is not attached, or runs it for another one.
+        "E=env; $E \"-Sbash -c 'gh pr create'\"",
+        "R=abc; ./run sh -c 'gh pr create' $R",
+        # A word holds gh and more than a path to it.
+        'E=env; $E "-Sgh $1 $2"',
+        'E=env; $E "-Sg\'h\' $1 $2"',
+        'E=env; $E "-Sbash -c \'gh $1 $2\'"',
+        'R=abc; ./run sh -c "gh $1 $2" $R',
+        'E=env; cd .; A=gh; $E "$A" "$1" "$2"',
+        # The text holds pr, and create or new, but not gh.
+        'E=env; $E "-S$3 pr create"',
+        'E=env; $E "-S$3 pr new"',
+        'E=env; $E "-S$3 p\'r\' cre\'ate\'"',
+        'E=env; cd .; A=pr; B=create; $E "$3" "$A" "$B"',
+        'R=abc; ./run sh -c "$3 pr create" $R',
+    ],
+)
+def test_issue_312_text_that_may_create_a_pr_settles_nothing(command, tmp_path):
+    for name, code in (("gh", 'echo "ran $1 $2"'), ("run", 'exec "$@"')):
+        (tmp_path / name).write_text(f"#!/bin/sh\n{code}\n", encoding="utf-8")
+        (tmp_path / name).chmod(0o755)
+    ran = subprocess.run(
+        ["bash", "--norc", "--noprofile", "-c", command, "bash", "pr", "create", "gh"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        cwd=tmp_path,
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+    )
+    assert ran.stdout in {"ran pr create\n", "ran pr new\n"}, (ran.stdout, ran.stderr)
+
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+    assert evaluate_gate(tmp_path, command).block
 
 
 # Issue #312: the settling pass reads a command whose only builtins are these two.
