@@ -31,6 +31,7 @@ from .review_store import (
 STORE_NAME = "auto-runs.json"
 ACTIVE_NAME = "auto-run-active.json"
 MAX_STORE_BYTES = 256 * 1024
+MAX_SUCCESSOR_MANIFEST_BYTES = 256 * 1024
 MAX_ROUNDS = 3
 _RUN_ID = re.compile(r"[0-9a-f]{32}\Z")
 _SHA1 = re.compile(r"[0-9a-f]{40}\Z")
@@ -592,7 +593,7 @@ def _read_successor_manifest(
             review_fd, predecessor_id, create=False
         )
         raw = read_named_file(
-            directory_fd, "manifest.json", maximum=256 * 1024,
+            directory_fd, "manifest.json", maximum=MAX_SUCCESSOR_MANIFEST_BYTES,
             missing="AUTO_RUN_SUCCESSOR_MANIFEST_MISSING",
             unsafe="AUTO_RUN_SUCCESSOR_ARCHIVE_UNSAFE", exact_mode=0o600,
         )
@@ -704,7 +705,7 @@ def _staged_successor_manifest(
             raise error
         try:
             raw = read_named_file(
-                staging_fd, "manifest.json", maximum=256 * 1024,
+                staging_fd, "manifest.json", maximum=MAX_SUCCESSOR_MANIFEST_BYTES,
                 missing="AUTO_RUN_SUCCESSOR_MANIFEST_MISSING",
                 unsafe="AUTO_RUN_SUCCESSOR_ARCHIVE_UNSAFE", exact_mode=0o600,
             )
@@ -730,6 +731,9 @@ def _publish_successor_manifest(
     archive_fd = staging_fd = -1
     staging_name = _successor_staging_name(predecessor_id)
     _validate_successor_approval_manifest(manifest)
+    manifest_raw = _canonical(manifest)
+    if len(manifest_raw) > MAX_SUCCESSOR_MANIFEST_BYTES:
+        raise m.SchemaError("AUTO_RUN_ARCHIVE_UNSAFE")
     try:
         archive_fd = open_directory(
             review_fd, _SUCCESSOR_ARCHIVE, create=True,
@@ -747,7 +751,7 @@ def _publish_successor_manifest(
         _archive_create(staging_fd, "auto-runs.json", store_raw, MAX_STORE_BYTES)
         transition_hook("stage-store")
         _archive_create(
-            staging_fd, "manifest.json", _canonical(manifest), 256 * 1024,
+            staging_fd, "manifest.json", manifest_raw, MAX_SUCCESSOR_MANIFEST_BYTES,
         )
         transition_hook("stage-manifest")
         os.fsync(staging_fd)
@@ -837,7 +841,7 @@ def _successor_transition_pending_locked(review_fd: int) -> bool:
             )
             try:
                 manifest = read_named_file(
-                    child_fd, "manifest.json", maximum=256 * 1024,
+                    child_fd, "manifest.json", maximum=MAX_SUCCESSOR_MANIFEST_BYTES,
                     missing="AUTO_RUN_SUCCESSOR_MANIFEST_MISSING",
                     unsafe="AUTO_RUN_SUCCESSOR_ARCHIVE_UNSAFE", exact_mode=0o600,
                 )

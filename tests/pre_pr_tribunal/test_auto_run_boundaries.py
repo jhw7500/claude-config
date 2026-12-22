@@ -824,6 +824,47 @@ def test_successor_capacity_rejection_precedes_all_persistent_changes(
     assert _review_layout(git_repo) == before
 
 
+def test_successor_manifest_byte_limit_precedes_publication(git_repo, monkeypatch):
+    predecessor, _head, binding = _integrity_stopped_with_fix(git_repo)
+    before = _review_layout(git_repo)
+    manifest_raw = b""
+
+    def measure(_review_fd, _predecessor_id, *, manifest, **_kwargs):
+        nonlocal manifest_raw
+        manifest_raw = auto_run._canonical(manifest)
+        raise InterruptedError("measure before publication")
+
+    with monkeypatch.context() as probe:
+        probe.setattr(auto_run, "_publish_successor_manifest", measure)
+        with pytest.raises(InterruptedError, match="measure before publication"):
+            _successor(git_repo, predecessor, binding)
+    assert 0 < len(manifest_raw) <= 256 * 1024
+    assert _review_layout(git_repo) == before
+
+    open_directory = auto_run.open_directory
+
+    def reject_archive_creation(directory, name, **kwargs):
+        if name == auto_run._SUCCESSOR_ARCHIVE and kwargs.get("create"):
+            pytest.fail("publication started before capacity rejection")
+        return open_directory(directory, name, **kwargs)
+
+    with monkeypatch.context() as limited:
+        limited.setattr(auto_run, "MAX_SUCCESSOR_MANIFEST_BYTES", len(manifest_raw) - 1, raising=False)
+        limited.setattr(auto_run, "open_directory", reject_archive_creation)
+        for _ in range(2):
+            with pytest.raises(SchemaError, match="^AUTO_RUN_ARCHIVE_UNSAFE$"):
+                _successor(git_repo, predecessor, binding)
+            assert _review_layout(git_repo) == before
+
+    monkeypatch.setattr(auto_run, "MAX_SUCCESSOR_MANIFEST_BYTES", len(manifest_raw))
+    successor = _successor(git_repo, predecessor, binding)
+    archive = git_repo / ".review/auto-run-predecessors" / predecessor["id"]
+    assert (archive / "manifest.json").read_bytes() == manifest_raw
+    after = _review_layout(git_repo)
+    assert _successor(git_repo, predecessor, binding) == successor
+    assert _review_layout(git_repo) == after
+
+
 def test_successor_at_sixty_three_runs_reuses_stored_transition(git_repo):
     predecessor, _head, _binding = _integrity_stopped_with_fix(git_repo)
     _seed_stopped_runs(git_repo, predecessor, 63)
