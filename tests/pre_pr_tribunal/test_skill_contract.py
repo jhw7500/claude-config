@@ -497,6 +497,16 @@ def test_skill_binds_reviewer_b_executions_to_helper_captures():
     assert "On either runtime, for reviewer B also pass `submit-report` `--captures <store>`" in readme
 
 
+def test_claude_reviewer_b_always_runs_at_high_effort():
+    """The rule stands in the Claude part of the dispatch step and covers every way B is started."""
+    dispatch = numbered_steps(text("SKILL.md"))[5]
+    claude = dispatch.split("On Claude use native `Agent` calls.", 1)[1].split("On Codex use native", 1)[0]
+    assert 'Pass `effort: "high"` in every `Agent` call that starts Reviewer B' in claude
+    assert "including a fresh replacement and a pending-round resume" in claude
+    assert "unless the user names another effort for this round" in claude
+    assert "Leave `effort` out for Reviewers A and C" in claude
+
+
 def test_codex_reviewer_b_runs_the_capture_helper_like_a_claude_one():
     """No Codex exception remains, B gets no role that competes with the helper, and B reads its line whole."""
     skill = text("SKILL.md")
