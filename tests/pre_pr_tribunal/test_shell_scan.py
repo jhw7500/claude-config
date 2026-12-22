@@ -2954,6 +2954,7 @@ def test_issue_340_gh_glued_to_an_option_of_an_unknown_executable_is_refused(
         '"$T" --level=mid-high "a-high pr" create',
         '"$T" "${TOOL:-gh}"',
         '"$G" push --branch=gh-pages origin main',
+        '"$T" deploy-gh "a deploy-gh job"',
         '"$T" --env=gh_token --file=gh.txt a b',
         '"$T" key=high mode=gh-pages a',
         # The name of an expansion is not gh, whatever follows it.
@@ -2966,6 +2967,8 @@ def test_issue_340_gh_glued_to_an_option_of_an_unknown_executable_is_refused(
         # A dash that starts no option, and words that do not create a PR.
         '"$T" --body "- gh auth status first"',
         "\"$T\" -c 'print(-high, x[-high])'",
+        "\"$T\" -c 'x = -high'",
+        "\"$T\" -c 'print(low, -high, a * -rough + -weigh)'",
         '"$T" --body "gh project list shows new items"',
         '"$T" --title "gh notes" -f title="gh notes"',
         # A read allowed since #312.
@@ -2978,12 +2981,96 @@ def test_issue_340_arguments_that_do_not_name_gh_as_code_stay_no_match(command):
         assert result.kind is ScanKind.NO_MATCH, (base, result)
 
 
+# gh stands in the argument, but the place of `pr` or `create` holds a value the
+# scanner cannot know: whatever stands before gh, the program may run it.
+@pytest.mark.parametrize(
+    "before", ["", "x ", "ProxyCommand=", "a = ", "x:;@", "K=/usr/bin/", "system("]
+)
+@pytest.mark.parametrize(
+    "code",
+    [
+        "gh pr $X",
+        "gh pr '$X'",
+        "gh pr '${X}'",
+        "gh '$X' create",
+        "gh '$X' '$Y'",
+        "gh '$X'",
+        "gh pr c'$X'",
+        "gh p'$X' create",
+        "gh pr $(echo create)",
+        "gh $(echo pr) create",
+        "gh pr `echo create`",
+        "gh -R o/r pr '$X'",
+        "gh -R '$R' '$X' create",
+        "gh pr --repo o/r '$X'",
+        "gh pr --base m '$X'",
+        "gh --a --b --c --d --e --f --g --h --i pr '$X'",
+        "gh view; gh pr '$X'",
+    ],
+)
+def test_issue_340_an_unknown_value_in_the_place_of_pr_or_create_is_refused(
+    before, code, tmp_path
+):
+    command = f'"$S" -o "{before}{code}" host'
+    for text in (command, command + "\necho x)"):
+        for base in (None, "master"):
+            result = scan_pr_create(text, expected_base=base)
+            assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, text, result)
+    assert evaluate_gate(tmp_path, command).block
+
+
+# eval joins its arguments, so the unknown value may stand in the next one.
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        'gh "$X"',
+        "gh \"pr '$X'\"",
+        'gh "pr $(echo create)"',
+        'gh -R o/r "$X"',
+        '-- gh "$X"',
+        '/usr/bin/gh "$X"',
+    ],
+)
+def test_issue_340_an_unknown_value_after_gh_in_joined_arguments_is_refused(arguments):
+    for text in (f'"$T" {arguments}', f'"$T" {arguments}\necho x)'):
+        result = scan_pr_create(text, expected_base="master")
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (text, result)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # The unknown value stands after a command that creates no PR.
+        "\"$S\" host \"cd /x; gh pr view '$N'\"",
+        "\"$S\" host \"gh pr checks '$N' --repo '$R'\"",
+        "\"$S\" host \"gh -R '$R' issue list\"",
+        "\"$S\" host \"gh --repo '$R' pr view '$N'\"",
+        "\"$S\" host \"gh issue view '$N'; pr '$X'\"",
+        "\"$S\" host \"gh api '$U'\"",
+        '"$S" gh api "$U"',
+        '"$S" gh pr view "$N"',
+        '"$S" gh -R "$R" issue list',
+        # eval would not run this gh: it is an argument of another command.
+        '"$S" which gh "$D"',
+        '"$S" --tool gh --dir "$D"',
+        '"$S" "installed gh" "$D"',
+        '"$S" "$(date) a" "b `date`"',
+        # The name is known, so its arguments are not code.
+        "ssh -o \"ProxyCommand=gh pr '$X'\" host",
+    ],
+)
+def test_issue_340_an_unknown_value_elsewhere_after_gh_stays_no_match(command):
+    result = scan_pr_create(command, expected_base="master")
+    assert result.kind is ScanKind.NO_MATCH, result
+
+
 # The same rule in the hint, which judges a command the parser cannot read.
 @pytest.mark.parametrize(
     "command",
     [
         '"$T" --effort=high "$high/file.txt" "${TOOL:-gh}"',
         "\"$T\" -c 'print(-high, x[-high])'",
+        "\"$T\" -c 'x = -high'",
         '[ "$opt" = "--tool=gh" ]',
         '[[ "$opt" == "--tool=gh" ]]',
         'if [ "$opt" = "--tool=gh" ]; then echo a; fi',

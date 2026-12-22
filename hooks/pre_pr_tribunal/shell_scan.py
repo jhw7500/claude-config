@@ -135,8 +135,9 @@ class _Word:
     may_expand_to_multiple_words: bool = False
     # The word's source is exactly `$?`, `$#`, `$$` or `$!` (#312).
     digit_parameter: bool = False
-    # The text with _NAME_END after each unbraced expansion in double quotes, or
-    # empty when the word has none: the text alone reads `"$P"gh` as `$Pgh`.
+    # The text with _NAME_END after each unbraced expansion in double quotes and
+    # in the place of each substitution there, or empty when the word has none:
+    # the text alone reads `"$P"gh` as `$Pgh` and drops `$(...)`.
     named_text: str = ""
     name_ends: list[int] = field(default_factory=list)
 
@@ -485,9 +486,10 @@ def _dollar_region_end(command: str, index: int, *, quoted: bool) -> int | None:
     return closing + 1
 
 
-# Stands after an unbraced expansion in _Word.named_text.
+# Stands after an unbraced expansion in _Word.named_text, and for a substitution.
 _NAME_END = "\0"
 _UNBRACED_EXPANSION = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-])")
+_UNKNOWN_VALUE = re.compile(_UNBRACED_EXPANSION.pattern + r"\0?|\0")
 
 
 def _note_name_end(ends: list[int], length: int, command: str, index: int) -> None:
@@ -941,11 +943,13 @@ class _Parser:
                 continue
             if char == "$" and self._peek(1) == "(":
                 word.dynamic = True
+                word.name_ends.append(len(pieces))
                 self.index += 2
                 word.nested.append(self.parse(depth + 1, ")"))
                 continue
             if char == "`":
                 word.dynamic = True
+                word.name_ends.append(len(pieces))
                 word.nested.append(self._parse_backquote(depth))
                 continue
             if char == "$":
@@ -1625,10 +1629,11 @@ _GH_WORD = re.compile(r"(?<![A-Za-z0-9_.@%+-])gh(?![A-Za-z0-9_.@%+-])")
 # splits an option's word and reads options out of the result, git runs an alias
 # after `!`, and make, perl or ssh have theirs. So gh is found by where it
 # stands: after an expansion, after short options, or as a word of an option's
-# text or behind a `!`.
+# text or behind a `!`. `-high` or `-rough` in an expression is no option: -i and
+# -u take no code in env, git, make, perl, script, ssh or a shell.
 _GLUED_GH = re.compile(
     r"[$}]gh(?![A-Za-z0-9_.@%+-])"
-    r"|(?<![A-Za-z0-9_.@%+(\[-])-(?:[A-Za-z0-9_]+-)*[A-Za-z0-9_]*gh(?![A-Za-z0-9_.@%+}-])"
+    r"|(?<![A-Za-z0-9_.@%+-])-(?:[A-Za-z0-9_]+-)*[A-Za-z0-9_]*(?<![iu])gh(?![A-Za-z0-9_.@%+}-])"
     r"|\A(?:-(?=\S)|[^!]*!).*(?<![A-Za-z0-9_.@%+-])gh(?![A-Za-z0-9_.@%+-])",
     re.DOTALL,
 )
@@ -1638,6 +1643,10 @@ _PR_CREATION_WORDS = (
     re.compile(r"(?<![A-Za-z0-9_-])pr(?![A-Za-z0-9_-])"),
     re.compile(r"(?<![A-Za-z0-9_-])(?:create|new)(?![A-Za-z0-9_-])"),
 )
+# What a program drops when it reads code.
+_QUOTES = str.maketrans("", "", "\\'\"")
+_STARTS_WITH_GH = re.compile(r"\s*(?:--\s+)?(?:[^\s;&|]*/)?gh\s")
+_ENDS_IN_GH = re.compile(r"(?<![A-Za-z0-9_])gh\Z")
 # An escape that a program may decode to a blank or a line break.
 _ESCAPE = re.compile(
     r"\\(?:x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,4}|[A-Za-z_])"
@@ -1649,6 +1658,31 @@ _TEST_COMMANDS = frozenset({"[", "[["})
 _UNKNOWN_WORD = '"$__unknown"'
 
 
+def _has_unknown_gh_command(text: str) -> bool:
+    """Whether a gh in ``text`` has an unknown value, `$`, where it reads `pr` or
+    `create`: gh skips options first, and the word after one may be its value."""
+    place = ""
+    option = ""
+    for word in text.split():
+        if _ENDS_IN_GH.search(word):
+            place, option = "pr", ""
+        elif not place:
+            continue
+        elif word.startswith("-"):
+            option = word
+        elif option in {"-R", "--repo"}:
+            option = ""
+        elif "$" in word:
+            return True
+        elif word == place:
+            place, option = "create", ""
+        elif option:
+            option = ""
+        else:
+            place = ""
+    return False
+
+
 def _may_hold_code_naming_gh(text: str) -> bool:
     """Whether an argument may give its program code that runs gh (#340).
 
@@ -1656,12 +1690,11 @@ def _may_hold_code_naming_gh(text: str) -> bool:
     Programs drop quotes and backslashes from such code or decode the escapes in
     it, so both readings are searched. What follows a glued gh is not read: each
     program splits it its own way, and part of it may be unknown."""
-    text = _UNBRACED_EXPANSION.sub("$", text).replace(_NAME_END, "")
+    text = _UNKNOWN_VALUE.sub("$", text)
     readings = {text, _ESCAPE.sub(" ", text)}
     for reading in readings:
-        for removed in "\\'\"":
-            reading = reading.replace(removed, "")
-        if _GLUED_GH.search(reading):
+        reading = reading.translate(_QUOTES)
+        if _GLUED_GH.search(reading) or _has_unknown_gh_command(reading):
             return True
         end = 0
         for word in _PR_CREATION_WORDS:
@@ -1708,6 +1741,12 @@ def _may_run_arguments_as_code(
         if not _PLAIN_WORD.fullmatch(word.text) and _GH_WORD.search(word.text)
     ]
     if arguments and _could_be_eval(executable):
+        # eval reads an unknown value after gh as any words, quoted or not.
+        text = " ".join(word.named_text or word.text for word in arguments)
+        if _STARTS_WITH_GH.match(text) and _has_unknown_gh_command(
+            _UNKNOWN_VALUE.sub("$", text).translate(_QUOTES)
+        ):
+            return True
         joined = [
             _Word(_UNKNOWN_WORD) if word.dynamic or word.shell_expansion else word
             for word in arguments
@@ -3964,11 +4003,13 @@ class _StreamingHint:
                 return False
             if self.command.startswith("$(", self.index):
                 frame.dynamic = True
+                frame.name_ends.append(len(frame.chars))
                 self.index += 2
                 self._push_command(")")
                 return False
             if char == "`":
                 frame.dynamic = True
+                frame.name_ends.append(len(frame.chars))
                 return self._scan_backquote()
             if char == "$":
                 frame.dynamic = True
