@@ -1,5 +1,6 @@
 from pathlib import Path
 import hashlib
+import subprocess
 import time
 
 import pytest
@@ -1545,6 +1546,235 @@ def test_issue_312_commands_that_can_still_form_pr_create(command, reason):
     for base in (None, "master"):
         result = scan_pr_create(command, expected_base=base)
         assert (result.kind, result.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, reason), (base, result)
+
+
+# Issue #312: a command that assigned a variable one literal word gives an
+# unquoted reference exactly one word, so it is judged as its double-quoted form.
+@pytest.mark.parametrize(
+    ("command", "quoted"),
+    [
+        ("T=/x/tool.sh; R=abc; $T run --id $R", 'T=/x/tool.sh; R=abc; "$T" run --id "$R"'),
+        ("R=abc; /x/tool.sh run --id $R", 'R=abc; /x/tool.sh run --id "$R"'),
+        ("R=abc; xargs $R", 'R=abc; xargs "$R"'),
+        ("B=/x/build; ls $B/sources", 'B=/x/build; ls "$B/sources"'),
+        ("B=/x/build; grep -rn KEY ${B}/conf", 'B=/x/build; grep -rn KEY "${B}/conf"'),
+        ('B="/x/build"\ncat $B/a $B/b $B/c | head -3', 'B="/x/build"\ncat "$B/a" "$B/b" "$B/c" | head -3'),
+        ("S=/x; F=$S/a.txt; cat $F", 'S=/x; F="$S/a.txt"; cat "$F"'),
+        ("A=1 B=/y; cat $A $B", 'A=1 B=/y; cat "$A" "$B"'),
+        ("cd /x\nB=/y; ls $B/z", 'cd /x\nB=/y; ls "$B/z"'),
+        ("N=312; gh pr view $N", 'N=312; gh pr view "$N"'),
+        ('B=/x; n=$(ls $B | wc -l); echo "$n"', 'B=/x; n=$(ls "$B" | wc -l); echo "$n"'),
+        ("B=/x; for i in 1 2; do cat $B/a; done", 'B=/x; for i in 1 2; do cat "$B/a"; done'),
+        ("(B=/x; ls $B/y)", '(B=/x; ls "$B/y")'),
+        ("B=/x; ls -l \\\n  $B/y", 'B=/x; ls -l \\\n  "$B/y"'),
+        ("B=/x; git add . $B/y", 'B=/x; git add . "$B/y"'),
+        (
+            'B=/x; if grep -q a "$Z"; then echo "$Z"; else cat $B/y; fi',
+            'B=/x; if grep -q a "$Z"; then echo "$Z"; else cat "$B/y"; fi',
+        ),
+    ],
+)
+def test_issue_312_literally_assigned_variable_is_judged_as_quoted(command, quoted, tmp_path):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+        assert result == scan_pr_create(quoted, expected_base=base)
+    assert not evaluate_gate(tmp_path, command).block
+
+
+# Issue #312: ways the reference is not that one literal word, or is a role word
+# of gh pr create. In real bash `xargs` and `env` print the words they get; the
+# expected text shows what the gate would miss if it trusted the assignment.
+@pytest.mark.parametrize(
+    ("command", "words"),
+    [
+        # The value holds several words, or there are several values.
+        ("R='gh pr create'; xargs $R", "3:<gh><pr><create>"),
+        ("R=abc\nR='gh pr create'; xargs $R", "3:<gh><pr><create>"),
+        ("R=abc\nfor i in 1 2; do xargs $R; R='gh pr create'; done", "3:<gh><pr><create>"),
+        # The shell does not run the assignment, or runs it in another process.
+        ("R=abc xargs $R", "0:<>"),
+        ("xargs $R; R=abc", "0:<>"),
+        ("/bin/false && R=abc; xargs $R", "0:<>"),
+        ("/bin/true ||\nR=abc; xargs $R", "0:<>"),
+        ("/bin/false &&\n\nR=abc; xargs $R", "0:<>"),
+        ("/bin/true |\nR=abc; xargs $R", "0:<>"),
+        ("/bin/true |&\nR=abc; xargs $R", "0:<>"),
+        ("R=abc | echo; xargs $R", "0:<>"),
+        ("R=abc & xargs $R", "0:<>"),
+        ("R=abc && echo & xargs $R", "0:<>"),
+        ("(R=abc); xargs $R", "0:<>"),
+        ("while /bin/false; do echo\nR=abc; done; xargs $R", "0:<>"),
+        ("if /bin/false; then echo\nR=abc\nfi\nxargs $R", "0:<>"),
+        # An error makes bash drop the rest of the line, the assignment included.
+        ("echo $(if); AB=abc\nxargs $AB", "0:<>"),
+        ("B=$(if) AB=abc\nxargs $AB", "0:<>"),
+        ("UID=1\nAB=abc; UID=1; B=abc\nxargs $B", "0:<>"),
+        # A builtin changes the variable, or IFS, which the text may not name.
+        ("R=abc; unset R; xargs $R", "0:<>"),
+        ("R=abc; read 'R' <<< 'gh pr create'; xargs $R", "3:<gh><pr><create>"),
+        ("AB=abc; read A\"B\" <<< 'gh pr create'; xargs $AB", "3:<gh><pr><create>"),
+        ("AB=abc; read do A\"B\" <<< 'x gh pr create'; xargs $AB", "3:<gh><pr><create>"),
+        ("P=A; AB=abc; read ${P}B <<< 'gh pr create'; xargs $AB", "3:<gh><pr><create>"),
+        ("P=I; R=gh/pr/create; printf -v ${P}FS /; xargs $R", "3:<gh><pr><create>"),
+        ("P=I; R=gh/pr/create; export ${P}FS=/; xargs $R", "3:<gh><pr><create>"),
+        ("P=A; AB=abc; declare -n X=${P}B; X='gh pr create'; xargs $AB", "3:<gh><pr><create>"),
+        ("W=read; P=A; AB=abc; $W ${P}B <<< 'gh pr create'; xargs $AB", "3:<gh><pr><create>"),
+        ("W=read; P=A; AB=abc; command $W ${P}B <<< 'gh pr create'; xargs $AB", "3:<gh><pr><create>"),
+        ("BASH_COMPAT=4.3; shopt -s compat42; xargs $BASH_COMPAT", "1:<42>"),
+        ("IGNOREEOF=abc; set +o ignoreeof; xargs $IGNOREEOF", "0:<>"),
+        ("AB=abc; . ./lib.sh; xargs $AB", "3:<gh><pr><create>"),
+        ("AB=abc; time -p . ./lib.sh; xargs $AB", "3:<gh><pr><create>"),
+        ("AB=abc; jobs -x . ./lib.sh; xargs $AB", "3:<gh><pr><create>"),
+        # The command's name is unknown.
+        (
+            "AB=abc\nW=$(echo read); P=$(echo A-B | tr -d -); \"$W\" \"$P\" <<< 'gh pr create'; xargs $AB",
+            "3:<gh><pr><create>",
+        ),
+        # The command starts inside a statement, after a reserved word.
+        ("AB=abc; if { echo; } then . ./lib.sh; fi; xargs $AB", "3:<gh><pr><create>"),
+        ("AB=abc; if if /bin/true; then echo; fi then . ./lib.sh; fi; xargs $AB", "3:<gh><pr><create>"),
+        ("AB=abc; for i do . ./lib.sh; done; xargs $AB", "3:<gh><pr><create>"),
+        ("AB=abc; ! . ./lib.sh; xargs $AB", "3:<gh><pr><create>"),
+        # A line break after a backslash does not always join two lines.
+        ("# x\\\nIFS=/\nR=gh/pr/create; xargs $R", "3:<gh><pr><create>"),
+        ("# x\\\nI\\\nFS=/\nR=gh/pr/create; xargs $R", "3:<gh><pr><create>"),
+        ("R=abc\n# x\\\nR='gh pr create'; xargs $R", "3:<gh><pr><create>"),
+        # Bash sets the variable itself, or splits on the IFS the command set.
+        ("_=abc; echo 'gh pr create'; xargs $_", "3:<gh><pr><create>"),
+        ("IFS=/\nR=gh/pr/create; xargs $R", "3:<gh><pr><create>"),
+        # Arithmetic evaluates a variable's value as an expression, which can
+        # assign IFS an integer.
+        ("P=I; X=${P}FS=5\nR=a5bash; ((X)); xargs $R", "2:<a><bash>"),
+        ("P=I; X=${P}FS=-1\nR=gh-pr-create; ((X)); xargs $R", "3:<gh><pr><create>"),
+        ("P=I; X=${P}FS=5\nR=a5bash; echo \"$[X]\"; xargs $R", "2:<a><bash>"),
+        ("P=I; X=${P}FS=5\nR=a5bash; echo {Z[X]}>f; xargs $R", "2:<a><bash>"),
+        ("P=I; X=${P}FS=5\nR=a5bash; Z=abcdef; echo \"${Z:X}\"; xargs $R", "2:<a><bash>"),
+        ("P=I; X=${P}FS=5\nR=a5bash; [[ X -eq 5 ]]; xargs $R", "2:<a><bash>"),
+        ("P=I; X=${P}FS=5\nR=a5bash; [ -v 'Z[X]' ]; xargs $R", "2:<a><bash>"),
+        ("P=I; X=${P}FS=5\nR=a5bash; OPTIND=X; xargs $R", "2:<a><bash>"),
+        ("P=I; X=${P}FS=5\nR=a5bash; for OPTIND in X; do echo; done; xargs $R", "2:<a><bash>"),
+        # Each reference is one word, but the words are the PR command.
+        ('E=env; A=gh; B=pr; C=create; $E "$A" "$B" "$C"', "3:<gh><pr><create>"),
+        ("E=env; A=gh; B=pr; C=create; $E $A $B $C", "3:<gh><pr><create>"),
+        ('E=env; A=/usr/bin/gh; B=pr; C=new; $E "$A" "$B" "$C"', "3:</usr/bin/gh><pr><new>"),
+        ("A=g; B=h; C=p; D=r; xargs $A$B $C$D ${C}x", "3:<gh><pr><px>"),
+    ],
+)
+def test_issue_312_assignments_that_do_not_settle_a_reference(command, words, tmp_path):
+    (tmp_path / "lib.sh").write_text("AB='gh pr create'\n", encoding="utf-8")
+    show = "() { printf '%s:' \"$#\"; printf '<%s>' \"$@\"; echo; }\n"
+    ran = subprocess.run(
+        ["bash", "--norc", "--noprofile", "-c", f"xargs{show}env{show}{command}", "bash", "1"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        cwd=tmp_path,
+    )
+    assert words in ran.stdout.splitlines(), (ran.stdout, ran.stderr)
+
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+    assert evaluate_gate(tmp_path, command).block
+
+
+# Issue #312: values the gate cannot read off the assignment as one plain word,
+# and commands whose effect on variables it cannot read.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "R=; xargs $R",
+        "R='a b'; xargs $R",
+        "R=/x/*; xargs $R",
+        "R=~; xargs $R",
+        "R=$HOME/x; xargs $R",
+        "R=$(echo a); xargs $R",
+        "R=`echo a`; xargs $R",
+        "R=$'a\\x20b'; xargs $R",
+        "R=abc; xargs ${R:-x y}",
+        "R=abc; xargs $R$Z",
+        "R=abc; xargs $R*",
+        "R=abc; source ./lib.sh; xargs $R",
+        "R=abc; . ./lib.sh; xargs $R",
+        "R=abc; trap ./x.sh EXIT; xargs $R",
+        "R=abc; alias ls='true'; xargs $R",
+        "R=abc; enable -f ./x.so x; xargs $R",
+        "R=abc; declare 'BASH_ALIASES[z]=read'; xargs $R",
+        "R=abc; echo ${Z@P}; xargs $R",
+        # Read at its place in the command, `$@` would be the `$R` before it.
+        'R=abc; xargs $R; echo "`xargs -n 123 $@`"',
+        "R=abc; set -e; xargs $R",
+        "R=abc; [ -f $R ]",
+        "R=abc; printf %s $R",
+        "R=abc; while read -r l; do xargs $R; done < f",
+        "R=abc; export Y=\"$Z\"; xargs $R",
+        "R=abc; time xargs $R",
+        "cd /x; R=abc; xargs $R",
+        "(true); R=abc; xargs $R",
+    ],
+)
+def test_issue_312_values_and_commands_the_gate_cannot_read(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+
+
+# Issue #312: only the number of words is settled. The value stays unknown to
+# the rules for gh's own slots, for an executable of unknown value and for a
+# shell's operands, as for the quoted form.
+@pytest.mark.parametrize(
+    ("command", "reason"),
+    [
+        ("G=gh; $G pr create --base master", "DYNAMIC_PR_ARGUMENT"),
+        ("T=/x/tool.sh; $T pr create --base master", "DYNAMIC_PR_ARGUMENT"),
+        ("E=env; $E gh pr create", "DYNAMIC_PR_ARGUMENT"),
+        ("E=bash; $E -c 'gh pr create'", "UNKNOWN_LAUNCHER"),
+        ("E=bash; echo x | $E", "SHELL_STDIN_SCRIPT"),
+        ("X=issue; gh $X create", "DYNAMIC_PR_ARGUMENT"),
+        ("X=view; gh pr $X", "DYNAMIC_PR_ARGUMENT"),
+        ("L=/tmp/x.sh; bash -n $L", "DYNAMIC_SHELL_SCRIPT"),
+        ("B=s; busybox $B", "UNKNOWN_LAUNCHER"),
+    ],
+)
+def test_issue_312_a_settled_reference_keeps_its_value_unknown(command, reason):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert (result.kind, result.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, reason), (base, result)
+
+
+# Issue #312: the settling pass reads a command whose only builtins are these two.
+def test_issue_312_every_other_builtin_is_unread():
+    listed = subprocess.run(
+        ["bash", "--norc", "--noprofile", "-c", "compgen -b"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    ).stdout.split()
+    assert {"cd", "echo", "read"} <= set(listed)
+    assert set(listed) - shell_scan._UNREAD_COMMANDS == {"cd", "echo"}
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("a=x; " + "echo;" * 2000 + " cat $a", id="many-commands"),
+        pytest.param("a=x; echo" + " do" * 4000 + "; cat $a", id="many-reserved-words"),
+        pytest.param("a=" + "1" * 4000 + "; cat" + " $a" * 4000, id="long-value-in-many-words"),
+        pytest.param(
+            "a0=xx; " + "".join(f"a{n + 1}=$a{n}$a{n}; " for n in range(200)) + "cat $a200",
+            id="doubling-values",
+        ),
+        pytest.param("a=x; cat " + "$aaaaaaaaaaaaaaaa" * 4000 + "!", id="unread-long-word"),
+        pytest.param("a=x; cat " + "$a" * 20000, id="many-references-in-a-word"),
+    ],
+)
+def test_issue_312_settling_references_stays_fast(command):
+    start = time.perf_counter()
+    scan_pr_create(command, expected_base="master")
+    assert time.perf_counter() - start < 1.5
 
 
 # Issue #317: bash replaces an unquoted tilde prefix with a value the command
