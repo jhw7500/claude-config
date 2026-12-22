@@ -1011,12 +1011,34 @@ _CODEX_TURN_FAILURE = b"Agent errored:"
 _CODEX_CALL_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
+def _codex_controller_path(meta: dict, thread_id: str) -> str:
+    source = meta.get("source")
+    if isinstance(source, str):
+        return "/root"
+    subagent = source.get("subagent") if isinstance(source, dict) else None
+    spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
+    path = meta.get("agent_path")
+    parent = meta.get("parent_thread_id")
+    if not isinstance(spawn, dict) or not isinstance(path, str) or not path.startswith("/root/"):
+        raise TribunalError("RESPONSE_INVALID")
+    parts = path[len("/root/"):].split("/")
+    if (
+        not all(_CODEX_TASK_NAME.fullmatch(part) for part in parts)
+        or spawn.get("agent_path") != path
+        or type(spawn.get("depth")) is not int or spawn["depth"] != len(parts)
+        or not isinstance(parent, str) or not _CODEX_THREAD_ID.fullmatch(parent)
+        or spawn.get("parent_thread_id") != parent or parent == thread_id
+    ):
+        raise TribunalError("RESPONSE_INVALID")
+    return path
+
+
 def _codex_reply(transcript: Path, thread_id: str, agent: str) -> bytes:
     """Return the exact payload of a Codex reviewer's first final answer to the controller's latest request.
 
     The transcript is the controller's own rollout, whose first record is the
-    root session `thread_id`. `agent` is the reviewer's task name, bare or as
-    the `/root/<name>` path that `spawn_agent` returns. The latest request to
+    controller thread `thread_id`. `agent` is the reviewer's task name, bare or as
+    the exact direct-child path that `spawn_agent` returns. The latest request to
     the reviewer must have a recorded result that shows it was accepted; a
     rejected request, such as one refused at the agent thread limit, never
     reached the reviewer. `RESPONSE_PENDING` means the answer or that result is
@@ -1025,17 +1047,18 @@ def _codex_reply(transcript: Path, thread_id: str, agent: str) -> bytes:
     identify exactly one answer from this reviewer.
     """
 
-    name = agent[len("/root/"):] if agent.startswith("/root/") else agent
-    if _CODEX_THREAD_ID.fullmatch(thread_id) is None or _CODEX_TASK_NAME.fullmatch(name) is None:
+    if _CODEX_THREAD_ID.fullmatch(thread_id) is None:
         raise TribunalError("RESPONSE_INVALID")
     if not (transcript.name.startswith("rollout-") and transcript.name.endswith(f"-{thread_id}.jsonl")):
         raise TribunalError("RESPONSE_INVALID")
-    sender = f"/root/{name}"
+    awaiting_controller_start = False
     no_result = object()
     # The latest request to this reviewer and its recorded result.
     latest = {"call_id": None, "name": None, "marker": None, "result": no_result}
 
     def keep(number, line):
+        if awaiting_controller_start:
+            return b'"thread_settings_applied"' in line
         if number == 0 or any(marker in line for marker in _CODEX_RECORD_MARKERS):
             return True
         # Results are read only for the latest request; earlier ones cannot change the answer.
@@ -1055,17 +1078,30 @@ def _codex_reply(transcript: Path, thread_id: str, agent: str) -> bytes:
             or session.get("type") != "session_meta"
             or not isinstance(meta, dict)
             or meta.get("id") != thread_id
-            or not isinstance(meta.get("source"), str)
         ):
             raise TribunalError("RESPONSE_INVALID")
+        controller = _codex_controller_path(meta, thread_id)
+        name = agent.removeprefix(controller + "/")
+        if not _CODEX_TASK_NAME.fullmatch(name):
+            raise TribunalError("RESPONSE_INVALID")
+        sender = f"{controller}/{name}"
+        # A nested rollout can begin with a copy of the parent's history.
+        awaiting_controller_start = controller != "/root"
         requested = False
         answer = None
         unattributable = False
         for record in records:
             payload = record.get("payload")
+            if awaiting_controller_start:
+                if (record.get("type") == "event_msg" and isinstance(payload, dict)
+                        and payload.get("type") == "thread_settings_applied" and payload.get("thread_id") == thread_id):
+                    awaiting_controller_start = False
+                continue
             if record.get("type") != "response_item" or not isinstance(payload, dict):
                 continue
             if payload.get("type") == "function_call" and payload.get("name") in ("spawn_agent", "followup_task"):
+                if controller != "/root" and payload.get("namespace") != "collaboration":
+                    continue
                 encoded = payload.get("arguments")
                 try:
                     arguments = json.loads(encoded) if isinstance(encoded, str) else None
@@ -1127,11 +1163,11 @@ def _codex_reply(transcript: Path, thread_id: str, agent: str) -> bytes:
         raise TribunalError("RESPONSE_INVALID")
     if answer is None:
         raise TribunalError("RESPONSE_PENDING")
-    envelope = f"{_CODEX_FINAL_ANSWER}Task name: /root\nSender: {sender}\nPayload:\n"
+    envelope = f"{_CODEX_FINAL_ANSWER}Task name: {controller}\nSender: {sender}\nPayload:\n"
     content = answer.get("content")
     block = content[0] if isinstance(content, list) and len(content) == 1 else None
     text = block.get("text") if isinstance(block, dict) and block.get("type") == "input_text" else None
-    if answer.get("recipient") != "/root" or not isinstance(text, str) or not text.startswith(envelope):
+    if answer.get("recipient") != controller or not isinstance(text, str) or not text.startswith(envelope):
         raise TribunalError("RESPONSE_INVALID")
     try:
         reply = text[len(envelope):].encode("utf-8")
