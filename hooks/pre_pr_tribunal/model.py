@@ -651,6 +651,34 @@ class PolicyBinding:
 
 
 @dataclass(frozen=True)
+class BaseAdvanceReview:
+    old_base_sha: str
+    new_base_sha: str
+    base_diff_sha256: str
+    successor_binding_sha256: str
+
+    def to_json(self) -> dict[str, str]:
+        return {
+            "old_base_sha": self.old_base_sha,
+            "new_base_sha": self.new_base_sha,
+            "base_diff_sha256": self.base_diff_sha256,
+            "successor_binding_sha256": self.successor_binding_sha256,
+        }
+
+    @classmethod
+    def parse(cls, value: object, base: str, sha: str) -> BaseAdvanceReview:
+        obj = _object(value, {"old_base_sha", "new_base_sha", "base_diff_sha256",
+                              "successor_binding_sha256"}, "VERDICT_INVALID")
+        for key, digest in obj.items():
+            pattern = _SHA1 if key.endswith("_sha") else _SHA256
+            if not isinstance(digest, str) or not pattern.fullmatch(digest):
+                raise SchemaError("VERDICT_INVALID")
+        if base != "main" or obj["new_base_sha"] != sha or obj["old_base_sha"] == sha:
+            raise SchemaError("VERDICT_INVALID")
+        return cls(**obj)
+
+
+@dataclass(frozen=True)
 class Verdict:
     schema: int
     repository: str
@@ -674,6 +702,7 @@ class Verdict:
     evidence_fallback_reason: str | None = None
     evidence_contract: int | None = None
     policy: PolicyBinding | None = None
+    base_advance: BaseAdvanceReview | None = None
 
     @property
     def snapshot(self) -> Snapshot:
@@ -763,6 +792,8 @@ class Verdict:
             if self.policy is None:
                 raise SchemaError("POLICY_INVALID")
             value["policy"] = self.policy.to_json()
+            if self.base_advance is not None:
+                value["base_advance"] = self.base_advance.to_json()
         elif self.policy is not None:
             raise SchemaError("VERDICT_INVALID")
         return value
@@ -1379,6 +1410,7 @@ def _parse_prior_response(value: object) -> PriorDecisionResponse:
 
 def parse_reviewer_report(
     raw: bytes, *, expected_reviewer: Reviewer, expected_round: int, snapshot: Snapshot,
+    base_advance: BaseAdvanceReview | None = None,
     report_contract_version: int = REPORT_TEXT_CONTRACT_VERSION,
 ) -> ReviewerReport:
     if not isinstance(expected_reviewer, Reviewer) or not isinstance(
@@ -1412,9 +1444,12 @@ def parse_reviewer_report(
         raise SchemaError("REPORT_ROUND_MISMATCH")
     if obj["status"] != "complete":
         raise SchemaError("REPORT_NOT_TERMINAL")
-    snap = _object(
-        obj["snapshot"], {"head_sha", "diff_sha256"}, "REPORT_SCHEMA_INVALID"
-    )
+    snapshot_keys = {"head_sha", "diff_sha256"}
+    if base_advance is not None:
+        snapshot_keys.add("base_diff_sha256")
+    snap = _object(obj["snapshot"], snapshot_keys, "REPORT_SCHEMA_INVALID")
+    if base_advance is not None and snap["base_diff_sha256"] != base_advance.base_diff_sha256:
+        raise SchemaError("REPORT_SNAPSHOT_MISMATCH")
     if (
         snap["head_sha"] != snapshot.head_sha
         or snap["diff_sha256"] != snapshot.diff_sha256
@@ -1504,6 +1539,7 @@ def validate_report_bytes(
     expected_reviewer: Reviewer,
     expected_round: int,
     snapshot: Snapshot,
+    base_advance: BaseAdvanceReview | None = None,
     report_contract_version: int = REPORT_TEXT_CONTRACT_VERSION,
 ) -> tuple[ReviewerReport, str]:
     """Validate one exact reviewer response and return its raw-byte digest."""
@@ -1512,6 +1548,7 @@ def validate_report_bytes(
         expected_reviewer=expected_reviewer,
         expected_round=expected_round,
         snapshot=snapshot,
+        base_advance=base_advance,
         report_contract_version=report_contract_version,
     )
     validate_reviewer_report_semantics(

@@ -95,6 +95,8 @@ def reviewer_context_body(verdict: Verdict, reviewer: Reviewer) -> dict[str, obj
             "executions": MAX_EXECUTIONS_PER_REVIEWER,
         },
     }
+    if verdict.base_advance is not None:
+        body["base_advance"] = verdict.base_advance.to_json()
     if verdict.schema == VERDICT_SCHEMA_VERSION:
         if verdict.policy is None:
             raise SchemaError("POLICY_INVALID")

@@ -220,6 +220,7 @@ class _VerdictFields:
     evidence_fallback_reason: str | None
     evidence_contract: int | None
     policy: m.PolicyBinding | None
+    base_advance: m.BaseAdvanceReview | None
 
 
 def _parse_verdict_fields(data: dict[str, object], *, schema: int) -> _VerdictFields:
@@ -248,6 +249,8 @@ def _parse_verdict_fields(data: dict[str, object], *, schema: int) -> _VerdictFi
             verdict_keys.update(('evidence_binding', 'evidence_fallback_reason'))
         if schema == m.VERDICT_SCHEMA_VERSION:
             verdict_keys.add("policy")
+            if "base_advance" in data:
+                verdict_keys.add("base_advance")
         valid_shapes = {frozenset(verdict_keys)}
         if schema in m.EVIDENCE_VERDICT_SCHEMAS:
             valid_shapes.add(frozenset((*verdict_keys, 'evidence_contract')))
@@ -394,6 +397,8 @@ def _parse_verdict_fields(data: dict[str, object], *, schema: int) -> _VerdictFi
         fallback,
         evidence_contract,
         policy_binding,
+        m.BaseAdvanceReview.parse(data["base_advance"], base_ref, base_sha)
+        if "base_advance" in data else None,
     )
 
 
@@ -422,6 +427,8 @@ def _parse_embedded_report(
         },
         **completed,
     }
+    if fields.base_advance is not None:
+        report_value["snapshot"]["base_diff_sha256"] = fields.base_advance.base_diff_sha256
     return m.parse_reviewer_report(
         json.dumps(
             report_value, ensure_ascii=False, separators=(",", ":")
@@ -429,6 +436,7 @@ def _parse_embedded_report(
         expected_reviewer=Reviewer(reviewer),
         expected_round=fields.round,
         snapshot=fields.snapshot,
+        base_advance=fields.base_advance,
         report_contract_version=report_contract_version,
     )
 
@@ -473,6 +481,7 @@ def _verdict_from_fields(
         fields.evidence_fallback_reason,
         fields.evidence_contract,
         fields.policy,
+        fields.base_advance,
     )
 
 
@@ -1033,7 +1042,7 @@ def submit_reviewer_report(
                 # Its validation is an integrity boundary, outside retry handling.
                 parsed = m.parse_reviewer_report(
                     existing, expected_reviewer=reviewer, expected_round=pending.round,
-                    snapshot=snapshot,
+                    snapshot=snapshot, base_advance=pending.base_advance,
                 )
                 digest = hashlib.sha256(existing).hexdigest()
                 _validate_reviewer_closure(pending, parsed)
@@ -1048,7 +1057,7 @@ def submit_reviewer_report(
                 try:
                     parsed = m.parse_reviewer_report(
                         raw, expected_reviewer=reviewer, expected_round=pending.round,
-                        snapshot=snapshot,
+                        snapshot=snapshot, base_advance=pending.base_advance,
                     )
                     digest = hashlib.sha256(raw).hexdigest()
                     _validate_reviewer_closure(pending, parsed)
@@ -1211,6 +1220,7 @@ def validate_stored_reviewer_report(
             expected_reviewer=reviewer,
             expected_round=verdict.round,
             snapshot=snapshot,
+            base_advance=verdict.base_advance,
         )
         from .evidence_lifecycle import authenticate_report
         authenticate_report(root, verdict, parsed)
@@ -1569,7 +1579,7 @@ def begin_round(
         if auto_run_id is not None:
             from .auto_run import reserve_begin_locked
 
-            reserve_begin_locked(
+            base_advance = reserve_begin_locked(
                 root,
                 review_fd,
                 auto_run_id=auto_run_id,
@@ -1583,6 +1593,8 @@ def begin_round(
                 decisions_sha256=decisions_sha256,
                 now=now,
             )
+            if base_advance is not None:
+                pending = replace(pending, base_advance=base_advance)
         if stored is not None and auto_run_id is None:
             if stored_raw is None:
                 raise SchemaError("VERDICT_INVALID")
@@ -1710,6 +1722,15 @@ def _validate_closure(verdict: Verdict, reports: Mapping[str, ReviewerReport]) -
 def _read_sealed_report(
     review_fd: int, verdict: Verdict, reviewer: Reviewer, *, root: Path
 ) -> ReviewerReport:
+    parsed = _read_receipted_report(review_fd, verdict, reviewer)
+    from .evidence_lifecycle import authenticate_report
+    authenticate_report(root, verdict, parsed)
+    return parsed
+
+
+def _read_receipted_report(
+    review_fd: int, verdict: Verdict, reviewer: Reviewer,
+) -> ReviewerReport:
     slot = verdict.reviewers[reviewer.value]
     if slot.status != "sealed" or slot.report is None or slot.receipt is None:
         raise SchemaError("ROUND_NOT_READY")
@@ -1727,7 +1748,7 @@ def _read_sealed_report(
         raise SchemaError("REPORT_BYTES_MISMATCH")
     parsed, digest = m.validate_report_bytes(
         raw, expected_reviewer=reviewer,
-        expected_round=verdict.round, snapshot=verdict.snapshot,
+        expected_round=verdict.round, snapshot=verdict.snapshot, base_advance=verdict.base_advance,
         report_contract_version=(
             verdict.contract.report_text if verdict.contract is not None else 1
         ),
@@ -1768,9 +1789,34 @@ def _read_sealed_report(
         accepted_contexts.add(context_sha256(legacy, reviewer))
     if slot.receipt.context_sha256 not in accepted_contexts:
         raise SchemaError("CONTEXT_DRIFT")
-    from .evidence_lifecycle import authenticate_report
-    authenticate_report(root, verdict, parsed)
     return parsed
+
+
+def _terminal_verdict(
+    pending: Verdict, reports: Mapping[str, ReviewerReport],
+) -> tuple[Verdict, bool]:
+    _validate_closure(pending, reports)
+    blockers = tuple(
+        finding
+        for report in reports.values()
+        for finding in report.findings
+        if finding.severity in {Severity.CRITICAL, Severity.HIGH}
+    )
+    reviewer_b = reports.get("B")
+    has_unverified = reviewer_b is not None and any(
+        claim.result == "unverified" for claim in reviewer_b.claims
+    )
+    status = (
+        GateStatus.FAIL
+        if blockers
+        else GateStatus.INCONCLUSIVE
+        if has_unverified
+        else GateStatus.PASS
+    )
+    final = replace(
+        pending, gate=GateSummary(status, len(blockers))
+    )
+    return final, not has_unverified
 
 
 def finalize_round(
@@ -1804,27 +1850,7 @@ def finalize_round(
         reports: dict[str, ReviewerReport] = {}
         for key in active:
             reports[key] = _read_sealed_report(review_fd, pending, Reviewer(key), root=root)
-        _validate_closure(pending, reports)
-        blockers = tuple(
-            finding
-            for report in reports.values()
-            for finding in report.findings
-            if finding.severity in {Severity.CRITICAL, Severity.HIGH}
-        )
-        reviewer_b = reports.get("B")
-        has_unverified = reviewer_b is not None and any(
-            claim.result == "unverified" for claim in reviewer_b.claims
-        )
-        status = (
-            GateStatus.FAIL
-            if blockers
-            else GateStatus.INCONCLUSIVE
-            if has_unverified
-            else GateStatus.PASS
-        )
-        final = replace(
-            pending, gate=GateSummary(status, len(blockers))
-        )
+        final, continuation_allowed = _terminal_verdict(pending, reports)
         from .auto_run import finalize_locked
 
         # Commit authenticated archives and the run ledger before publishing a
@@ -1832,7 +1858,7 @@ def finalize_round(
         finalize_locked(
             review_fd,
             verdict=final,
-            continuation_allowed=not has_unverified,
+            continuation_allowed=continuation_allowed,
             now=now,
         )
         _atomic_write(review_fd, final)
@@ -2002,7 +2028,7 @@ def _legacy_report_reason(raw: bytes, verdict: Verdict, reviewer: Reviewer) -> s
     try:
         m.validate_report_bytes(
             raw, expected_reviewer=reviewer,
-            expected_round=verdict.round, snapshot=verdict.snapshot,
+            expected_round=verdict.round, snapshot=verdict.snapshot, base_advance=verdict.base_advance,
         )
     except SchemaError as error:
         if error.code not in REPORT_RETRYABLE_CODES:
