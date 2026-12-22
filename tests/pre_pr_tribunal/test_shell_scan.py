@@ -2845,6 +2845,106 @@ def test_issue_325_unknown_executable_scripts_naming_gh_without_a_candidate_stay
         assert result.kind is ScanKind.NO_MATCH, (base, result)
 
 
+# Issue #340: a program of unknown value may read code out of an option's own
+# word, as env does with `-S`, script with `-c` and git with an alias, so gh
+# glued to an option or to `=` is refused, whatever follows it.
+@pytest.mark.parametrize("program", ['"$E"', "$E"], ids=["quoted", "unquoted"])
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        "'-Sgh pr create'",
+        "'--split-string=gh pr create'",
+        "'--split=gh pr create'",
+        "'-iSgh pr create'",
+        "-i '-Sgh pr create'",
+        "'-Sgh  pr  new'",
+        "'-Sgh -R a/b pr create'",
+        "'-Sgh pr' create",
+        "\"-Sbash -c 'gh pr create'\"",
+        "'-qcgh pr create' /dev/null",
+        "-q '--command=gh pr create' /dev/null",
+        "-q '-csh \\\n-c \"gh pr create\"' /dev/null",
+        "-c 'alias.x=!gh pr create' x",
+        "-c alias.x='!gh pr create' x",
+        # env -S and a shell drop quotes and backslashes from the word.
+        "'-Sg\"h\" pr create'",
+        "\"-S'gh' pr create\"",
+        "'-Sgh \"pr\" cr\"eat\"e'",
+        r"'-Sgh\_pr\_create'",
+        r"-q '-cg\h pr create' /dev/null",
+        "-c 'alias.x=!g\"\"h pr create' x",
+        # A value the gate cannot know may be the rest of the command.
+        '"-Sgh pr $X"',
+        '"-Sgh $X create"',
+        '"-Sgh$X"',
+        "'-Sgh ${P} create'",
+        '-Sgh pr "$X"',
+        '-Sgh "$X" create',
+        '-Sgh "$X" "$Y"',
+        '--split-string=gh pr "$X"',
+        # The option itself may be the unknown value.
+        "\"$P\"'gh pr create'",
+        "-\"$P\"'gh pr create'",
+        "\"$P\"'-Sgh pr create'",
+        "-c \"alias.x=$B\"'gh pr create' x",
+        # env reads options out of the split code again, and code for a shell or
+        # an editor may hold such a word itself.
+        "'-S-Sgh pr create'",
+        "'-S-S-iSgh pr create'",
+        "'-S -Sgh pr create'",
+        "'--split-string=-Sgh pr create'",
+        "'-Senv -Sgh pr create'",
+        "-c \"env '-Sgh pr create'\"",
+        "\"env -i '-Sgh pr create'\"",
+        "-c \"alias.x=!env '-Sgh pr create'\" x",
+        "-c 'alias.x=! g\"\"h pr create' x",
+        "-es '+!gh pr create' +q",
+        "-es -c ':!gh pr create' -c q",
+        # The word is not read as code, so a gh read in it is refused as well.
+        "log --grep='gh api'",
+    ],
+)
+def test_issue_340_gh_glued_to_an_option_of_an_unknown_executable_is_refused(
+    program, arguments, tmp_path
+):
+    command = f"E=env; {program} {arguments}"
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+        if program == '"$E"':
+            assert result.reason == "UNKNOWN_LAUNCHER", (base, result)
+    assert evaluate_gate(tmp_path, command).block
+    hinted = scan_pr_create(command + "\necho x)", expected_base="master")
+    assert (hinted.kind, hinted.reason) == (ScanKind.AMBIGUOUS_CANDIDATE, "PARSE_ERROR")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "\"$G\" log --grep 'gh api'",
+        "git log --grep='gh api'",
+        '"$G" log --grep=\'pr create\'',
+        # A longer word that only ends in or starts with gh is not gh.
+        '"$T" --effort=high run task',
+        '"$T" --effort=xhigh "$x" "$y"',
+        '"$T" --note=\'high priority\' a b',
+        "\"$T\" '--note=rough pr' create",
+        '"$T" "$high" "${weigh}" "level=$high"',
+        '"$T" --level=mid-high "a-high pr" create',
+        '"$T" "${TOOL:-gh}"',
+        '"$G" push --branch=gh-pages origin main',
+        '"$T" --env=gh_token --file=gh.txt a b',
+        '"$T" key=high mode=gh-pages a',
+        # A read allowed since #312.
+        "B=/x/build; ls $B/sources",
+    ],
+)
+def test_issue_340_options_that_do_not_name_gh_stay_no_match(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+
+
 # The scanner does not parse the temporary block's array assignment or `((`
 # loop, and the hint cannot rule out a candidate: its last line alone passes
 # "${temporary_start_args[@]}", any number of words of unknown value, to a

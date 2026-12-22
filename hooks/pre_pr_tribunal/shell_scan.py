@@ -1590,8 +1590,32 @@ _PLAIN_WORD = re.compile(r"[A-Za-z0-9_./:,+@%=-]*")
 # as a word (#321); code that spells gh only through quotes or expansions is
 # outside the model.
 _GH_WORD = re.compile(r"(?<![A-Za-z0-9_.@%+-])gh(?![A-Za-z0-9_.@%+-])")
+# An option may hold the code in its own word (#340), and env reads options out
+# of that code again (`-S-Sgh`), so gh is looked for anywhere in an argument:
+# after short options, an expansion, `=` or `!`, or as a word of an option's
+# text. An expansion's name is joined to what follows it in the text, so `$high`
+# at the end of a word is taken for a name.
+_GLUED_GH = re.compile(
+    r"(?<![A-Za-z0-9_.@%+-])-(?:[A-Za-z0-9_]+-)*[A-Za-z0-9_]*gh(?![A-Za-z0-9_.@%+}-])"
+    r"|\$(?:[A-Za-z0-9_{}]+-)*[A-Za-z0-9_{}]*gh(?=[^A-Za-z0-9_.@%+}-])"
+    r"|(?:=[!\s]*|!)gh(?![A-Za-z0-9_.@%+-])"
+    r"|\A-.*(?<![A-Za-z0-9_.@%+-])gh(?![A-Za-z0-9_.@%+-])",
+    re.DOTALL,
+)
 # Stands for an argument of unknown value where arguments are joined as code.
 _UNKNOWN_WORD = '"$__unknown"'
+
+
+def _glues_gh_to_an_option(text: str) -> bool:
+    """Whether an argument may give its program code that names gh (#340).
+
+    env -S and a shell drop quotes and backslashes from that code, and `\\_` is
+    a blank to env. What follows gh is not read: each program splits it its own
+    way, and part of it may be unknown."""
+    text = text.replace("\\_", " ")
+    for removed in "\\'\"":
+        text = text.replace(removed, "")
+    return _GLUED_GH.search(text) is not None
 
 
 def _may_run_arguments_as_code(
@@ -1614,7 +1638,11 @@ def _may_run_arguments_as_code(
     alone and in a second joined code, the expansion staying an expansion of
     unknown value (#325). The first joined code still keeps it one unknown word:
     its text's own syntax may comment out or quote the words after it, while
-    eval reads the expanded value, where a backslash it holds escapes them."""
+    eval reads the expanded value, where a backslash it holds escapes them.
+
+    An argument that glues gh to an option is refused unread (#340)."""
+    if any(_glues_gh_to_an_option(word.text) for word in arguments):
+        return True
     codes = [
         [_Word(word.text) if word.dynamic or word.shell_expansion else word]
         for word in arguments
@@ -4316,7 +4344,8 @@ class _StreamingHint:
             # executable may be eval. An argument with an expansion whose
             # text names gh is also read as its text, as the parser reads it,
             # while the first joined reading keeps it one unknown word (#325).
-            if len(frame.unknown_arguments) >= MAX_TOKENS:
+            # One that glues gh to an option is refused unread (#340).
+            if len(frame.unknown_arguments) >= MAX_TOKENS or _glues_gh_to_an_option(text):
                 return True
             if unresolved and not _GH_WORD.search(text):
                 frame.unknown_arguments.append((_UNKNOWN_WORD, _UNKNOWN_WORD))
