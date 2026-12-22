@@ -3064,6 +3064,190 @@ def test_issue_340_an_unknown_value_elsewhere_after_gh_stays_no_match(command):
     assert result.kind is ScanKind.NO_MATCH, result
 
 
+# No flag of gh and no `;` ends its command here, though gh prints and creates
+# nothing after --version. The flag may be the value of an option, also of one in
+# an earlier argument, and a `;` may be part of a word: env does not split there.
+@pytest.mark.parametrize(
+    "code",
+    [
+        "gh pr -t --help '$X'",
+        "gh pr --title --version '$X'",
+        "gh -R -h pr '$X'",
+        "gh --help=false pr '$X'",
+        "gh --help$Y pr '$X'",
+        "gh --version=false pr '$X'",
+        "gh --help;$Y pr '$X'",
+        "gh --version; gh pr '$X'",
+        "gh --help;gh pr '$X'",
+        "gh pr --body a; $X",
+        "gh pr --title=a; $X",
+        "gh pr --body 'a;b' $X",
+        "gh pr -t 'a': '$X'",
+        # A flag inside an option's value of several words, however it is quoted.
+        "gh pr -t 'a -h' '$X'",
+        "gh pr --body 'see --version' '$X'",
+        "gh pr --title 'Fix --help; output' '$X' --base master",
+        "gh pr -t a\\ --version '$X'",
+        "gh -R 'o/r --version' pr '$X'",
+        "gh pr -t 'use gh --version' '$X'",
+        "gh pr -t 'use gh -h; then' '$X'",
+        "gh pr -t 'a deploy-gh' '$X'",
+        # A later word takes --help back, also behind a redirection.
+        "gh --help --help=false pr '$X'",
+        "gh pr --help -R o/r --help=false '$X'",
+        "gh pr --help '$Y' '$X'",
+        "gh -h --help=false pr '$X'",
+        "gh --help&>/dev/null --help=false pr '$X'",
+        "gh pr --help&>>/dev/null --help=false '$X'",
+        # These create no PR.
+        "gh --help; echo '$X'",
+        "gh pr -h|grep '$X'",
+        "gh --version; echo '$X'",
+        "cd /x && gh pr --version '$X'",
+    ],
+)
+def test_issue_340_an_unknown_value_after_a_flag_of_gh_is_refused(code, tmp_path):
+    command = f'"$E" -S "{code}"'
+    for text in (command, command + "\necho x)"):
+        result = scan_pr_create(text, expected_base="master")
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (text, result)
+    assert evaluate_gate(tmp_path, command).block
+
+
+# A `-` before gh may belong to no name: make drops it, perl, ruby and sed take it
+# as a delimiter, and a shell reads the default of an unset variable after it. So
+# another command whose name ends in -gh is refused as well.
+@pytest.mark.parametrize(
+    "code",
+    [
+        "x:;-gh pr $X",
+        "-gh pr $X",
+        "exec qw-gh pr $X-",
+        "%x-gh pr $X-",
+        "s-foo-gh pr $X-e",
+        "1s-foo-gh pr $X-e",
+        "100s-foo-gh $X",
+        "/f/s-foo-gh $X",
+        "/f/IMs-foo-gh $X",
+        "\\${deploy-gh pr $X}",
+        "$Y-gh pr $X",
+        "gh pr -t deploy-gh $X",
+        "deploy-gh '$X'",
+        "cd /x; /opt/bin/deploy-gh --env '$X'",
+        # The delimiter opened before the word that looks like a name.
+        "s-/foo-gh pr $X-e",
+        "s-.*/foo-gh pr $X-e",
+        "s-x foo-gh pr $X-e",
+        "s-x; foo-gh pr $X-e",
+        "/x/s-x /foo-gh pr $X-e",
+        "s -x foo-gh pr $X-e",
+        "$Y foo-gh pr $X-e",
+    ],
+)
+def test_issue_340_a_dash_before_gh_is_refused(code, tmp_path):
+    command = f'"$E" -e "{code}"'
+    for text in (command, command + "\necho x)"):
+        result = scan_pr_create(text, expected_base="master")
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (text, result)
+    assert evaluate_gate(tmp_path, command).block
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # eval joins its arguments, so the delimiter may stand in an earlier one.
+        """"$E" "echo 'x foo' | sed 's-x" "foo-gh pr $X-e'\"""",
+        # A later command of the script shortens the name to gh.
+        """"$S" -c "echo x | sed 's/x/deploy-gh pr $X/;s/deploy-//e'\"""",
+        # The option whose value names gh stands in an earlier argument.
+        """"$E" "{ gh -t" "'use gh --version;' pr '$X'; }\"""",
+    ],
+)
+def test_issue_340_gh_that_its_own_argument_does_not_show_is_refused(command, tmp_path):
+    for text in (command, command + "\necho x)"):
+        result = scan_pr_create(text, expected_base="master")
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (text, result)
+    assert evaluate_gate(tmp_path, command).block
+
+
+# A program may take gh's words as the strings of a list.
+@pytest.mark.parametrize(
+    "code",
+    [
+        "exec 'gh','pr','$X'",
+        "exec 'gh', 'pr', '$X'",
+        "exec 'gh','$X','create'",
+        "exec 'gh','$X'",
+        "exec '/usr/bin/gh','-R','o/r','pr','$X'",
+        'exec \\"gh\\",\\"pr\\",\\"$X\\"',
+        "subprocess.run(['gh', 'pr', '$X'])",
+        "os.execvp('gh', ('gh', 'pr', '$X'))",
+        "spawnSync('gh', ['pr', '$X'])",
+        "run(['gh'\n, 'pr'\n, '$X'])",
+        "run({'argv': ['gh', 'pr', '$X']})",
+        # This one creates no PR.
+        "run(['gh', '--version'], '$X')",
+    ],
+)
+def test_issue_340_an_unknown_value_in_a_list_after_gh_is_refused(code, tmp_path):
+    command = f'"$P" -e "{code}"'
+    for text in (command, command + "\necho x)"):
+        for base in (None, "master"):
+            result = scan_pr_create(text, expected_base=base)
+            assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, text, result)
+    assert evaluate_gate(tmp_path, command).block
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "run(['gh', 'pr', 'view', '$X'])",
+        "run(['gh', 'api', '$X'])",
+        "print('gh', 'is', '$X')",
+        "tool(name='gh', value='$X')",
+        "with 'tool':'gh','name':'$X'",
+        "with 'tool': 'gh', 'name' : '$X'",
+        "with 'tool' => 'gh', 'name' => '$X'",
+        "it uses git, gh, '$X'",
+        "see /x/gh/pr/'$X'",
+    ],
+)
+def test_issue_340_a_list_that_creates_no_pr_stays_no_match(code):
+    for text in (f'"$P" -c "{code}"', f'"$P" -c "{code}"\necho x)'):
+        result = scan_pr_create(text, expected_base="master")
+        assert result.kind is ScanKind.NO_MATCH, (text, result)
+
+
+# Names that only begin like a variable that chooses a program.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "B=/x/build; cat $B/MANIFEST.in",
+        "B=/x/build; grep -n GITHUB_TOKEN $B/ci.yml",
+        "B=/x/build; grep -n GITLAB_REPO $B/ci.yml",
+        "B=/x/build; grep -n GHCR_USER $B/ci.yml",
+        "B=/x/build; cat $B/LESSONS.md",
+        "B=/x/build; grep -n MANAGED_BY $B/x",
+        "B=/x/build; cat $B/MANUAL.md",
+        "B=/x/build; grep -n MANDATORY $B/x",
+    ],
+)
+def test_issue_340_a_name_that_only_begins_like_a_program_variable_stays_no_match(command):
+    result = scan_pr_create(command, expected_base="master")
+    assert result.kind is ScanKind.NO_MATCH, result
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["GIT_PAGER", "GIT_SSH_COMMAND", "GIT_CONFIG_COUNT", "GH_PAGER", "GH_CONFIG_DIR"]
+    + ["LESS", "LESSOPEN", "LESSEDIT", "MANOPT", "MANPAGER", "MANPATH", "MANROFFOPT"]
+    + ["MAN_KEEP_STDERR", "PATH", "PAGER", "EDITOR"],
+)
+def test_issue_340_a_program_variable_still_settles_no_reference(name):
+    result = scan_pr_create(f"B=/x/build; grep -n {name} $B/x", expected_base="master")
+    assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, result
+
+
 # The same rule in the hint, which judges a command the parser cannot read.
 @pytest.mark.parametrize(
     "command",
