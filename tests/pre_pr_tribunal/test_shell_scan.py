@@ -3064,9 +3064,21 @@ def test_issue_340_an_unknown_value_elsewhere_after_gh_stays_no_match(command):
     assert result.kind is ScanKind.NO_MATCH, result
 
 
-# gh prints its version or help and creates no PR, whatever follows the flag.
-@pytest.mark.parametrize("flag", ["--version", "--help", "-h"])
-@pytest.mark.parametrize("after", ["; echo '$X'", "\necho '$X'", " '$X'", " | grep '$X'"])
+# gh creates no PR after --version, whatever follows. A later word can take --help
+# back, so there, and after -h, only a separator joined to the flag ends gh.
+@pytest.mark.parametrize(
+    ("flag", "after"),
+    [
+        ("--version", "; echo '$X'"),
+        ("--version", "\necho '$X'"),
+        ("--version", " '$X'"),
+        ("--version", " | grep '$X'"),
+        ("--help", "; echo '$X'"),
+        ("--help", "|grep '$X'"),
+        ("-h", "; echo '$X'"),
+        ("-h", "&& echo '$X'"),
+    ],
+)
 def test_issue_340_gh_that_prints_its_version_or_help_stays_no_match(flag, after):
     for code in (f"gh {flag}{after}", f"cd /x && /usr/bin/gh pr {flag}{after}"):
         result = scan_pr_create(f'"$S" host "{code}"', expected_base="master")
@@ -3084,6 +3096,7 @@ def test_issue_340_gh_that_prints_its_version_or_help_stays_no_match(flag, after
         "gh -R -h pr '$X'",
         "gh --help=false pr '$X'",
         "gh --help$Y pr '$X'",
+        "gh --version=false pr '$X'",
         "gh --help;$Y pr '$X'",
         "gh --version; gh pr '$X'",
         "gh --help;gh pr '$X'",
@@ -3091,6 +3104,20 @@ def test_issue_340_gh_that_prints_its_version_or_help_stays_no_match(flag, after
         "gh pr --title=a; $X",
         "gh pr --body 'a;b' $X",
         "gh pr -t 'a': '$X'",
+        # A flag inside an option's value of several words, however it is quoted.
+        "gh pr -t 'a -h' '$X'",
+        "gh pr --body 'see --version' '$X'",
+        "gh pr --title 'Fix --help; output' '$X' --base master",
+        "gh pr -t a\\ --version '$X'",
+        "gh -R 'o/r --version' pr '$X'",
+        "gh pr -t 'use gh --version' '$X'",
+        "gh pr -t 'use gh -h; then' '$X'",
+        "gh pr -t 'a deploy-gh' '$X'",
+        # A later word takes --help back, and -h is held to the same rule.
+        "gh --help --help=false pr '$X'",
+        "gh pr --help -R o/r --help=false '$X'",
+        "gh pr --help '$Y' '$X'",
+        "gh -h --help=false pr '$X'",
     ],
 )
 def test_issue_340_gh_that_reads_on_after_a_flag_or_semicolon_is_refused(code, tmp_path):
@@ -3108,6 +3135,7 @@ def test_issue_340_gh_that_reads_on_after_a_flag_or_semicolon_is_refused(code, t
         "/opt/bin/deploy-gh '$X'",
         "cd /x; run-the-gh pr '$X'",
         "deploy-gh --env '$X'",
+        "deploy-gh x; notify-gh '$X'",
     ],
 )
 def test_issue_340_another_command_named_like_gh_stays_no_match(code):
@@ -3133,6 +3161,14 @@ def test_issue_340_another_command_named_like_gh_stays_no_match(code):
         "\\${deploy-gh pr $X}",
         "$Y-gh pr $X",
         "gh pr -t deploy-gh $X",
+        # The delimiter opened before the word that looks like a name.
+        "s-/foo-gh pr $X-e",
+        "s-.*/foo-gh pr $X-e",
+        "s-x foo-gh pr $X-e",
+        "s-x; foo-gh pr $X-e",
+        "/x/s-x /foo-gh pr $X-e",
+        "s -x foo-gh pr $X-e",
+        "$Y foo-gh pr $X-e",
     ],
 )
 def test_issue_340_a_dash_before_gh_that_is_no_name_is_refused(code, tmp_path):

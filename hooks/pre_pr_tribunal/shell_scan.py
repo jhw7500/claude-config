@@ -1649,11 +1649,16 @@ _STARTS_WITH_GH = re.compile(r"\s*(?:--\s+)?(?:[^\s;&|]*/)?gh\s")
 _ENDS_IN_GH = re.compile(r"(?<![A-Za-z0-9_])gh\Z")
 # Another command whose name ends in gh, such as deploy-gh. Only plain names
 # count: make drops a `-` before gh, `s-`, `qw-` and `%x-` open a string in sed,
-# perl and ruby, and `${x-gh` is a default.
-_NAME_ENDING_IN_GH = re.compile(r"(?:\A|/)[a-z]{3,}(?:-[a-z]{3,})*-gh\Z")
-# gh prints and creates nothing after one of these. With a `;` joined to it, it is
-# the same flag to a shell and an unknown one, an error, to gh.
-_GH_PRINTS = re.compile(r"(?:--version|--help|-h)(?:\Z|[;&|)])")
+# perl and ruby, and `${x-gh` is a default. That string may have opened in an
+# earlier word, as in sed's `s-x foo-gh pr ...-e`, so no other `-` and no unknown
+# value may precede.
+_NAME_ENDING_IN_GH = re.compile(
+    r"(?:[A-Za-z0-9_.~/]*/)?[a-z]{3,}(?:-[a-z]{3,})*-gh"
+)
+# gh creates no PR after one of these. No pr command knows --version, but a later
+# `--help=false` takes --help back, so --help, and -h with it, must end in a shell
+# separator: to a shell gh ends there, and to gh it is an unknown flag, an error.
+_GH_PRINTS = re.compile(r"--version(?:\Z|[;&|)])|(?:--help|-h)[;&|)]")
 # What stands between the strings of a list, as in 'gh', ['pr', '$x'], and after a
 # key. A comma that is not between two quotes is text or stands before a keyword.
 _LIST_SEPARATOR = re.compile(
@@ -1673,18 +1678,27 @@ _UNKNOWN_WORD = '"$__unknown"'
 
 def _has_unknown_gh_command(text: str) -> bool:
     """Whether a gh in ``text`` has an unknown value, `$`, where it reads `pr` or
-    `create`: gh skips options first, and the word after one may be its value."""
+    `create`: gh skips options first, and the word after one may be its value.
+
+    The quotes are gone, so after an option of gh any word may be part of its
+    value: a flag that prints there is text."""
     place = ""
     option = ""
+    may_be_value = False
+    may_be_string = False
     for word in text.split():
-        if _ENDS_IN_GH.search(word) and not _NAME_ENDING_IN_GH.search(word):
+        if not may_be_string and _NAME_ENDING_IN_GH.fullmatch(word):
+            place = ""
+            continue
+        may_be_string = may_be_string or "-" in word or "$" in word
+        if _ENDS_IN_GH.search(word):
             place, option = "pr", ""
         elif not place:
             continue
-        elif not option and _GH_PRINTS.match(word):
+        elif not may_be_value and _GH_PRINTS.match(word):
             place = ""
         elif word.startswith("-"):
-            option = word
+            option, may_be_value = word, True
         elif option in {"-R", "--repo"}:
             option = ""
         elif "$" in word:
