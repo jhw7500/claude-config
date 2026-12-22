@@ -822,6 +822,30 @@ def test_auto_run_reference_defines_stopped_pending_recovery_boundary():
         assert token in reference
 
 
+def test_auto_run_reference_defines_the_same_commit_restart():
+    reference = text("references/auto-run.md")
+    section = reference.split("### Restarting on the same commit", 1)[1].split("\n### ", 1)[0]
+    for token in (
+        "같은 커밋 후속 심사 승인",
+        "same_head",
+        "unsealed_reviewers",
+        "rejected_answers",
+        "`unverified` claim",
+        "AUTO_RUN_SUCCESSOR_SAME_HEAD_BLOCKED",
+        "AUTO_RUN_SUCCESSOR_REPORT_UNSEALED",
+        "AUTO_RUN_NO_PROGRESS",
+        "consumes one round",
+        "reviewer-response",
+        "number of findings",
+        "before asking",
+        "unconfirmed_fixes",
+        "`refuted` or `unverified` claim",
+        "ATTEMPT_EVIDENCE_UNSAFE",
+        "finish the stopped round",
+    ):
+        assert token in section
+
+
 def test_report_reference_documents_v5_shapes_and_real_controller_commands():
     schema = text("references/report-schema.md")
     status = json_example(schema, "v5-status")

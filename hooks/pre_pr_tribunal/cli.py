@@ -1610,11 +1610,28 @@ def main(argv: list[str] | None = None, *, wall_clock=utc_now, monotonic_ns=time
                 if "base_advance" in binding:
                     sys.stderr.write(json.dumps(binding, ensure_ascii=False, indent=2) + "\n")
                 predecessor = binding["predecessor"]
+                same_head = binding.get("same_head")
+                unsealed = ", ".join(
+                    item["reviewer"] + (
+                        f" (rejected answers kept: {item['rejected_answers']})"
+                        if item["rejected_answers"] else ""
+                    ) + (
+                        f" (fixes not yet accepted: {' '.join(item['unconfirmed_fixes'])})"
+                        if item["unconfirmed_fixes"] else ""
+                    )
+                    for item in (same_head or {}).get("unsealed_reviewers", ())
+                )
+                restart = "" if same_head is None else (
+                    f"  same commit {same_head['head_sha']}, stopped with {same_head['stop_reason']}\n"
+                    f"  reviewers without an accepted report: {unsealed or 'none'}\n"
+                    "  an unsubmitted answer is not visible here; check it for findings first\n"
+                )
                 sys.stderr.write(
                     "pre-pr-tribunal stopped-run successor consent\n"
                     f"  predecessor {predecessor['id']}  consumed rounds {predecessor['consumed_rounds']}\n"
                     f"  successor head {binding['snapshot']['head_sha']}  diff {binding['snapshot']['diff_sha256']}\n"
                     f"  remaining rounds {binding['max_rounds']}  reviewers {', '.join(binding['active_reviewers'])}\n"
+                    f"{restart}"
                     "  prior evidence is retained; a fresh independent review is required before the PR gate opens\n"
                     f"Type {json.dumps(confirmation, ensure_ascii=False)} to authorize this successor: "
                 )
