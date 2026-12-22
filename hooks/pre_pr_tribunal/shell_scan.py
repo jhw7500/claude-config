@@ -135,6 +135,10 @@ class _Word:
     may_expand_to_multiple_words: bool = False
     # The word's source is exactly `$?`, `$#`, `$$` or `$!` (#312).
     digit_parameter: bool = False
+    # The text with _NAME_END after each unbraced expansion in double quotes, or
+    # empty when the word has none: the text alone reads `"$P"gh` as `$Pgh`.
+    named_text: str = ""
+    name_ends: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -481,6 +485,31 @@ def _dollar_region_end(command: str, index: int, *, quoted: bool) -> int | None:
     return closing + 1
 
 
+# Stands after an unbraced expansion in _Word.named_text.
+_NAME_END = "\0"
+_UNBRACED_EXPANSION = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-])")
+
+
+def _note_name_end(ends: list[int], length: int, command: str, index: int) -> None:
+    """Record where the expansion at ``index`` ends, counted in the word's
+    pieces: each of its characters becomes one piece."""
+    expansion = _UNBRACED_EXPANSION.match(command, index)
+    if expansion is not None:
+        ends.append(length + expansion.end() - index)
+
+
+def _text_with_name_ends(pieces: list[str], ends: list[int]) -> str:
+    if not ends:
+        return ""
+    marked: list[str] = []
+    start = 0
+    for end in ends:
+        marked += pieces[start:end]
+        marked.append(_NAME_END)
+        start = end
+    return "".join(marked + pieces[start:])
+
+
 _BACKQUOTE_BOUNDARY = re.compile(r"\\[\\$`]|`")
 _FUNCTION_HEADER = re.compile(
     r"(?:[A-Za-z_][\w.-]*[ \t]*\([ \t]*\)|"
@@ -769,6 +798,7 @@ class _Parser:
             pieces.append(char)
             self.index += 1
         word.text = "".join(pieces)
+        word.named_text = _text_with_name_ends(pieces, word.name_ends)
         if ansi_escapes:
             word.literal_ansi_escapes = not word.dynamic
             # The other word consumers still treat escaped ANSI-C arguments
@@ -929,6 +959,7 @@ class _Parser:
                     pieces.append(self.command[self.index : end])
                     self.index = end
                     continue
+                _note_name_end(word.name_ends, len(pieces), self.command, self.index)
             pieces.append(char)
             self.index += 1
         if heredoc:
@@ -1590,32 +1621,57 @@ _PLAIN_WORD = re.compile(r"[A-Za-z0-9_./:,+@%=-]*")
 # as a word (#321); code that spells gh only through quotes or expansions is
 # outside the model.
 _GH_WORD = re.compile(r"(?<![A-Za-z0-9_.@%+-])gh(?![A-Za-z0-9_.@%+-])")
-# An option may hold the code in its own word (#340), and env reads options out
-# of that code again (`-S-Sgh`), so gh is looked for anywhere in an argument:
-# after short options, an expansion, `=` or `!`, or as a word of an option's
-# text. An expansion's name is joined to what follows it in the text, so `$high`
-# at the end of a word is taken for a name.
+# A program may read code out of an argument in a form of its own (#340): env
+# splits an option's word and reads options out of the result, git runs an alias
+# after `!`, and make, perl or ssh have theirs. So gh is found by where it
+# stands: after an expansion, after short options, or as a word of an option's
+# text or behind a `!`.
 _GLUED_GH = re.compile(
-    r"(?<![A-Za-z0-9_.@%+-])-(?:[A-Za-z0-9_]+-)*[A-Za-z0-9_]*gh(?![A-Za-z0-9_.@%+}-])"
-    r"|\$(?:[A-Za-z0-9_{}]+-)*[A-Za-z0-9_{}]*gh(?=[^A-Za-z0-9_.@%+}-])"
-    r"|(?:=[!\s]*|!)gh(?![A-Za-z0-9_.@%+-])"
-    r"|\A-.*(?<![A-Za-z0-9_.@%+-])gh(?![A-Za-z0-9_.@%+-])",
+    r"[$}]gh(?![A-Za-z0-9_.@%+-])"
+    r"|(?<![A-Za-z0-9_.@%+(\[-])-(?:[A-Za-z0-9_]+-)*[A-Za-z0-9_]*gh(?![A-Za-z0-9_.@%+}-])"
+    r"|\A(?:-(?=\S)|[^!]*!).*(?<![A-Za-z0-9_.@%+-])gh(?![A-Za-z0-9_.@%+-])",
     re.DOTALL,
 )
+# The words of a PR creation, looked for in this order in any argument.
+_PR_CREATION_WORDS = (
+    re.compile(r"(?<![A-Za-z0-9_])gh(?![A-Za-z0-9_.@+-])"),
+    re.compile(r"(?<![A-Za-z0-9_-])pr(?![A-Za-z0-9_-])"),
+    re.compile(r"(?<![A-Za-z0-9_-])(?:create|new)(?![A-Za-z0-9_-])"),
+)
+# An escape that a program may decode to a blank or a line break.
+_ESCAPE = re.compile(
+    r"\\(?:x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,4}|[A-Za-z_])"
+)
+# `[` and `[[` have an unquoted `[`, so they look like a program of unknown
+# value, but they only compare their arguments.
+_TEST_COMMANDS = frozenset({"[", "[["})
 # Stands for an argument of unknown value where arguments are joined as code.
 _UNKNOWN_WORD = '"$__unknown"'
 
 
-def _glues_gh_to_an_option(text: str) -> bool:
-    """Whether an argument may give its program code that names gh (#340).
+def _may_hold_code_naming_gh(text: str) -> bool:
+    """Whether an argument may give its program code that runs gh (#340).
 
-    env -S and a shell drop quotes and backslashes from that code, and `\\_` is
-    a blank to env. What follows gh is not read: each program splits it its own
-    way, and part of it may be unknown."""
-    text = text.replace("\\_", " ")
-    for removed in "\\'\"":
-        text = text.replace(removed, "")
-    return _GLUED_GH.search(text) is not None
+    ``text`` is a word's named_text, so an expansion's name never counts as gh.
+    Programs drop quotes and backslashes from such code or decode the escapes in
+    it, so both readings are searched. What follows a glued gh is not read: each
+    program splits it its own way, and part of it may be unknown."""
+    text = _UNBRACED_EXPANSION.sub("$", text).replace(_NAME_END, "")
+    readings = {text, _ESCAPE.sub(" ", text)}
+    for reading in readings:
+        for removed in "\\'\"":
+            reading = reading.replace(removed, "")
+        if _GLUED_GH.search(reading):
+            return True
+        end = 0
+        for word in _PR_CREATION_WORDS:
+            match = word.search(reading, end)
+            if match is None:
+                break
+            end = match.end()
+        else:
+            return True
+    return False
 
 
 def _may_run_arguments_as_code(
@@ -1640,8 +1696,11 @@ def _may_run_arguments_as_code(
     its text's own syntax may comment out or quote the words after it, while
     eval reads the expanded value, where a backslash it holds escapes them.
 
-    An argument that glues gh to an option is refused unread (#340)."""
-    if any(_glues_gh_to_an_option(word.text) for word in arguments):
+    An argument that may hold code naming gh in the program's own form is
+    refused unread (#340)."""
+    if (executable.dynamic or executable.text not in _TEST_COMMANDS) and any(
+        _may_hold_code_naming_gh(word.named_text or word.text) for word in arguments
+    ):
         return True
     codes = [
         [_Word(word.text) if word.dynamic or word.shell_expansion else word]
@@ -2300,6 +2359,30 @@ def _skip_env(
     return index, invocation_environment
 
 
+_ENV_CHARACTER_ESCAPES = {"t": "\t", "n": "\n", "v": "\v", "f": "\f", "r": "\r"}
+_ENV_ESCAPED_PART = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.""", re.DOTALL)
+
+
+def _decode_env_escapes(text: str) -> str:
+    """env -S turns `\\t` or `\\n` outside single quotes into that character, kept
+    inside its word, and a shell the command starts splits there (#340)."""
+
+    def decode(part: re.Match[str]) -> str:
+        if part[0].startswith("'"):
+            return part[0]
+        if part[0].startswith('"'):
+            return re.sub(
+                r"\\(.)",
+                lambda escape: _ENV_CHARACTER_ESCAPES.get(escape[1], escape[0]),
+                part[0],
+                flags=re.DOTALL,
+            )
+        character = _ENV_CHARACTER_ESCAPES.get(part[0][1])
+        return part[0] if character is None else f'"{character}"'
+
+    return _ENV_ESCAPED_PART.sub(decode, text)
+
+
 def _scan_env_split_string(
     word: _Word,
     suffix: list[_Word],
@@ -2316,7 +2399,7 @@ def _scan_env_split_string(
     if "$" in word.text or "`" in word.text or "\\c" in word.text:
         raise ScanFailure("ENV_SPLIT_STRING")
     try:
-        candidate_text = word.text.replace("\\_", " ")
+        candidate_text = _decode_env_escapes(word.text).replace("\\_", " ")
         parser = _Parser(candidate_text, budget)
         nested = parser.parse(depth + 1)
         if any(
@@ -3685,6 +3768,7 @@ class _HintFrame:
     phase: str = "EXEC"
     quote: str | None = None
     chars: list[str] = field(default_factory=list)
+    name_ends: list[int] = field(default_factory=list)
     started: bool = False
     quoted: bool = False
     dynamic: bool = False
@@ -3712,6 +3796,8 @@ class _HintFrame:
     # executable is known (#321): each as the joined reading keeps it, and as
     # read with the text of an expansion that names gh (#325).
     unknown_arguments: list[tuple[str, str]] | None = None
+    # That executable is `[`, which only looks unknown and is no eval (#340).
+    test_command: bool = False
     shell_script: str | None = None
     eval_arguments: list[str] | None = None
     env_split_text: str | None = None
@@ -3737,6 +3823,7 @@ class _HintFrame:
 
     def reset_word(self) -> None:
         self.chars.clear()
+        self.name_ends.clear()
         self.started = False
         self.quoted = False
         self.dynamic = False
@@ -3897,6 +3984,7 @@ class _StreamingHint:
                         self._append(frame, piece)
                     self.index = end
                     return False
+                _note_name_end(frame.name_ends, len(frame.chars), self.command, self.index)
             self._append(frame, char)
             self.index += 1
             return False
@@ -4335,6 +4423,7 @@ class _StreamingHint:
             frame.shell_unknown = True
             if not (static and not frame.quoted and text in _ALIASABLE_PREFIXES):
                 frame.unknown_arguments = []
+                frame.test_command = static and text in _TEST_COMMANDS
         elif frame.unknown_arguments is not None and not prefix_assignment:
             # The parser's rule for an executable of unknown value (see
             # _may_run_arguments_as_code): a static argument with a blank or
@@ -4344,8 +4433,12 @@ class _StreamingHint:
             # executable may be eval. An argument with an expansion whose
             # text names gh is also read as its text, as the parser reads it,
             # while the first joined reading keeps it one unknown word (#325).
-            # One that glues gh to an option is refused unread (#340).
-            if len(frame.unknown_arguments) >= MAX_TOKENS or _glues_gh_to_an_option(text):
+            # One that may hold code in the program's own form is refused
+            # unread (#340).
+            named_text = _text_with_name_ends(frame.chars, frame.name_ends)
+            if len(frame.unknown_arguments) >= MAX_TOKENS or (
+                not frame.test_command and _may_hold_code_naming_gh(named_text or text)
+            ):
                 return True
             if unresolved and not _GH_WORD.search(text):
                 frame.unknown_arguments.append((_UNKNOWN_WORD, _UNKNOWN_WORD))
@@ -4832,7 +4925,7 @@ class _StreamingHint:
 
         unknown_arguments = frame.unknown_arguments
         frame.unknown_arguments = None
-        if unknown_arguments:
+        if unknown_arguments and not frame.test_command:
             kept = " ".join(pair[0] for pair in unknown_arguments)
             read = " ".join(pair[1] for pair in unknown_arguments)
             for joined in (kept,) if read == kept else (kept, read):
