@@ -3011,6 +3011,10 @@ def _literal_gh_option_states(value: str) -> tuple[int, int] | None:
 # is judged as its double-quoted form: only the number of words is settled, and
 # every rule for a quoted word of unknown value still applies.
 #
+# Only the arguments of a program that is known to run none of them are judged so.
+# The rules for quoted words miss some words that another program runs, as in
+# `"$E" '-Sgh ...'` (#340), so there an unquoted reference stays unsettled.
+#
 # The variable's own name, outside plain references, stands in the text only
 # once, at the assignment, and nothing is settled in a command that may change a
 # variable its text does not name.
@@ -3032,15 +3036,6 @@ _WORD_CHARACTERS = re.compile(r"[A-Za-z0-9_]+")
 _UNREAD_TEXT = re.compile(
     r"`|\S\\\n\S|\(\(|\$\[|[A-Za-z0-9_]\[|\$\{(?![A-Za-z_][A-Za-z0-9_]*\})"
 )
-# A settled word may name the program the next words go to, and the programs that
-# run a word as code, alone or after an option's letters as in `env '-Sgh ...'`,
-# cannot be listed. So nothing is settled in a command that may spell the PR
-# command: one with a word that holds gh and more than a path to it, or with `pr`
-# and `create` or `new` anywhere in its text.
-_QUOTING = re.compile(r"[\\'\"]")
-_GH_ENDING = re.compile(r"gh(?![A-Za-z0-9_])")
-_PR_ENDING = re.compile(r"pr(?![A-Za-z0-9_])")
-_CREATE_ENDING = re.compile(r"(?:create|new)(?![A-Za-z0-9_])")
 # `IFS`, and the variables bash sets itself or whose new value it evaluates.
 _SHELL_SET_VARIABLES = frozenset(
     {
@@ -3057,6 +3052,36 @@ _SHELL_SET_VARIABLES = frozenset(
         "UID",
     }
 )
+# Variables that choose the program a name runs, or name a program to start.
+_PROGRAM_VARIABLE = re.compile(
+    r"PATH|BROWSER|VISUAL|[A-Z_]*(?:PAGER|EDITOR)|(?:GIT|GH|LESS|MAN)[A-Z0-9_]*"
+)
+# Programs that run none of their arguments, whatever these are, and the forms of
+# git, gh and sed that do not: `git -c alias.x=!...`, `git fetch --upload-pack`,
+# `gh repo clone -- -u ...` and sed's `e` do.
+_RUN_NO_ARGUMENT = frozenset(
+    {
+        "basename", "cat", "cd", "chmod", "cksum", "cmp", "cp", "cut", "date",
+        "diff", "dirname", "du", "echo", "egrep", "fgrep", "file", "grep", "head",
+        "jq", "ln", "ls", "md5sum", "mkdir", "mv", "readlink", "realpath", "rm",
+        "rmdir", "sha1sum", "sha256sum", "stat", "tail", "tee", "touch", "tr",
+        "uniq", "wc",
+    }
+)
+_GIT_READS = frozenset(
+    {
+        "add", "blame", "cat-file", "check-ignore", "describe", "diff",
+        "for-each-ref", "log", "ls-files", "ls-tree", "merge-base", "rev-list",
+        "rev-parse", "show", "show-ref", "status",
+    }
+)
+_GH_READS = frozenset(
+    {
+        ("issue", "list"), ("issue", "view"), ("pr", "checks"), ("pr", "diff"),
+        ("pr", "list"), ("pr", "view"), ("run", "list"), ("run", "view"),
+    }
+)
+_SED_PRINTS = re.compile(r"(?:(?:[0-9]+|\$)(?:,(?:[0-9]+|\$))?p(?:;|$))+")
 # The builtins but `cd` and `echo`, and three reserved words. Many of them assign a
 # variable, or run code, that the text does not name.
 _UNREAD_COMMANDS = frozenset(
@@ -3109,8 +3134,7 @@ def _settle_literal_references(command: str, context: _Context) -> None:
     written = _names_written(command)
     if not _SHELL_SET_VARIABLES.isdisjoint(written) or _UNREAD_TEXT.search(command):
         return
-    text = _QUOTING.sub("", command)
-    if _PR_ENDING.search(text) and _CREATE_ENDING.search(text):
+    if any(_PROGRAM_VARIABLE.fullmatch(name) for name in written):
         return
     settled: list[_Word] = []
     if _collect_literal_references(command, context, {}, written, settled):
@@ -3140,24 +3164,25 @@ def _collect_literal_references(
         for child in children:
             if not _collect_literal_references(command, child, known, written, settled):
                 return False
-        if token.word is not None:
-            text = _QUOTING.sub("", command[token.start : token.end])
-            if _GH_ENDING.search(text) and _basename(text) != "gh":
-                return False
         if token.kind not in {"OP", "NESTED"}:
             segment.append(token)
             source = command[token.start : token.end]
             if token.word is not None and token.role == "NORMAL" and "$" in source:
                 text = _reference_text(source, known)
-                if text is not None:
-                    if text in _VALUE_TRAITS or _basename(text) == "gh":
-                        return False
-                    settled.append(token.word)
+                if text is not None and (text in _VALUE_TRAITS or _basename(text) == "gh"):
+                    return False
             continue
         if segment:
             ran = True
-            if _may_write_unnamed_variable(command, segment, known):
-                return False
+            for (program, _, name), *arguments in _simple_commands(command, segment, known):
+                if name is None or name in _UNREAD_COMMANDS:
+                    return False
+                if _runs_no_argument(program, [text for _, _, text in arguments]):
+                    settled += [
+                        word
+                        for word, source, text in arguments
+                        if "$" in source and text is not None
+                    ]
             first = segment[0].word
             in_block |= (
                 first is not None and not first.quoted and first.text in _ALIASABLE_PREFIXES
@@ -3204,10 +3229,12 @@ def _literal_assignments(
     return assigned
 
 
-def _may_write_unnamed_variable(
+def _simple_commands(
     command: str, segment: list[_Token], known: dict[str, str]
-) -> bool:
-    """Whether a command may assign a variable its text does not name."""
+) -> list[list[tuple[_Word, str, str | None]]]:
+    """The commands of a statement: the words of each, from its program on, with
+    their source and their text, or None for a word the gate cannot read."""
+    commands: list[list[tuple[_Word, str, str | None]]] = []
     name: str | None = None
     for token in segment:
         word = token.word
@@ -3220,11 +3247,36 @@ def _may_write_unnamed_variable(
             text = _reference_text(source, known)
         if text in _COMMAND_INTRODUCERS and (name is None or name in _BEFORE_INTRODUCERS):
             name = None
-        elif name is None and not _is_assignment(word):
-            if text is None or text in _UNREAD_COMMANDS:
-                return True
-            name = text
-    return False
+        elif name is not None:
+            commands[-1].append((word, source, text))
+        elif not _is_assignment(word):
+            commands.append([(word, source, text)])
+            name = text or ""
+    return commands
+
+
+def _runs_no_argument(program: _Word, arguments: list[str | None]) -> bool:
+    """Whether a program, named literally, is known to run none of these."""
+    if program.dynamic or program.shell_expansion:
+        return False
+    directory, _, name = program.text.rpartition("/")
+    if directory not in {"", "/bin", "/usr/bin"}:
+        return False
+    if name == "git":
+        while arguments[:1] in (["-C"], ["--no-pager"]):
+            arguments = arguments[2 if arguments[0] == "-C" else 1 :]
+        return bool(arguments) and arguments[0] in _GIT_READS
+    if name == "gh":
+        return tuple(arguments[:2]) in _GH_READS
+    if name == "sed":
+        # An option may stand after the operands, and may carry a script.
+        return (
+            arguments[:1] == ["-n"]
+            and len(arguments) > 1
+            and _SED_PRINTS.fullmatch(arguments[1] or "") is not None
+            and all(text is not None and text[:1] != "-" for text in arguments[2:])
+        )
+    return name in _RUN_NO_ARGUMENT
 
 
 def _summary_step(word: _Word, after: int) -> int:
