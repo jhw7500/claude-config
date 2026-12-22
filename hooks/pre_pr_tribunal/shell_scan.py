@@ -1647,6 +1647,19 @@ _PR_CREATION_WORDS = (
 _QUOTES = str.maketrans("", "", "\\'\"")
 _STARTS_WITH_GH = re.compile(r"\s*(?:--\s+)?(?:[^\s;&|]*/)?gh\s")
 _ENDS_IN_GH = re.compile(r"(?<![A-Za-z0-9_])gh\Z")
+# Another command whose name ends in gh, such as deploy-gh. Only plain names
+# count: make drops a `-` before gh, `s-`, `qw-` and `%x-` open a string in sed,
+# perl and ruby, and `${x-gh` is a default.
+_NAME_ENDING_IN_GH = re.compile(r"(?:\A|/)[a-z]{3,}(?:-[a-z]{3,})*-gh\Z")
+# gh prints and creates nothing after one of these. With a `;` joined to it, it is
+# the same flag to a shell and an unknown one, an error, to gh.
+_GH_PRINTS = re.compile(r"(?:--version|--help|-h)(?:\Z|[;&|)])")
+# What stands between the strings of a list, as in 'gh', ['pr', '$x'], and after a
+# key. A comma that is not between two quotes is text or stands before a keyword.
+_LIST_SEPARATOR = re.compile(
+    r"(?<=['\"])[\s)\]}]*,(?=[\s(\[{\\]*['\"])[\s(\[{]*"
+)
+_AFTER_KEY = re.compile(r"(?<=['\"])\s*:")
 # An escape that a program may decode to a blank or a line break.
 _ESCAPE = re.compile(
     r"\\(?:x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,4}|[A-Za-z_])"
@@ -1664,10 +1677,12 @@ def _has_unknown_gh_command(text: str) -> bool:
     place = ""
     option = ""
     for word in text.split():
-        if _ENDS_IN_GH.search(word):
+        if _ENDS_IN_GH.search(word) and not _NAME_ENDING_IN_GH.search(word):
             place, option = "pr", ""
         elif not place:
             continue
+        elif not option and _GH_PRINTS.match(word):
+            place = ""
         elif word.startswith("-"):
             option = word
         elif option in {"-R", "--repo"}:
@@ -1688,10 +1703,14 @@ def _may_hold_code_naming_gh(text: str) -> bool:
 
     ``text`` is a word's named_text, so an expansion's name never counts as gh.
     Programs drop quotes and backslashes from such code or decode the escapes in
-    it, so both readings are searched. What follows a glued gh is not read: each
-    program splits it its own way, and part of it may be unknown."""
+    it, so both readings are searched, and again with the strings of a list as
+    words. What follows a glued gh is not read: each program splits it its own
+    way, and part of it may be unknown."""
     text = _UNKNOWN_VALUE.sub("$", text)
     readings = {text, _ESCAPE.sub(" ", text)}
+    readings |= {
+        _AFTER_KEY.sub(" : ", _LIST_SEPARATOR.sub(" ", reading)) for reading in readings
+    }
     for reading in readings:
         reading = reading.translate(_QUOTES)
         if _GLUED_GH.search(reading) or _has_unknown_gh_command(reading):
@@ -3204,7 +3223,8 @@ _SHELL_SET_VARIABLES = frozenset(
 )
 # Variables that choose the program a name runs, or name a program to start.
 _PROGRAM_VARIABLE = re.compile(
-    r"PATH|BROWSER|VISUAL|[A-Z_]*(?:PAGER|EDITOR)|(?:GIT|GH|LESS|MAN)[A-Z0-9_]*"
+    r"PATH|BROWSER|VISUAL|[A-Z_]*(?:PAGER|EDITOR)|(?:GIT|GH)(?:_[A-Z0-9_]*)?"
+    r"|LESS(?!ON)[A-Z0-9_]*|MAN(?!AGE|DATORY|IFEST|UAL)[A-Z0-9_]*"
 )
 # Programs that run none of their arguments, whatever these are, and the forms of
 # git, gh and sed that do not: `git -c alias.x=!...`, `git fetch --upload-pack`,

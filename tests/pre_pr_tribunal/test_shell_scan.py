@@ -3064,6 +3064,162 @@ def test_issue_340_an_unknown_value_elsewhere_after_gh_stays_no_match(command):
     assert result.kind is ScanKind.NO_MATCH, result
 
 
+# gh prints its version or help and creates no PR, whatever follows the flag.
+@pytest.mark.parametrize("flag", ["--version", "--help", "-h"])
+@pytest.mark.parametrize("after", ["; echo '$X'", "\necho '$X'", " '$X'", " | grep '$X'"])
+def test_issue_340_gh_that_prints_its_version_or_help_stays_no_match(flag, after):
+    for code in (f"gh {flag}{after}", f"cd /x && /usr/bin/gh pr {flag}{after}"):
+        result = scan_pr_create(f'"$S" host "{code}"', expected_base="master")
+        assert result.kind is ScanKind.NO_MATCH, (code, result)
+
+
+# The same flags when gh still reads on: as an option's value, with a value of
+# their own, or before another gh. A `;` may be part of a word: env does not
+# split there.
+@pytest.mark.parametrize(
+    "code",
+    [
+        "gh pr -t --help '$X'",
+        "gh pr --title --version '$X'",
+        "gh -R -h pr '$X'",
+        "gh --help=false pr '$X'",
+        "gh --help$Y pr '$X'",
+        "gh --help;$Y pr '$X'",
+        "gh --version; gh pr '$X'",
+        "gh --help;gh pr '$X'",
+        "gh pr --body a; $X",
+        "gh pr --title=a; $X",
+        "gh pr --body 'a;b' $X",
+        "gh pr -t 'a': '$X'",
+    ],
+)
+def test_issue_340_gh_that_reads_on_after_a_flag_or_semicolon_is_refused(code, tmp_path):
+    command = f'"$E" -S "{code}"'
+    for text in (command, command + "\necho x)"):
+        result = scan_pr_create(text, expected_base="master")
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (text, result)
+    assert evaluate_gate(tmp_path, command).block
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "deploy-gh '$X'",
+        "/opt/bin/deploy-gh '$X'",
+        "cd /x; run-the-gh pr '$X'",
+        "deploy-gh --env '$X'",
+    ],
+)
+def test_issue_340_another_command_named_like_gh_stays_no_match(code):
+    for text in (f'"$S" host "{code}"', f'"$S" host "{code}"\necho x)'):
+        result = scan_pr_create(text, expected_base="master")
+        assert result.kind is ScanKind.NO_MATCH, (text, result)
+
+
+# A `-` before gh that belongs to no name: make drops it, perl, ruby and sed take
+# it as a delimiter, and a shell reads the default of an unset variable after it.
+@pytest.mark.parametrize(
+    "code",
+    [
+        "x:;-gh pr $X",
+        "-gh pr $X",
+        "exec qw-gh pr $X-",
+        "%x-gh pr $X-",
+        "s-foo-gh pr $X-e",
+        "1s-foo-gh pr $X-e",
+        "100s-foo-gh $X",
+        "/f/s-foo-gh $X",
+        "/f/IMs-foo-gh $X",
+        "\\${deploy-gh pr $X}",
+        "$Y-gh pr $X",
+        "gh pr -t deploy-gh $X",
+    ],
+)
+def test_issue_340_a_dash_before_gh_that_is_no_name_is_refused(code, tmp_path):
+    command = f'"$E" -e "{code}"'
+    for text in (command, command + "\necho x)"):
+        result = scan_pr_create(text, expected_base="master")
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (text, result)
+    assert evaluate_gate(tmp_path, command).block
+
+
+# A program may take gh's words as the strings of a list.
+@pytest.mark.parametrize(
+    "code",
+    [
+        "exec 'gh','pr','$X'",
+        "exec 'gh', 'pr', '$X'",
+        "exec 'gh','$X','create'",
+        "exec 'gh','$X'",
+        "exec '/usr/bin/gh','-R','o/r','pr','$X'",
+        'exec \\"gh\\",\\"pr\\",\\"$X\\"',
+        "subprocess.run(['gh', 'pr', '$X'])",
+        "os.execvp('gh', ('gh', 'pr', '$X'))",
+        "spawnSync('gh', ['pr', '$X'])",
+        "run(['gh'\n, 'pr'\n, '$X'])",
+        "run({'argv': ['gh', 'pr', '$X']})",
+    ],
+)
+def test_issue_340_an_unknown_value_in_a_list_after_gh_is_refused(code, tmp_path):
+    command = f'"$P" -e "{code}"'
+    for text in (command, command + "\necho x)"):
+        for base in (None, "master"):
+            result = scan_pr_create(text, expected_base=base)
+            assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, text, result)
+    assert evaluate_gate(tmp_path, command).block
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "run(['gh', 'pr', 'view', '$X'])",
+        "run(['gh', 'api', '$X'])",
+        "run(['gh', '--version'], '$X')",
+        "print('gh', 'is', '$X')",
+        "tool(name='gh', value='$X')",
+        "with 'tool':'gh','name':'$X'",
+        "with 'tool': 'gh', 'name' : '$X'",
+        "with 'tool' => 'gh', 'name' => '$X'",
+        "it uses git, gh, '$X'",
+        "see /x/gh/pr/'$X'",
+    ],
+)
+def test_issue_340_a_list_that_creates_no_pr_stays_no_match(code):
+    for text in (f'"$P" -c "{code}"', f'"$P" -c "{code}"\necho x)'):
+        result = scan_pr_create(text, expected_base="master")
+        assert result.kind is ScanKind.NO_MATCH, (text, result)
+
+
+# Names that only begin like a variable that chooses a program.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "B=/x/build; cat $B/MANIFEST.in",
+        "B=/x/build; grep -n GITHUB_TOKEN $B/ci.yml",
+        "B=/x/build; grep -n GITLAB_REPO $B/ci.yml",
+        "B=/x/build; grep -n GHCR_USER $B/ci.yml",
+        "B=/x/build; cat $B/LESSONS.md",
+        "B=/x/build; grep -n MANAGED_BY $B/x",
+        "B=/x/build; cat $B/MANUAL.md",
+        "B=/x/build; grep -n MANDATORY $B/x",
+    ],
+)
+def test_issue_340_a_name_that_only_begins_like_a_program_variable_stays_no_match(command):
+    result = scan_pr_create(command, expected_base="master")
+    assert result.kind is ScanKind.NO_MATCH, result
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["GIT_PAGER", "GIT_SSH_COMMAND", "GIT_CONFIG_COUNT", "GH_PAGER", "GH_CONFIG_DIR"]
+    + ["LESS", "LESSOPEN", "LESSEDIT", "MANOPT", "MANPAGER", "MANPATH", "MANROFFOPT"]
+    + ["MAN_KEEP_STDERR", "PATH", "PAGER", "EDITOR"],
+)
+def test_issue_340_a_program_variable_still_settles_no_reference(name):
+    result = scan_pr_create(f"B=/x/build; grep -n {name} $B/x", expected_base="master")
+    assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, result
+
+
 # The same rule in the hint, which judges a command the parser cannot read.
 @pytest.mark.parametrize(
     "command",
