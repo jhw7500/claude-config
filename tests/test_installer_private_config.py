@@ -264,7 +264,28 @@ def test_install_sets_omc_skip_hooks_only_when_absent(home: Path) -> None:
     result = run_install(home)
     assert result.returncode == 0, result.stderr
     data = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
-    assert data["env"]["OMC_SKIP_HOOKS"] == "pre-tool-use,post-tool-use"
+    assert data["env"]["OMC_SKIP_HOOKS"] == "pre-tool-use,post-tool-use,context-guard-stop"
+
+
+def test_fresh_install_does_not_block_auto_compaction(home: Path, tmp_path: Path) -> None:
+    result = run_install(home)
+    assert result.returncode == 0, result.stderr
+    data = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    commands = [h["command"] for g in data["hooks"]["PreCompact"] for h in g["hooks"]]
+    assert len(commands) == 1
+    project = tmp_path / "project"                          # HANDOFF 파일이 없는 저장소
+    project.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("HANDOFF_", "CLAUDE_"))}
+
+    hook = subprocess.run(
+        ["/bin/bash", "-c", commands[0]], input='{"trigger":"auto"}',
+        env={**env, **data["env"], "HOME": str(home), "CLAUDE_PROJECT_DIR": str(project)},
+        text=True, capture_output=True, check=False,
+    )
+
+    assert hook.returncode == 0, hook.stderr
+    assert "No HANDOFF.md" in hook.stdout                   # 훅이 실제로 판정했다
+    assert '"decision"' not in hook.stdout
 
 
 def test_installed_stop_command_checks_korean_without_duplicate_hooks(home: Path) -> None:
@@ -662,3 +683,4 @@ def test_empty_omc_skip_hooks_is_documented_and_kept_by_install(home: Path) -> N
         body = readme.read_text(encoding="utf-8")
         assert '`"OMC_SKIP_HOOKS": ""`' in body
         assert "ultragoal deny" in body and "<remember>" in body
+        assert "`pre-tool-use,post-tool-use,context-guard-stop`" in body

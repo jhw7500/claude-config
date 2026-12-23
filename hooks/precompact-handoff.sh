@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# PreCompact hook: blocks auto/manual compaction if no recent handoff file
-# exists. Looks for `HANDOFF.md` (legacy default) AND any session-scoped
+# PreCompact hook: checks for a recent handoff file before compaction. Looks
+# for `HANDOFF.md` (legacy default) AND any session-scoped
 # `HANDOFF.<session>.md` at the project root, and uses the freshest mtime.
-# If everything is stale or missing, prompts Claude to run /handoff (or
-# /handoff <session>) so state is preserved before context is summarized.
+# If everything is stale or missing, tells the compaction summary what to keep.
+# Compaction is blocked only when HANDOFF_GATE asks for it.
 
 set -u
 
@@ -58,24 +58,26 @@ else
   fi
 fi
 
-# Hook stdin carries {"trigger":"manual"|"auto", ...}. Default behavior splits by it:
-#   auto   → block (the reason goes to Claude, which writes /handoff itself — no user friction,
-#            and protection matters most right before an automatic context squeeze)
-#   manual → warn-only (the user asked for /compact; do not bounce their own command)
-# Overrides: HANDOFF_GATE=block (always block) / HANDOFF_GATE=warn (never block).
+# HANDOFF_GATE (hook stdin carries {"trigger":"manual"|"auto", ...}):
+#   warn  → default. Never block.
+#   auto  → block automatic compaction, let /compact through.
+#   block → always block.
+# Blocking is not the default because Claude Code skips a blocked automatic compaction
+# and the conversation goes on uncompacted (issue #353).
 TRIGGER=$(jq -r '.trigger // "manual"' 2>/dev/null || echo manual)
 
 if [ "$needs_handoff" -eq 1 ]; then
-  mode="${HANDOFF_GATE:-auto}"
+  mode="${HANDOFF_GATE:-warn}"
   if [ "$mode" = "auto" ]; then
     if [ "$TRIGGER" = "auto" ]; then mode=block; else mode=warn; fi
   fi
   if [ "$mode" = "block" ]; then
     # JSON output → Claude Code blocks compaction and surfaces the reason.
-    printf '{"decision":"block","reason":"%s Run the /handoff slash command (or /handoff <session> for a named session) to update the handoff file so the next AI tool (Codex, Cursor, or a fresh session) can continue this work. After /handoff completes, the compaction will proceed."}\n' "$reason"
+    printf '{"decision":"block","reason":"%s Run the /handoff slash command (or /handoff <session> for a named session) to update the handoff file so the next AI tool (Codex, Cursor, or a fresh session) can continue this work. This compaction is skipped, so once the file is updated, run /compact or leave it to a later automatic compaction."}\n' "$reason"
   else
-    # Warn-only — surface the reminder but let compaction proceed.
-    printf '%s Consider running /handoff to preserve session state before compaction. (Set HANDOFF_GATE=block to restore the blocking gate.)\n' "$reason"
+    # Claude Code uses this stdout as instructions for the compaction summary, so it
+    # says what the summary must hold rather than asking for a command.
+    printf '%s In the summary, keep the current goal, the decisions made, open PR and issue numbers, and the next step.\n' "$reason"
   fi
 fi
 
