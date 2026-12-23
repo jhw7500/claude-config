@@ -3102,6 +3102,10 @@ def test_issue_340_an_unknown_value_elsewhere_after_gh_stays_no_match(command):
         "'gh pr ' + '$X'",
         "'gh ' . 'pr ' . '$X'",
         "gh pr ^\n '$X'",
+        # A line continuation inside an option leaves its dash alone in a word.
+        "gh pr -\\\\\nt 'a b' '$X'",
+        "gh pr --\\\\\ntitle 'a b' '$X'",
+        "gh -\\\\\nt 'a b' '$P' create",
         # With $R empty, -R takes o/r as its value.
         "gh -R'$R' o/r pr '$X'",
         "gh pr -R'$R' o/r '$X'",

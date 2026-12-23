@@ -1658,7 +1658,7 @@ _GLUED_REPO = re.compile(
     r"(?:-R=|--repo=)" + _REPO.pattern + r"""|-R(\\*['"]|)[A-Za-z0-9_./:-]+\2"""
 )
 # What makes a word more than symbols, which join two lines or strings: `\\`, `''`, `+`.
-_NOT_SYMBOLS = re.compile(r"[\w$]")
+_NOT_SYMBOLS = re.compile(r"[\w$-]")
 # What stands between the strings of a list, as in 'gh', ['pr', '$x'], and after a
 # key. A comma that is not between two quotes is text or stands before a keyword.
 _LIST_SEPARATOR = re.compile(
