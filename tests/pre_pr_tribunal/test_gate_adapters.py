@@ -993,7 +993,6 @@ def test_eval_candidate_cannot_bypass_state_preflight(tmp_path: Path):
 @pytest.mark.parametrize(
     "command",
     (
-        "g$'\\x68' p$'\\x72' c$'\\x72'eate --base master",
         "bash -c $'g\\x68 pr create --base master'",
         'bash -c "gh pr create --base master $DYNAMIC"',
         "env -S 'gh pr create --base master'",
@@ -1070,7 +1069,7 @@ def test_scanner_exception_denies_with_bounded_reason(
 ):
     canary = "private-scanner-exception-canary"
     raw = json.dumps(
-        payload(tmp_path, "printf notes", camel=runtime == "codex", tool=tool)
+        payload(tmp_path, "gh --version", camel=runtime == "codex", tool=tool)
     ).encode()
 
     class Stdin:

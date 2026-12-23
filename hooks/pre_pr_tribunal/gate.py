@@ -371,11 +371,25 @@ def _split_cd_prefix(command: str) -> tuple[str, str] | None:
     return target, remainder
 
 
+# The gate prevents mistakes; it is not a boundary against a command that hides
+# what it runs. So it judges only a command whose text shows a PR creation, and
+# a scan refusal cannot stop one that shows none (issue #312).
+_PR_CREATION_NAME = re.compile(r"gh|\bpr\b.{0,200}?\b(?:create|new)\b")
+
+
+def _names_pr_creation(command: str) -> bool:
+    # A backslash-newline pair joins the text around it, so it goes first.
+    text = re.sub(r"\\\n|[\"'\\]", "", command).replace("\n", " ").lower()
+    return _PR_CREATION_NAME.search(text) is not None
+
+
 def evaluate_gate(
     cwd: Path, command: str, *, runtime: str | None = None
 ) -> GateDecision:
     """Return a bounded decision without executing the candidate command."""
 
+    if not _names_pr_creation(command):
+        return _decision(False, GateCode.NOT_PR_CREATE)
     try:
         scan = scan_pr_create(command)
     except Exception:
