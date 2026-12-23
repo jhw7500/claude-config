@@ -1654,6 +1654,8 @@ _ENDS_IN_GH = re.compile(r"(?<![A-Za-z0-9_])gh\Z")
 # substitution or default value in it holds a blank.
 _REPO = re.compile(r"""(\\*['"]|)(?:[A-Za-z0-9_./:$-]|\$\{[A-Za-z0-9_]+\})+\1""")
 _GLUED_REPO = re.compile(r"(?:-R=?|--repo=)" + _REPO.pattern)
+# What makes a word more than symbols, which join two lines or strings: `\\`, `''`, `+`.
+_NOT_SYMBOLS = re.compile(r"[\w$-]")
 # What stands between the strings of a list, as in 'gh', ['pr', '$x'], and after a
 # key. A comma that is not between two quotes is text or stands before a keyword.
 _LIST_SEPARATOR = re.compile(
@@ -1676,17 +1678,17 @@ def _may_reach_pr_creation(text: str) -> bool:
     or `new`, each as it stands or as an unknown value, `$`. Every program reads
     quotes its own way, so where the value of an option ends is unknown, and any
     such word after the option counts. Only -R and --repo with a plain value are
-    skipped (#345)."""
+    skipped, and words of symbols alone, which gh may never see (#345)."""
     raw = text.split()
     words = [word.translate(_QUOTES) for word in raw]
     unknown = max((i for i, word in enumerate(words) if "$" in word), default=0)
     create = max((i for i, word in enumerate(words) if word in _CREATE), default=0)
     pr = max((i for i, word in enumerate(words[:create]) if word == "pr"), default=0)
-    # Where each word's run of -R and --repo options ends, read from the back so
-    # that every option is read once however many gh words stand before it.
+    # Where the run of skipped words at each word ends, read from the back so that
+    # every word is read once however many gh words stand before it.
     after = list(range(len(raw) + 1))
     for index in range(len(raw) - 1, -1, -1):
-        after[index] = after[index + _repo_option_size(raw[index : index + 2])]
+        after[index] = after[index + _skipped_size(raw[index : index + 2])]
     for start, word in enumerate(words):
         if not _ENDS_IN_GH.search(word):
             continue
@@ -1702,10 +1704,10 @@ def _may_reach_pr_creation(text: str) -> bool:
     return False
 
 
-def _repo_option_size(words: list[str]) -> int:
-    """How many words a -R or --repo option takes at the start of ``words``, or 0
-    when there is none or its value may hold a blank."""
-    if _GLUED_REPO.fullmatch(words[0]):
+def _skipped_size(words: list[str]) -> int:
+    """How many words at the start of ``words`` take no place of `pr` or `create`: a
+    word of symbols, or a -R or --repo option whose value holds no blank."""
+    if not _NOT_SYMBOLS.search(words[0]) or _GLUED_REPO.fullmatch(words[0]):
         return 1
     if len(words) > 1 and words[0] in {"-R", "--repo"} and _REPO.fullmatch(words[1]):
         return 2
