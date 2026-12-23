@@ -70,6 +70,7 @@ def test_code_the_text_does_not_show_is_out_of_scope(tmp_path: Path, command: st
         pytest.param("$a$b p\"r\" cre'a'te", id="pr-create-quoted"),
         pytest.param("$a$b \\pr cr\\eate", id="pr-create-escaped"),
         pytest.param("$a$b pr \\\n  create --base master", id="pr-create-two-lines"),
+        pytest.param('A=("$a" pr\n  create); "${A[@]}"', id="pr-create-array-lines"),
     ),
 )
 def test_command_that_names_a_pr_creation_is_still_refused(
@@ -78,3 +79,11 @@ def test_command_that_names_a_pr_creation_is_still_refused(
     decision = evaluate_gate(tmp_path, command)
 
     assert (decision.block, decision.code) == (True, GateCode.COMMAND_AMBIGUOUS)
+
+
+def test_words_joined_over_line_continuations_are_still_judged(tmp_path: Path):
+    # Bash drops each backslash-newline pair, so this runs `gh pr create`.
+    command = "g\\\nh p\\\nr cre\\\nate --base master"
+    assert scan_pr_create(command).kind is ScanKind.PR_CREATE
+
+    assert evaluate_gate(tmp_path, command).block

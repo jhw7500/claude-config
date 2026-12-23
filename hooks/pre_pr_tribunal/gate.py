@@ -378,7 +378,8 @@ _PR_CREATION_NAME = re.compile(r"gh|\bpr\b.{0,200}?\b(?:create|new)\b")
 
 
 def _names_pr_creation(command: str) -> bool:
-    text = re.sub(r"[\"'\\]", "", command).replace("\n", " ").lower()
+    # A backslash-newline pair joins the text around it, so it goes first.
+    text = re.sub(r"\\\n|[\"'\\]", "", command).replace("\n", " ").lower()
     return _PR_CREATION_NAME.search(text) is not None
 
 

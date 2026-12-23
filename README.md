@@ -79,9 +79,9 @@ review 상태는 현재 저장소의 ignored `.review/`에만 남고 HOME이나 
 `PATH=/usr/bin:/bin /usr/bin/gh pr create --base <verdict-base>` shell command가 통과한다. Base는 literal로 명시해야
 하며 verdict는 symbolic branch 이름까지 저장한다. Repo/head override, 선행·후행 command,
 command substitution, redirection, shell expansion, 동적 shell/env 또는 Git target 환경을 섞은
-형태는 `COMMAND_AMBIGUOUS`로 차단된다. 이 검사는 PR 생성이 글자로 보이는 명령에만 적용한다. 따옴표와
-역슬래시를 빼고 줄바꿈을 공백으로 읽었을 때 대소문자와 관계없이 `gh`가 있거나, 단어 `pr` 뒤 200자 안에
-단어 `create`나 `new`가 있는 명령이다. 그 밖의 명령은 통과한다. GNU `env -S`의 option cluster/long-option 축약과
+형태는 `COMMAND_AMBIGUOUS`로 차단된다. 이 검사는 PR 생성이 글자로 보이는 명령에만 적용한다. 따옴표,
+역슬래시, 줄 이음(줄 끝 역슬래시와 줄바꿈)을 빼고 나머지 줄바꿈을 공백으로 읽었을 때 대소문자와 관계없이 `gh`가 있거나, 단어 `pr` 뒤
+200자 안에 단어 `create`나 `new`가 있는 명령이다. 그 밖의 명령은 통과한다. GNU `env -S`의 option cluster/long-option 축약과
 split operand 뒤 argv, shell `-c` 앞의 operand option, `pr`과 `create` 사이의 `gh` global
 option도 같은 candidate 경계에서 검사한다. 실행 위치의 정적 quote/escape 제거 이름은 실제
 argv 이름으로 인식하며, GNU split-string의 `\c` 종료 문법, official `gh pr new` alias와

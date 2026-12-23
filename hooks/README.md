@@ -110,9 +110,10 @@ PASS·INCONCLUSIVE·미검증 증거·quota/실행 실패·무결성 오류·상
 않으며 이미 시작한 reviewer와 증거는 안전하게 보존한다.
 
 설치기는 Claude의 `Bash` matcher와 Codex의 matcherless `PreToolUse` group, 양쪽의
-`UserPromptSubmit` 안내 group을 한 transaction으로 추가한다. 따옴표·역슬래시를 빼고 줄바꿈을 공백으로
-읽었을 때 `gh`도, 단어 `pr` 뒤 200자 안의 단어 `create`·`new`도 없는 command는 판정하지 않는다(대소문자
-무시). 관련 없는 command와 current
+`UserPromptSubmit` 안내 group을 한 transaction으로 추가한다. 따옴표·역슬래시·줄 이음을 빼고 나머지
+줄바꿈을 공백으로 읽었을 때 `gh`도, 단어 `pr` 뒤 200자 안의 단어 `create`·`new`도 없는 command는 판정하지
+않는다(대소문자 무시). 이 gate는 실수를 막기 위한 것이라 `bash < file`처럼 실행할 내용이 보이지 않거나 이름을
+변수나 ANSI-C 표기로 모두 숨긴 command는 막지 않는다. 관련 없는 command와 current
 pass verdict에 결합된 direct PR command에는 adapter가 아무
 decision도 출력하지 않는다. direct 후보가 모호하거나 현재 verdict가 없거나 안전하지 않으면
 `[PRE-PR-TRIBUNAL:<CODE>]` reason이 포함된 deny를 출력한다. Scanner가 계산한 모호성
@@ -123,7 +124,7 @@ decision도 출력하지 않는다. direct 후보가 모호하거나 현재 verd
 Pass 경로의 canonical command는 `PATH=/usr/bin:/bin /usr/bin/gh pr create --base <verdict-base>` 한 개다. Literal base가
 verdict와 정확히 같아야 하며 `GH_REPO`/repo/head override, 다른 command segment, command
 substitution, redirection, shell/glob expansion, cwd-changing `env`, output-writing `time`, shell
-`-c`, ANSI-C 또는 `env -S`로 만든 대체 argv는 통과하지 않는다. 여기에는 GNU `env`의
+`-c`, ANSI-C 또는 `env -S`로 만든 대체 argv는 위 판정 대상이면 통과하지 않는다. 여기에는 GNU `env`의
 short-option cluster, unambiguous long-option 축약, split operand 뒤 argv, shell `-c` 앞의
 operand option, `pr`과 `create` 사이의 `gh` global option이 포함된다. 실행 위치에서 quote나
 backslash가 제거되어 `gh`가 되는 이름도 후보이며, GNU split-string `\c` 종료 문법은
