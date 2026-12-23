@@ -148,6 +148,14 @@ def nested_exchange(controller, name, text):
     return [request, result(request, json.dumps({"task_name": sender})), answer]
 
 
+def nested_start(controller):
+    # A nested controller's own session record, and the event that ends its copy of the parent's history.
+    spawn_meta = {"agent_path": controller, "depth": 1, "parent_thread_id": OTHER_THREAD}
+    meta = session_meta(source={"subagent": {"thread_spawn": spawn_meta}})
+    meta["payload"].update(agent_path=controller, parent_thread_id=OTHER_THREAD)
+    return meta, {"type": "event_msg", "payload": {"type": "thread_settings_applied", "thread_id": THREAD}}
+
+
 @pytest.mark.parametrize("case,success", [
     ("bare", True), ("absolute", True), ("followup", True),
     ("sibling", False), ("same-leaf-elsewhere", False), ("other-controller", False),
@@ -156,10 +164,7 @@ def nested_exchange(controller, name, text):
 def test_nested_controller_selects_its_own_direct_child(tmp_path, case, success):
     controller = "/root/transition313"
     sender = f"{controller}/{AGENT}"
-    spawn_meta = {"agent_path": controller, "depth": 1, "parent_thread_id": OTHER_THREAD}
-    meta = session_meta(source={"subagent": {"thread_spawn": spawn_meta}})
-    meta["payload"].update(agent_path=controller, parent_thread_id=OTHER_THREAD)
-    start = {"type": "event_msg", "payload": {"type": "thread_settings_applied", "thread_id": THREAD}}
+    meta, start = nested_start(controller)
     inherited = nested_exchange(controller, AGENT, "parent history")
     exchange = nested_exchange(controller, AGENT, TERMINAL)
     agent = AGENT
@@ -186,6 +191,43 @@ def test_nested_controller_selects_its_own_direct_child(tmp_path, case, success)
         assert output.read_bytes() == TERMINAL.encode()
     else:
         assert response.returncode != 0
+        assert not output.exists()
+
+
+@pytest.mark.parametrize("namespace", [None, "mcp__other"], ids=["missing", "other"])
+@pytest.mark.parametrize("case, expected", [
+    ("only request", "answer"),
+    ("follow-up answered", "answer"),
+    ("follow-up unanswered", "RESPONSE_PENDING"),
+    ("respawn unanswered", "RESPONSE_PENDING"),
+    ("follow-up not accepted", "RESPONSE_INVALID"),
+    ("follow-up by agent id", "RESPONSE_INVALID"),
+])
+def test_nested_controller_counts_a_request_whatever_its_namespace(tmp_path, case, expected, namespace):
+    controller = "/root/transition313"
+    sender = f"{controller}/{AGENT}"
+    meta, start = nested_start(controller)
+    first = nested_exchange(controller, AGENT, "first")
+    last = nested_exchange(controller, AGENT, TERMINAL)
+    earlier, latest = {
+        "only request": ([], last),
+        "follow-up answered": (first, [*follow_up(sender), last[-1]]),
+        "follow-up unanswered": (first, follow_up(sender)),
+        "respawn unanswered": (first, last[:-1]),
+        "follow-up not accepted": (first, follow_up(sender, output="unknown tool")),
+        "follow-up by agent id": (first, follow_up(AGENT_ID)),
+    }[case]
+    request = latest[0]["payload"]
+    del request["namespace"]
+    if namespace is not None:
+        request["namespace"] = namespace
+
+    response, output = extract(tmp_path, [start, *earlier, *latest], head=[meta])
+
+    if expected == "answer":
+        assert response.returncode == 0 and output.read_bytes() == TERMINAL.encode()
+    else:
+        assert response.returncode != 0 and expected.encode() in response.stderr
         assert not output.exists()
 
 
