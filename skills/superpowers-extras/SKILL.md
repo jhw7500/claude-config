@@ -253,6 +253,20 @@ it does not by itself identify which state the defect needs.
 
 ### Adds to GREEN — minimal code
 
+**A new rule built on an existing helper inherits that helper's bias.** When a
+new detection or refusal rule calls an existing helper as its predicate, first
+say whether the helper is precise or deliberately conservative: a fallback
+built to over-approximate when the full parser fails is the second kind. For a
+conservative helper, replay real inputs (a corpus, a command history) through
+the old and the new code before committing, and count the verdicts that
+changed. Every targeted test passed for one such rule, while a replay of 61k
+real commands showed 300 harmless commands newly refused; switching to the
+full parser's judgement still left 200, and only anchoring the rule to the
+design note's own wording ("refuse only when a candidate exists") brought it
+to 5. When a new flag keys on an existing condition variable, list what that
+condition already covers first: one broad `unresolved` condition also covered
+reserved words.
+
 **Editing a conditional chain is a structural change, not a text change.**
 After splicing a new branch into an `if / else if / else` chain, diff the *set
 of conditions* before and after: every original predicate must still be present,
@@ -287,6 +301,14 @@ validation, a decorator) rejects the invalid value first: that layer turns a
 fail-open add-on into one that stops the main operation. If a contract says to
 always pass the argument while another passage says the value can be missing,
 that combination is a third-state test case.
+
+**An ordering assertion needs a fixture in which the candidate orders
+disagree.** When a test asserts an order by key K with tie-break T, build the
+fixture so that K order, T order and input order each give a different
+sequence. A fixture whose most frequent item was also first by value kept a
+"sorted by count, ties by value" test green under a mutant that sorted by
+value alone; listing the mutants before running them found it, and moving the
+most frequent item last by value killed that mutant.
 
 **A fake carries only your belief about the real tool.** Code that depends on
 the output shape of an external tool (a container engine's rendered config, a
@@ -802,6 +824,18 @@ API change all become indistinguishable from "no matches" once stderr goes to
 prints "armed" is not a loop that works — "armed" is produced by whichever
 statements *did* succeed.
 
+**Arm the loop against the current state, inside the script.** Before the loop
+starts, run the watcher's parse once against the state as it is now and abort
+unless it prints a valid state. Inside the loop, count parse failures apart
+from "not yet" and end with `QUERY BROKEN` after a few consecutive failures;
+never fold them into the branch that keeps waiting. Keep the parser in its own
+script file rather than inline `-c` code with nested quoting. One watcher's
+inline Python put a backslash inside an f-string expression, a syntax error on
+Python 3.10, and discarded stderr: every poll printed EMPTY, the loop read
+EMPTY as "keep waiting", and it was still waiting 19 minutes in, although the
+watched round had ended within about 15 and the loop would have run to its
+90-minute cap.
+
 **A detection filter is part of the instrument.** An anchored pattern
 (`grep -E '^FAIL'`) over a merged `2>&1` stream is unreliable: stdout and
 stderr are buffered differently, so a failure marker can land mid-line after a
@@ -1306,6 +1340,26 @@ under load alone or when two runs overlap.
 
 ## superpowers:requesting-code-review
 
+### Adds to How to Request — a reviewer that runs bypass candidates
+
+When a reviewer or critic must confirm by execution that a gate, scanner or
+blocker misses a candidate input, telling it to use a harmless payload is not a
+control. Twice a probing agent ran the real `gh pr create`: once from a heredoc
+inside a script file, which the hook guarding the session cannot see, and once
+after a hook refused the command that would have created its fake `gh`, so the
+real one ran. Each time only a missing repository or missing arguments kept a
+PR from being created. Put three things in such a prompt:
+
+- Never execute the dangerous command itself. Prove the mechanism with a
+  harmless stand-in such as `echo` or `printf`, and keep probes that name the
+  dangerous command to static scanning.
+- Run every execution with a prepared shim directory first on `PATH`, holding
+  a fake for each dangerous command (`gh`, `git push`, `curl` to a remote), in
+  an empty working directory outside any repository.
+- Before running anything that relies on a stub, assert that the stub exists
+  and that the name resolves to it (`type -P <name>` prints the shim's path): a
+  setup step that a hook refused leaves the real tool in place.
+
 ### Adds to How to Request — enumerate the prose's mechanism claims
 
 Reviewers verify what they are asked to verify. When a diff adds documentation
@@ -1557,6 +1611,25 @@ blocking defect means one of the four kinds that enter the fix loop above.
   whole defect class for a non-blocking finding. Trigger ① is unaffected.
 
 Say so in the brief.
+
+### Adds to "1. Dispatch the implementer" and to the plugin's resuming reference — survive a host restart
+
+A host reboot ends a background implementer without a completion record and
+wipes per-session scratch space. In one run nothing of the task survived — no
+commit, no report, no downloads — because the agent kept its notes and
+downloads only in the scratchpad, which also held a tool the controller had
+installed there for the test suites.
+
+- In the implementer brief: write the report file early and append to it as
+  you go, move each verified external download to its final location in the
+  repository as soon as it is verified, and never keep task state only in a
+  temporary or scratch directory.
+- After an unexplained stop, before anything else: check the boot time
+  (`uptime -s`) and the repository state, re-provision any scratch-installed
+  tool from a saved fetch script that verifies its hash, then resume the same
+  agent with a short note of what survived, where the runtime can continue it,
+  rather than dispatching a fresh one. Resuming kept that agent's earlier
+  findings.
 
 ### Adds — the plan header does not mandate the full loop
 
