@@ -305,10 +305,12 @@ that combination is a third-state test case.
 **An ordering assertion needs a fixture in which the candidate orders
 disagree.** When a test asserts an order by key K with tie-break T, build the
 fixture so that K order, T order and input order each give a different
-sequence. A fixture whose most frequent item was also first by value kept a
-"sorted by count, ties by value" test green under a mutant that sorted by
-value alone; listing the mutants before running them found it, and moving the
-most frequent item last by value killed that mutant.
+sequence, and include at least two items with equal K whose T order differs
+from their input order: without such a tie, dropping or reversing the tie-break
+changes nothing. A fixture whose most frequent item was also first by value
+kept a "sorted by count, ties by value" test green under a mutant that sorted
+by value alone; listing the mutants before running them found it, and moving
+the most frequent item last by value killed that mutant.
 
 **A fake carries only your belief about the real tool.** Code that depends on
 the output shape of an external tool (a container engine's rendered config, a
@@ -1354,11 +1356,17 @@ PR from being created. Put three things in such a prompt:
   harmless stand-in such as `echo` or `printf`, and keep probes that name the
   dangerous command to static scanning.
 - Run every execution with a prepared shim directory first on `PATH`, holding
-  a fake for each dangerous command (`gh`, `git push`, `curl` to a remote), in
-  an empty working directory outside any repository.
-- Before running anything that relies on a stub, assert that the stub exists
-  and that the name resolves to it (`type -P <name>` prints the shim's path): a
-  setup step that a hook refused leaves the real tool in place.
+  a fake for each dangerous program (`gh`, `curl`, a `git` that refuses
+  `push`), in an empty working directory outside any repository. A shim catches
+  only a bare name looked up on `PATH`. Never execute a candidate that names
+  the program by path, changes `PATH`, or reaches it through a function or an
+  alias: judge it by static scanning, or run it only where the real tool, its
+  credentials or the network is missing.
+- Before running anything that relies on a stub, assert in that same shell that
+  the stub is what the name runs: `type -t <name>` prints `file` and
+  `type -P <name>` prints the shim's path. `type -P` alone also prints it when a
+  function or an alias of that name would run instead. A setup step that a hook
+  refused leaves the real tool in place.
 
 ### Adds to How to Request — enumerate the prose's mechanism claims
 
@@ -1624,12 +1632,14 @@ installed there for the test suites.
   you go, move each verified external download to its final location in the
   repository as soon as it is verified, and never keep task state only in a
   temporary or scratch directory.
+- When the controller installs a tool into scratch space, it saves the script
+  that fetches the tool and verifies its hash outside scratch space at the same
+  time.
 - After an unexplained stop, before anything else: check the boot time
   (`uptime -s`) and the repository state, re-provision any scratch-installed
-  tool from a saved fetch script that verifies its hash, then resume the same
-  agent with a short note of what survived, where the runtime can continue it,
-  rather than dispatching a fresh one. Resuming kept that agent's earlier
-  findings.
+  tool from that saved script, then resume the same agent with a short note of
+  what survived, where the runtime can continue it, rather than dispatching a
+  fresh one. Resuming kept that agent's earlier findings.
 
 ### Adds — the plan header does not mandate the full loop
 
