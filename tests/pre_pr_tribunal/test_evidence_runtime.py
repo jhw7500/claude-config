@@ -72,6 +72,58 @@ def test_overflow_drains_both_streams_and_preserves_exit(git_repo):
     assert 'receipt_sha256' not in result
 
 
+def test_ready_output_is_drained_without_a_process_scan_per_read(tmp_path, monkeypatch):
+    """A pipe may hold only 4 KiB, so one read per /proc scan starves a large output."""
+    from pre_pr_tribunal import evidence_process
+    reads_at_track, reads = [], []
+    track, read = evidence_process._track, os.read
+    def counted_track(root, handles):
+        reads_at_track.append(len(reads))
+        track(root, handles)
+    def short_read(fd, size):
+        if size != 65536:
+            return read(fd, size)
+        reads.append(fd)
+        return read(fd, 16)
+    monkeypatch.setattr(evidence_process, '_track', counted_track)
+    monkeypatch.setattr(evidence_process.os, 'read', short_read)
+    # One write of 4096 bytes is atomic: all of it is ready as soon as any of it is.
+    result = evidence_process.run_owned(
+        ['python3', '-I', '-S', '-c', "import os; os.write(1, b'x' * 4096); raise SystemExit(9)"],
+        cwd=tmp_path, env={'PATH': '/usr/bin:/bin'}, timeout_seconds=30, limit=4096)
+    assert result['stdout'] == b'x' * 4096
+    assert result['exit_code'] == 9
+    assert not result['overflow']
+    assert len(reads) >= 256
+    # One read per scan would make 255 of them.
+    assert sum(0 < count < 256 for count in reads_at_track) < 64
+
+
+def test_timeout_scans_for_descendants_right_before_it_kills(tmp_path, monkeypatch):
+    from pre_pr_tribunal import evidence_process
+    import time
+    events = []
+    track, kill = evidence_process._track, evidence_process._kill
+    def timed_track(root, handles):
+        events.append(('track', time.monotonic()))
+        track(root, handles)
+    def timed_kill(handles):
+        events.append(('kill', time.monotonic()))
+        return kill(handles)
+    monkeypatch.setattr(evidence_process, '_track', timed_track)
+    monkeypatch.setattr(evidence_process, '_kill', timed_kill)
+    monkeypatch.setattr(evidence_process, '_TRACK_INTERVAL_SECONDS', 5, raising=False)
+    called = time.monotonic()
+    result = evidence_process.run_owned(
+        ['python3', '-I', '-S', '-c', "import os\nwhile True: os.write(1, b'x')"],
+        cwd=tmp_path, env={'PATH': '/usr/bin:/bin'}, timeout_seconds=.5, limit=100)
+    assert result['timed_out']
+    names = [name for name, _ in events]
+    before_kill = events[names.index('kill') - 1]
+    assert before_kill[0] == 'track'
+    assert before_kill[1] >= called + .5
+
+
 def test_post_snapshot_drift_has_no_receipt(git_repo):
     result = capture(git_repo, "open('tracked.txt','w').write('changed')")
     assert result['exit_code'] == 0
@@ -759,34 +811,67 @@ def test_tracking_dead_root_does_not_scan_reused_pid(monkeypatch):
         os.close(fd)
 
 
-def test_live_descendant_cleanup_is_not_ordinary_completion(git_repo):
-    code = ("import subprocess,time; subprocess.Popen(['python3','-I','-S','-c',"
-            "'import time; time.sleep(60)'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);time.sleep(.2)")
-    result = capture(git_repo, code)
+WAIT_FOR = "import os,time; [time.sleep(.005) for _ in iter(lambda: os.path.exists({!r}), True)]"
+
+
+@pytest.fixture
+def owned_child(tmp_path, monkeypatch):
+    """A path that appears once run_owned owns a descendant, and that descendant's pidfd.
+
+    A root that waits for the path cannot exit unseen, however slow the host is."""
+    from pre_pr_tribunal import evidence_process
+    path, fds, track = tmp_path / 'owned', [], evidence_process._track
+    def observed_track(root, handles):
+        track(root, handles)
+        if len(handles) > 1 and not fds:
+            child, = set(handles) - {root}
+            fds.append(os.dup(handles[child]))
+            path.touch()
+    monkeypatch.setattr(evidence_process, '_track', observed_track)
+    yield path, fds
+    for fd in fds:
+        os.close(fd)
+
+
+def test_live_descendant_cleanup_is_not_ordinary_completion(git_repo, owned_child):
+    code = ("import subprocess; subprocess.Popen(['python3','-I','-S','-c',"
+            "'import time; time.sleep(60)'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); "
+            + WAIT_FOR.format(str(owned_child[0])))
+    result = capture(git_repo, code, timeout_seconds=30)
     assert result['exit_code'] == 0
     assert result['reason_code'] == 'EVIDENCE_PROCESS_INTERVENTION'
     assert 'receipt_sha256' not in result
 
 
-def test_generic_descendant_cannot_use_sandbox_settle_to_escape(tmp_path):
+def test_generic_descendant_cannot_use_sandbox_settle_to_escape(tmp_path, monkeypatch, owned_child):
     from pre_pr_tribunal import evidence_process
-    import time
-    marker = tmp_path / 'escaped-pid'
+    import select
+    owned, child_fds = owned_child
+    settling, marker = tmp_path / 'settling', tmp_path / 'escaped-pid'
+    settle = evidence_process._settle_descendants
+    def observed_settle(root, handles):
+        settling.touch()
+        return settle(root, handles)
+    monkeypatch.setattr(evidence_process, '_settle_descendants', observed_settle)
+    # A settle, if one is granted, lasts until the child has used it.
+    monkeypatch.setattr(evidence_process, '_DESCENDANT_SETTLE_SECONDS', 30)
     grandchild = 'import time;time.sleep(60)'
-    child = ("import subprocess,time;time.sleep(.12);"
+    child = (WAIT_FOR.format(str(settling)) + ";import subprocess;"
              f"p=subprocess.Popen(['python3','-I','-S','-c',{grandchild!r}],"
              "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True);"
-             f"open({str(marker)!r},'w').write(str(p.pid));time.sleep(.01)")
-    code = ("import subprocess,time;"
-            f"subprocess.Popen(['python3','-I','-S','-c',{child!r}],"
-            "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);time.sleep(.1)")
+             f"open({str(marker)!r},'w').write(str(p.pid))")
+    code = (f"import subprocess;subprocess.Popen(['python3','-I','-S','-c',{child!r}],"
+            "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);"
+            + WAIT_FOR.format(str(owned)))
     result = evidence_process.run_owned(
         ['python3', '-I', '-S', '-c', code], cwd=tmp_path,
-        env={'PATH': '/usr/bin:/bin'}, timeout_seconds=1, limit=100)
+        env={'PATH': '/usr/bin:/bin'}, timeout_seconds=30, limit=100)
     assert result['exit_code'] == 0
     assert result['intervention']
     assert not result['cleanup_failed']
-    time.sleep(.15)
+    poll = select.poll()
+    poll.register(child_fds[0], select.POLLIN)
+    assert poll.poll(10000)
     assert not marker.exists()
 
 
