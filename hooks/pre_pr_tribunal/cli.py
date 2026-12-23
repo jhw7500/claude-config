@@ -1100,8 +1100,6 @@ def _codex_reply(transcript: Path, thread_id: str, agent: str) -> bytes:
             if record.get("type") != "response_item" or not isinstance(payload, dict):
                 continue
             if payload.get("type") == "function_call" and payload.get("name") in ("spawn_agent", "followup_task"):
-                if controller != "/root" and payload.get("namespace") != "collaboration":
-                    continue
                 encoded = payload.get("arguments")
                 try:
                     arguments = json.loads(encoded) if isinstance(encoded, str) else None
