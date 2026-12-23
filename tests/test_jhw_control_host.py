@@ -4751,7 +4751,7 @@ def _readme_inline_code_spans(markdown: str) -> list[str]:
 
 V7_PRODUCER_ROLLOUT = (
     "`jhw-notion 설치기 v5·v6·v7 호환 배포 → claude-config launcher v7 배포 → clean-shell\n"
-    "--contract/preflight → 별도 승인 후 실제 Project 등록 → meta-cts-wlan LPDDR4 #1 재개`"
+    "--contract/preflight → 별도 승인 후 실제 Project 등록`"
 )
 V7_CONTRACT_JSON = {
     "commands": V7_COMMANDS,

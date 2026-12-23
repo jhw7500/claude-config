@@ -340,7 +340,7 @@ credential, 파일 credential fallback은 제공하지 않습니다.
 수용하고, 각 버전의 필수 command 삭제, 임의 command 추가, version과 commands 교차 조합,
 최상위 필드 추가를 각각 거부해야 합니다.
 배포 순서는 `jhw-notion 설치기 v5·v6·v7 호환 배포 → claude-config launcher v7 배포 → clean-shell
---contract/preflight → 별도 승인 후 실제 Project 등록 → meta-cts-wlan LPDDR4 #1 재개`입니다. 운영
+--contract/preflight → 별도 승인 후 실제 Project 등록`입니다. 운영
 배포와 실제 Project 등록은 각각 별도 승인 단계입니다.
 #68 stability gate는 `canonical owner 확인 → 필요 시 1회 interactive unlock → clean contract/preflight
 → tmux clean preflight → consumer 전환` 순서로 위 rollout 사이에 적용합니다. credential migration은
