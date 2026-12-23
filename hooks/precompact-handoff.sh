@@ -73,7 +73,7 @@ if [ "$needs_handoff" -eq 1 ]; then
   fi
   if [ "$mode" = "block" ]; then
     # JSON output → Claude Code blocks compaction and surfaces the reason.
-    printf '{"decision":"block","reason":"%s Run the /handoff slash command (or /handoff <session> for a named session) to update the handoff file so the next AI tool (Codex, Cursor, or a fresh session) can continue this work. After /handoff completes, the compaction will proceed."}\n' "$reason"
+    printf '{"decision":"block","reason":"%s Run the /handoff slash command (or /handoff <session> for a named session) to update the handoff file so the next AI tool (Codex, Cursor, or a fresh session) can continue this work. This compaction is skipped, so once the file is updated, run /compact or leave it to a later automatic compaction."}\n' "$reason"
   else
     # Claude Code uses this stdout as instructions for the compaction summary, so it
     # says what the summary must hold rather than asking for a command.

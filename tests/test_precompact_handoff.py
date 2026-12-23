@@ -45,7 +45,12 @@ def test_auto_compaction_passes_unless_the_gate_is_chosen(
 
 @pytest.mark.parametrize("trigger, gate", [("auto", "auto"), ("auto", "block"), ("manual", "block")])
 def test_a_chosen_gate_still_blocks(tmp_path: Path, trigger: str, gate: str) -> None:
-    assert json.loads(run_hook(tmp_path, trigger, gate))["decision"] == "block"
+    reply = json.loads(run_hook(tmp_path, trigger, gate))
+
+    assert reply["decision"] == "block"
+    # 막힌 압축은 이어지지 않으므로 다시 시도하는 방법을 알린다.
+    assert "will proceed" not in reply["reason"]
+    assert "/compact" in reply["reason"]
 
 
 @pytest.mark.parametrize("gate", [None, "auto"])
