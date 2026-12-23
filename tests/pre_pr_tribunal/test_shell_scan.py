@@ -3064,6 +3064,107 @@ def test_issue_340_an_unknown_value_elsewhere_after_gh_stays_no_match(command):
     assert result.kind is ScanKind.NO_MATCH, result
 
 
+# Issue #345: where the value of an option ends is unknown once a program reads the
+# code its own way, so the value may hide the place of `pr` or `create`.
+@pytest.mark.parametrize("before", ['-S "', '-o "ProxyCommand=', 'host "cd /x; '])
+@pytest.mark.parametrize(
+    "code",
+    [
+        # A value of several words, one that looks like an option, and one that is
+        # `pr` itself.
+        "gh pr -t 'a b' '$X'",
+        "gh -R 'a b' pr '$X'",
+        "gh pr -b -R '$X'",
+        "gh -t pr pr '$X'",
+        "gh -t 'a b' '$P' create",
+        "gh pr -t 'a b' -b 'c d' '$X'",
+        "gh pr -d --title 'a b' '$X'",
+        "gh pr -t a\\\\ b '$X'",
+        "gh -t 'gh issue' pr '$X'",
+        "'gh', 'pr', '-t', 'a b', '$X'",
+        # The value of -R is one word, unless a substitution holds a blank.
+        "gh -R '$(echo o/r)' pr '$X'",
+        "gh -R \\\"\\$(echo o/r)\\\" pr '$X'",
+        "gh -R \\\"\\${R:-o/r }\\\" pr '$X'",
+        "gh -R -R pr -t 'a b' '$X'",
+    ],
+)
+def test_issue_345_an_unknown_value_behind_an_option_of_gh_is_refused(
+    before, code, tmp_path
+):
+    command = f'"$E" {before}{code}"'
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+    assert evaluate_gate(tmp_path, command).block
+
+
+# eval and ssh join their arguments, so gh need not start the first one.
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        "\"cd /; gh\" \"pr '$X'\"",
+        "\"cd /x && /usr/bin/gh\" \"pr '$X'\"",
+        "\"cd /x; gh pr\" \"-t 'a b' '$X'\"",
+        '"cd /x; gh" "$X"',
+        "\"cd /x\ngh\" \"'$P' '$X'\"",
+        "host gh \"pr '$X'\"",
+        "host gh \"'$P' create\"",
+        "host gh \"-t 'a b' pr\" \"'$X'\"",
+        "gh \"-t 'a b' pr '$X'\"",
+        # `pr create` may stand there as it is, with the unknown value elsewhere.
+        "gh \"pr create '$X'\"",
+        "gh \"pr -R=o/r create '$X'\"",
+        "gh \"pr --repo '$R' create\"",
+        "\"cd /; gh\" \"--repo '$R' pr new\"",
+        "\"cd /; gh\" \"-R '$R' pr -t 'a b' create\"",
+        "\"cd /; gh\" \"-R '$R' -t 'a b' pr create\"",
+    ],
+)
+def test_issue_345_a_gh_command_split_between_arguments_is_refused(arguments, tmp_path):
+    command = f'"$E" {arguments}'
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.AMBIGUOUS_CANDIDATE, (base, result)
+    assert evaluate_gate(tmp_path, command).block
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "\"$S\" host \"gh -R '$R' issue list\"",
+        "\"$S\" host \"gh -R '${R}' issue list --search 'a b' --jq '$Q'\"",
+        "\"$S\" host 'gh -R \"${R}\" issue list; echo \"$X\"'",
+        "\"$S\" host \"gh -Ro/r pr view '$N'\"",
+        "\"$S\" host \"gh --repo='$R' pr view '$N'\"",
+        "\"$S\" host \"gh -R o/r issue list; echo '$X'\"",
+        "\"$S\" host \"gh pr view -t 'a b' '$N'\"",
+        "\"$S\" host \"gh pr list --search 'a b' --json number\"",
+        "\"$S\" host \"gh pr -t 'a b' view 3\"",
+        '"$S" "cd /x; gh issue" view "$N"',
+        '"$S" gh pr list --search "$Q" --label new',
+        '"$S" gh pr view "$N" --json create',
+        # Only a word that a PR command needs makes this gh more than a word.
+        '"$S" install gh "$D" --quiet',
+        '"$S" --tool gh "--dir=$D"',
+    ],
+)
+def test_issue_345_reads_and_words_after_gh_stay_no_match(command):
+    for base in (None, "master"):
+        result = scan_pr_create(command, expected_base=base)
+        assert result.kind is ScanKind.NO_MATCH, (base, result)
+
+
+# Every gh here starts a run of -R options that reaches the end of the text, so
+# reading each run anew takes minutes near the size limit.
+def test_issue_345_a_long_run_of_repository_options_is_read_once():
+    command = f"\"$S\" host \"gh {'-R gh ' * 40000}view '$X'\""
+    started = time.perf_counter()
+    scan_pr_create(command, expected_base="master")
+    elapsed = time.perf_counter() - started
+    assert elapsed < 5.0, elapsed
+
+
 # No flag of gh and no `;` ends its command here, though gh prints and creates
 # nothing after --version. The flag may be the value of an option, also of one in
 # an earlier argument, and a `;` may be part of a word: env does not split there.
