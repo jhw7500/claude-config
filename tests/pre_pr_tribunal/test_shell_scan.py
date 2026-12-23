@@ -3102,6 +3102,15 @@ def test_issue_340_an_unknown_value_elsewhere_after_gh_stays_no_match(command):
         "'gh pr ' + '$X'",
         "'gh ' . 'pr ' . '$X'",
         "gh pr ^\n '$X'",
+        # With $R empty, -R takes o/r as its value.
+        "gh -R'$R' o/r pr '$X'",
+        "gh pr -R'$R' o/r '$X'",
+        "gh pr -R'$R' o/r -t 'a b' '$X'",
+        "gh pr -R\\\"\\$R\\\" o/r -t 'a b' '$X'",
+        # A word after an option may be its value, or one that gh never sees.
+        "gh pr -Ro/r 2>&1 '$X'",
+        "gh --repo=o/r 2>/dev/null pr '$X'",
+        "gh --repo='$R' 2>&1 '$P' create",
     ],
 )
 def test_issue_345_an_unknown_value_behind_an_option_of_gh_is_refused(
@@ -3140,6 +3149,8 @@ def test_issue_345_an_unknown_value_behind_an_option_of_gh_is_refused(
         "gh \"-R '' pr create '$X'\"",
         "gh \"-R o/r '' pr '' create '$X'\"",
         "gh pr + \"$X\"",
+        "gh \"-R'$R' o/r pr '$X'\"",
+        "gh \"pr --repo=o/r 2>&1 '$X'\"",
     ],
 )
 def test_issue_345_a_gh_command_split_between_arguments_is_refused(arguments, tmp_path):

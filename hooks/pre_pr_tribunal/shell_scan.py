@@ -1653,9 +1653,12 @@ _ENDS_IN_GH = re.compile(r"(?<![A-Za-z0-9_])gh\Z")
 # A repository that is one word in any program: a quote around it closes, and no
 # substitution or default value in it holds a blank.
 _REPO = re.compile(r"""(\\*['"]|)(?:[A-Za-z0-9_./:$-]|\$\{[A-Za-z0-9_]+\})+\1""")
-_GLUED_REPO = re.compile(r"(?:-R=?|--repo=)" + _REPO.pattern)
+# An empty value glued to -R makes it take the next word, so none with a `$` counts.
+_GLUED_REPO = re.compile(
+    r"(?:-R=|--repo=)" + _REPO.pattern + r"""|-R(\\*['"]|)[A-Za-z0-9_./:-]+\2"""
+)
 # What makes a word more than symbols, which join two lines or strings: `\\`, `''`, `+`.
-_NOT_SYMBOLS = re.compile(r"[\w$-]")
+_NOT_SYMBOLS = re.compile(r"[\w$]")
 # What stands between the strings of a list, as in 'gh', ['pr', '$x'], and after a
 # key. A comma that is not between two quotes is text or stands before a keyword.
 _LIST_SEPARATOR = re.compile(
@@ -1673,12 +1676,41 @@ _TEST_COMMANDS = frozenset({"[", "[["})
 _UNKNOWN_WORD = '"$__unknown"'
 
 
+def _has_unknown_gh_command(text: str) -> bool:
+    """Whether a gh in ``text`` has an unknown value, `$`, where it reads `pr` or
+    `create`: gh skips options first, and the word after one may be its value."""
+    place = ""
+    option = ""
+    for word in text.split():
+        if _ENDS_IN_GH.search(word):
+            place, option = "pr", ""
+        elif not place:
+            continue
+        elif word.startswith("-"):
+            option = word
+        elif option in {"-R", "--repo"}:
+            option = ""
+        elif "$" in word:
+            return True
+        elif word == place:
+            place, option = "create", ""
+        elif option:
+            option = ""
+        else:
+            place = ""
+    return False
+
+
 def _may_reach_pr_creation(text: str) -> bool:
     """Whether a gh in ``text``, which keeps its quotes, may read `pr` and `create`
     or `new`, each as it stands or as an unknown value, `$`. Every program reads
     quotes its own way, so where the value of an option ends is unknown, and any
     such word after the option counts. Only -R and --repo with a plain value are
-    skipped, and words of symbols alone, which gh may never see (#345)."""
+    skipped, and words of symbols alone, which gh may never see (#345). Other words
+    may hide the place too, such as `2>&1` after --repo=o/r, so this only adds to
+    what _has_unknown_gh_command() refuses."""
+    if _has_unknown_gh_command(text.translate(_QUOTES)):
+        return True
     raw = text.split()
     words = [word.translate(_QUOTES) for word in raw]
     unknown = max((i for i, word in enumerate(words) if "$" in word), default=0)
