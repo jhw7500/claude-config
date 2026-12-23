@@ -15,7 +15,7 @@
 
 `ssh_alias`는 Windows의 VS Code Remote SSH에서 사용하는 별칭 또는 `user@host` 대상이다. `smb_root`는 해당 공유의 루트에 대응하는 서버 디렉터리다. 편집 파일만 제공하는 서버는 `ssh_alias`만, 문서 공유만 제공하는 서버는 `smb_`로 시작하는 세 항목만 기록할 수 있다. Windows 탐색기나 VS Code에서 원본을 열어 확인한 값을 사용한다.
 
-Windows 수신기를 쓰는 호스트에는 설정에 정수형 `receiver_port`를 추가한다. 수신기의 기본 포트인 8765를 쓰더라도 값을 적는다. 값이 없으면 `--register`가 주소를 출력하지 않고 종료 코드 2로 끝나며, 답변에는 제목 링크만 표시한다. Windows 시작 바로가기의 `-ListenPort`와 값을 맞춘다. 시작 등록 스크립트에 `-ListenPort 8766`을 주면 기존 바로가기도 갱신된다.
+Windows 수신기를 쓰는 호스트에는 설정에 정수형 `receiver_port`를 추가한다. 수신기의 기본 포트인 8765를 쓰더라도 값을 적는다. 값이 없으면 `--register`가 주소를 출력하지 않고 종료 코드 2로 끝나므로, PDF·Word·PowerPoint는 제목 링크만 표시한다. 편집 파일의 `VS Code로 열기` 링크에는 이 값이 필요 없다. Windows 시작 바로가기의 `-ListenPort`와 값을 맞춘다. 시작 등록 스크립트에 `-ListenPort 8766`을 주면 기존 바로가기도 갱신된다.
 
 ## 답변에 표시하는 링크
 
