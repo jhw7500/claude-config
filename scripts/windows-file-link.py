@@ -38,10 +38,11 @@ def _mapping(config_path: Path, hostname: str) -> dict[str, str]:
     smb_fields = {"smb_root", "smb_host", "smb_share"}
     if not isinstance(mapping, dict) or not mapping or not set(mapping) <= allowed:
         raise LinkError(f"no valid mapping for host {hostname!r}")
-    port = mapping.get("receiver_port", 8765)
-    if type(port) is not int or not 1024 <= port <= 65535:
-        raise LinkError("receiver_port must be an integer between 1024 and 65535")
-    mapping = {**mapping, "receiver_port": str(port)}
+    if "receiver_port" in mapping:
+        port = mapping["receiver_port"]
+        if type(port) is not int or not 1024 <= port <= 65535:
+            raise LinkError("receiver_port must be an integer between 1024 and 65535")
+        mapping = {**mapping, "receiver_port": str(port)}
     if not all(isinstance(value, str) and value for value in mapping.values()):
         raise LinkError(f"mapping for host {hostname!r} has an empty field")
     has_any_smb_field = bool(smb_fields & set(mapping))
@@ -128,8 +129,9 @@ def _registered_id(directory: Path, record_data: Mapping[str, str | int]) -> str
     for path in directory.glob("*.json"):
         try:
             info = path.lstat()
+            # The receiver checks for links, and an interrupted registration leaves a second hard link.
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                    or stat.S_IMODE(info.st_mode) != 0o600):
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
                 continue
             record = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError, RecursionError):
@@ -142,6 +144,8 @@ def _registered_id(directory: Path, record_data: Mapping[str, str | int]) -> str
 
 
 def register_report(path: Path, mapping: dict[str, str], line: int, column: int) -> str:
+    if "receiver_port" not in mapping:
+        raise LinkError("receiver_port is not set, so no Windows receiver is confirmed for this host")
     suffix = path.suffix.lower()
     if suffix == ".md":
         if "ssh_alias" not in mapping:

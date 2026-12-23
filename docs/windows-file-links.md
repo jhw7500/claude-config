@@ -15,7 +15,7 @@
 
 `ssh_alias`는 Windows의 VS Code Remote SSH에서 사용하는 별칭 또는 `user@host` 대상이다. `smb_root`는 해당 공유의 루트에 대응하는 서버 디렉터리다. 편집 파일만 제공하는 서버는 `ssh_alias`만, 문서 공유만 제공하는 서버는 `smb_`로 시작하는 세 항목만 기록할 수 있다. Windows 탐색기나 VS Code에서 원본을 열어 확인한 값을 사용한다.
 
-설정에 정수형 `receiver_port`를 추가하면 해당 호스트의 Windows 링크 생성 포트를 변경할 수 있다. 기본값은 8765다. 답변에는 `receiver_port`를 적은 호스트에서만 로컬 HTTP 링크를 표시하므로, 수신기를 설치한 뒤에는 8765를 쓰더라도 값을 적는다. Windows 시작 바로가기의 `-ListenPort`와 값을 맞춘다. 시작 등록 스크립트에 `-ListenPort 8766`을 주면 기존 바로가기도 갱신된다.
+Windows 수신기를 쓰는 호스트에는 설정에 정수형 `receiver_port`를 추가한다. 수신기의 기본 포트인 8765를 쓰더라도 값을 적는다. 값이 없으면 `--register`가 주소를 출력하지 않고 종료 코드 2로 끝나므로, PDF·Word·PowerPoint는 제목 링크만 표시한다. 편집 파일의 `VS Code로 열기` 링크에는 이 값이 필요 없다. Windows 시작 바로가기의 `-ListenPort`와 값을 맞춘다. 시작 등록 스크립트에 `-ListenPort 8766`을 주면 기존 바로가기도 갱신된다.
 
 ## 답변에 표시하는 링크
 
@@ -35,9 +35,9 @@ SSH로 접속한 Claude Code는 터미널의 링크 지원을 감지하지 못�
 
 Markdown 보고서 한 개를 선택해 Windows PC의 VS Code Remote SSH로 여는 시험이다. 답변에는 기존 터미널용 제목 링크를 유지하고, 그 옆에 로컬 HTTP 주소를 대상으로 한 `Windows에서 열기` 링크를 둔다.
 
-1. 서버에서 `python3 ~/.claude/scripts/windows-file-link.py --register '/build/output/report.md' --line 12 --column 3`을 실행한다. 출력된 주소의 마지막 부분이 등록 ID다. 서버는 호스트와 파일 위치를 `~/.config/claude-config/windows-report-links/<ID>.json`에 저장한다.
+1. 서버 설정에 `"receiver_port": 8765`를 추가하고 `python3 ~/.claude/scripts/windows-file-link.py --register '/build/output/report.md' --line 12 --column 3`을 실행한다. 출력된 주소의 마지막 부분이 등록 ID다. 서버는 호스트와 파일 위치를 `~/.config/claude-config/windows-report-links/<ID>.json`에 저장한다.
 2. Windows PC에서 저장소의 `scripts/windows-report-link.ps1`과 해당 JSON 파일을 로컬 폴더로 복사한다. Windows PowerShell에서 아래 예시처럼 실행하고 창을 열어 둔다. VS Code와 Remote SSH가 해당 호스트에서 작동해야 한다.
-3. Windows Terminal에서 등록 시 출력된 링크를 Ctrl+클릭한다. 이 주소의 `127.0.0.1`은 링크를 클릭한 Windows PC다. VS Code에서 원격 호스트, 파일명과 커서 위치를 확인한다. 시험이 끝나면 실행 중인 PowerShell 창을 닫는다.
+3. Windows Terminal에서 등록 시 출력된 링크를 Ctrl+클릭한다. 이 주소의 `127.0.0.1`은 링크를 클릭한 Windows PC다. VS Code에서 원격 호스트, 파일명과 커서 위치를 확인한다. 시험이 끝나면 실행 중인 PowerShell 창을 닫는다. 수신기를 계속 쓰지 않으면 `receiver_port`도 지운다.
 
 ```powershell
 .\windows-report-link.ps1 -Record '.\<ID>.json'
@@ -150,8 +150,15 @@ Windows를 언급하지 않고 같은 PDF와 텍스트 파일을 안내해 달�
 
 Claude Code는 File links 절만 바꿔 시스템 프롬프트에 넣었다. Codex의 변경 후 지침은 프로젝트 `AGENTS.md`로 미리 본 결과다. 이 시험의 샌드박스에는 레코드 폴더 쓰기를 허용했다. 전역 설치 후의 새 세션은 아직 확인하지 않았다.
 
-리뷰 후 지침에 등록 오류 처리와 그 밖의 파일 기준을 추가하고 Excel 파일을 포함해 다시 요청했다. 레코드 폴더 쓰기를 허용하지 않은 `codex exec` 세션 두 개는 PDF 등록에 실패했고, 두 답변 모두 제목 링크 옆에 실패 사실을 밝혔다. Claude Code 세션 한 개는 PDF와 텍스트 파일에 두 링크를 표시했다. 세 답변 모두 Excel 파일에는 제목 링크만 두었다. Codex에서 새 문서의 Windows 링크를 만들려면 `~/.config/claude-config` 쓰기를 승인하거나 샌드박스의 `writable_roots`에 추가해야 한다.
+리뷰 후 지침에 등록 오류 처리와 그 밖의 파일 기준을 추가하고 Excel 파일을 포함해 다시 요청했다. 레코드 폴더 쓰기를 허용하지 않은 `codex exec` 세션 두 개는 PDF 등록에 실패했고, 두 답변 모두 제목 링크 옆에 실패 사실을 밝혔다. Claude Code 세션 한 개는 PDF와 텍스트 파일에 두 링크를 표시했다. 세 답변 모두 Excel 파일에는 제목 링크만 두었다. Codex에서 새 문서의 Windows 링크를 만들려면 등록 명령을 승인하거나 샌드박스의 `writable_roots`에 `~/.config/claude-config/windows-report-links`를 절대 경로로 추가한다. Codex CLI 0.179.0에서 이 폴더만 허용했을 때 새 PDF가 등록됐다. 상위 폴더 쓰기는 레코드 폴더를 처음 만들 때만 필요하며, 샌드박스 밖에서 한 번 등록하면 폴더가 만들어진다.
 
-사용자 화면에서 SSH로 접속한 Claude Code의 링크는 `이름 (주소)` 글자로 나왔다. 의사 터미널에서 환경별로 한 번씩 출력한 결과도 같았고, `FORCE_HYPERLINK=1`에서는 파일, `http://`, `vscode://` 링크가 모두 OSC 8로 나왔다. 사용자는 이 설정으로 다시 연 세션에서 Windows 링크가 Shift 없이 클릭으로 열렸다고 확인했다. 링크별 결과, 편집기 커서 위치, 터미널 이름과 버전은 기록하지 못했다.
+사용자 화면에서 SSH로 접속한 Claude Code의 링크는 `이름 (주소)` 글자로 나왔다. 의사 터미널에서 환경별로 한 번씩 출력한 결과도 같았고, `FORCE_HYPERLINK=1`에서는 파일, `http://`, `vscode://` 링크가 모두 OSC 8로 나왔다. 사용자는 이 설정으로 다시 연 세션에서 Windows 링크가 Shift 없이 클릭으로 열렸다고 확인했다. 이때는 링크별 결과를 기록하지 못했다.
+
+이후 사용자가 WezTerm에서 SSH로 접속해 `FORCE_HYPERLINK=1`을 설정한 Claude Code 2.1.355 세션의 링크를 형식별로 눌렀다. WezTerm 버전은 기록하지 않았고, Windows Terminal에서는 확인하지 않았다.
+
+| 링크 | 결과 |
+|---|---|
+| PDF의 `Windows에서 열기`(로컬 HTTP 주소) | 원본 PDF가 열렸다. |
+| 편집 파일의 `VS Code로 열기`(`vscode://` 주소) | VS Code가 열리고 커서가 지정한 142행에 있었다. |
 
 제목 링크는 의사 터미널에 마우스 입력을 보내 확인했다. Codex CLI 0.179.0에서는 한글·괄호 이름과 작업 폴더 밖 파일을 포함한 네 링크가 각 파일의 내용을 내장 뷰어에 표시했다. Claude Code 2.1.355에서는 `FORCE_HYPERLINK` 설정과 관계없이 파일 내용이 표시되지 않았다. Claude Code는 사용자 설정과 플러그인을 제외한 상태로 시험했다. 사용자가 Claude 모바일 앱(Android)에서 작업 폴더 안팎의 제목 링크 세 개를 눌렀을 때도 열리지 않았다.
