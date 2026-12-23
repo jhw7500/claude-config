@@ -246,7 +246,9 @@ child의 credential 제거, Registry 생성·재등록 상태 전이는 `jhw-con
 `project register`는 `--project`, `--title`, `--objective`, `--repo-id`, `--status`, `--priority`,
 `--health`, `--next-action`, `--last-reviewed` 아홉 flag를 모두 요구합니다. flag 순서는 자유이며
 `--repo-id`만 1개 이상 64개 이하로 반복할 수 있고 중복은 거부합니다. launcher는 형식과 bounded
-값을 검증하고 hidden preflight를 통과한 뒤 같은 argv를 trusted `jhw-control`에 전달합니다. 성공
+값을 검증하고 hidden preflight를 통과한 뒤 같은 argv를 trusted `jhw-control`에 전달합니다. 제목,
+목표, 다음 작업, 저장소 ID는 `portfolio status` 한 페이지에 JSON과 Markdown으로 두 번 실립니다. 두 번
+실린 크기가 4096 bytes를 넘으면 등록한 뒤 조회 전체가 실패할 수 있어 등록 전에 거부합니다. 성공
 출력은 요청과 일치하는 `project_id`, 공개 가능한 `project_item_id`, `source_node_id` 세 필드만
 반환합니다. 요청과 다른 Project ID, 누락·추가 응답 필드, credential이나 보호 경로가 섞인 출력은
 전체를 거부합니다.
@@ -343,7 +345,7 @@ credential, 파일 credential fallback은 제공하지 않습니다.
 --contract/preflight → 별도 승인 후 실제 Project 등록`입니다. 운영
 배포와 실제 Project 등록은 각각 별도 승인 단계입니다.
 #68 stability gate는 `canonical owner 확인 → 필요 시 1회 interactive unlock → clean contract/preflight
-→ tmux clean preflight → consumer 전환` 순서로 위 rollout 사이에 적용합니다. credential migration은
+→ tmux clean preflight → 실제 Project 등록` 순서로 위 rollout 사이에 적용합니다. credential migration은
 없으며 rollback도 이전 검증 launcher의 atomic 재설치와 같은 unlock/preflight 검증만 수행합니다.
 <!-- jhw-control-host-v7-operator-contract:end -->
 

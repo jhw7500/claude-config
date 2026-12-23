@@ -450,11 +450,12 @@ def test_project_register_accepts_approved_argument_boundaries(
         tuple("waiting" if value == "wait:deploy-launcher-v7" else value for value in PROJECT_REGISTER_REQUEST),
         tuple("active" if value == "proposed" else value for value in PROJECT_REGISTER_REQUEST),
         tuple("2026-02-30" if value == "2026-12-20" else value for value in PROJECT_REGISTER_REQUEST),
+        tuple("0000-01-01" if value == "2026-12-20" else value for value in PROJECT_REGISTER_REQUEST),
     ],
     ids=[
         "no-fields", "missing-field", "unknown-field", "duplicate-scalar", "duplicate-repo",
         "too-many-repos", "empty-title", "blank-title", "blank-objective", "invalid-project", "invalid-priority",
-        "invalid-next-action", "active-with-wait-action", "invalid-date",
+        "invalid-next-action", "active-with-wait-action", "invalid-date", "year-0000",
     ],
 )
 def test_project_register_rejects_unapproved_or_invalid_arguments_before_providers(
@@ -492,6 +493,58 @@ def test_project_register_title_matches_upstream_utf16_limit(
     argv = tuple(title if value == "Claude Config" else value for value in PROJECT_REGISTER_REQUEST)
 
     assert launcher._allowed_invocation(argv) is expected
+
+
+def _portfolio_page(argv: tuple[str, ...]) -> dict[str, object]:
+    """The first page jhw-notion prints for this Project beside 40 repositories."""
+    pairs = list(zip(argv[2::2], argv[3::2]))
+    field = dict(pairs)
+    repo_ids = [value for flag, value in pairs if flag == "--repo-id"]
+    row = [
+        field["--project"], field["--title"], field["--objective"], ", ".join(repo_ids), field["--status"],
+        field["--health"], field["--next-action"], field["--last-reviewed"], "STALE",
+    ]
+    repositories = [
+        {"repo_id": f"repo-project-control-{index:02}", "slug": f"jhw7500/project-control-{index:02}", "allow_public": False}
+        for index in range(40)
+    ]
+    lines = [
+        "# Portfolio", "", "Page: page-1 · Total: 99", "", "## P1", "",
+        "Project ID | Title | Objective | Repositories | Status | Health | Next Action | Last Reviewed | Warning",
+        "--- | --- | --- | --- | --- | --- | --- | --- | ---",
+        " | ".join(cell.replace("|", "\\|") for cell in row),
+        "", "## Repositories", "", "Repo ID | Slug | Public Opt-In", "--- | --- | ---",
+        *(f"{item['repo_id']} | {item['slug']} | no" for item in repositories), "", "Next Page: page-2", "",
+    ]
+    item = {
+        "project_item_id": "PVTI_lAHOABCDEF4A1234567zgABCDEF", "source_node_id": "DI_lAHOABCDEF4A1234567zgABCDEF",
+        "project_id": field["--project"], "title": field["--title"], "objective": field["--objective"],
+        "repo_ids": repo_ids, "stale": True,
+        "fields": {
+            "status": field["--status"], "priority": field["--priority"], "health": field["--health"],
+            "next_action": field["--next-action"], "last_reviewed": field["--last-reviewed"],
+        },
+    }
+    return {
+        "page_id": "page-1", "markdown": "\n".join(lines), "items": [item], "repositories": repositories,
+        "truncated": True, "total_items": 99, "next_page_id": "page-2",
+    }
+
+
+@pytest.mark.parametrize("letter", ["a", "가", "|", '"'], ids=["ascii", "korean", "pipe", "quote"])
+def test_largest_accepted_project_still_fits_one_portfolio_page(launcher: ModuleType, letter: str) -> None:
+    def request(length: int) -> tuple[str, ...]:
+        objective = "Maintain the secure launcher contract"
+        return tuple(letter * length if value == objective else value for value in PROJECT_REGISTER_REQUEST)
+
+    largest = max(length for length in range(1, 4097) if launcher._allowed_invocation(request(length)))
+    page = _portfolio_page(request(largest))
+    printed = json.dumps({"command": "portfolio status", "result": page}, ensure_ascii=False, separators=(",", ":")) + "\n"
+
+    # jhw-notion keeps 256 bytes of the shared cap for its journal warning.
+    assert len(printed.encode("utf-8")) <= launcher.MAX_CONTROL_OUTPUT_BYTES - 256
+    assert launcher._validate_portfolio_result(page)["total_items"] == 99
+    assert largest >= 600
 
 
 def test_reads_exact_literal_control_config(launcher: ModuleType, tmp_path: Path) -> None:

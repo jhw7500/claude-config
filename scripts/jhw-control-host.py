@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import base64
-import calendar
 import errno
 import grp
 import hmac
@@ -30,6 +29,7 @@ from urllib.parse import quote_from_bytes, quote_plus
 MAX_CONFIG_BYTES = 16 * 1024
 MAX_PROVIDER_OUTPUT_BYTES = 64 * 1024
 MAX_CONTROL_OUTPUT_BYTES = 12 * 1024
+MAX_PROJECT_REGISTER_PAGE_BYTES = 4096
 MAX_SECRET_BYTES = 16 * 1024
 MAX_SAFE_INTEGER = (1 << 53) - 1
 PROVIDER_TIMEOUT_SECONDS = 15.0
@@ -1338,6 +1338,12 @@ def _project_register_invocation(argv: Sequence[str]) -> bool:
         _bounded_zod_text(action, maximum=165)
     except LauncherError:
         return False
+    # portfolio status prints this text twice, as JSON and as Markdown cells, on one page capped at
+    # MAX_CONTROL_OUTPUT_BYTES beside the repository list. A Project that cannot fit breaks every page.
+    text = [fields["--title"], fields["--objective"], action, *repositories]
+    printed = json.dumps([*text, *(value.replace("|", "\\|") for value in text)], ensure_ascii=False)
+    if len(printed.encode("utf-8")) > MAX_PROJECT_REGISTER_PAGE_BYTES:
+        return False
     waiting = re.fullmatch(r"wait:[^\x00-\x1f\x7f]{1,160}", action) is not None
     if not waiting and not (action.startswith("task:") and TASK_ID_RE.fullmatch(action[5:])):
         return False
@@ -1346,8 +1352,11 @@ def _project_register_invocation(argv: Sequence[str]) -> bool:
     reviewed = fields["--last-reviewed"]
     if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", reviewed) is None:
         return False
-    year, month, day = map(int, reviewed.split("-"))
-    return 1 <= month <= 12 and 1 <= day <= calendar.monthrange(year, month)[1]
+    try:
+        datetime.strptime(reviewed, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
 
 
 def _board_invocation(argv: Sequence[str]) -> bool:
