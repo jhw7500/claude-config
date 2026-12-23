@@ -1643,10 +1643,22 @@ _PR_CREATION_WORDS = (
     re.compile(r"(?<![A-Za-z0-9_-])pr(?![A-Za-z0-9_-])"),
     re.compile(r"(?<![A-Za-z0-9_-])(?:create|new)(?![A-Za-z0-9_-])"),
 )
+_CREATE = frozenset({"create", "new"})
 # What a program drops when it reads code.
 _QUOTES = str.maketrans("", "", "\\'\"")
-_STARTS_WITH_GH = re.compile(r"\s*(?:--\s+)?(?:[^\s;&|]*/)?gh\s")
+_GH_COMMAND = re.compile(
+    r"(?:\A\s*(?:--\s+)?|[;&|({`\n][^\S\n]*)(?:[^\s;&|({`]*/)?gh\s"
+)
 _ENDS_IN_GH = re.compile(r"(?<![A-Za-z0-9_])gh\Z")
+# A repository that is one word in any program: a quote around it closes, and no
+# substitution or default value in it holds a blank.
+_REPO = re.compile(r"""(\\*['"]|)(?:[A-Za-z0-9_./:$-]|\$\{[A-Za-z0-9_]+\})+\1""")
+# An empty value glued to -R makes it take the next word, so none with a `$` counts.
+_GLUED_REPO = re.compile(
+    r"(?:-R=|--repo=)" + _REPO.pattern + r"""|-R(\\*['"]|)[A-Za-z0-9_./:-]+\2"""
+)
+# What makes a word more than symbols, which join two lines or strings: `\\`, `''`, `+`.
+_NOT_SYMBOLS = re.compile(r"[\w$-]")
 # What stands between the strings of a list, as in 'gh', ['pr', '$x'], and after a
 # key. A comma that is not between two quotes is text or stands before a keyword.
 _LIST_SEPARATOR = re.compile(
@@ -1689,6 +1701,62 @@ def _has_unknown_gh_command(text: str) -> bool:
     return False
 
 
+def _may_reach_pr_creation(text: str) -> bool:
+    """Whether a gh in ``text``, which keeps its quotes, may read `pr` and `create`
+    or `new`, each as it stands or as an unknown value, `$`. Every program reads
+    quotes its own way, so where the value of an option ends is unknown, and any
+    such word after the option counts. Only -R and --repo with a plain value are
+    skipped, and words of symbols alone, which gh may never see (#345). Other words
+    may hide the place too, such as `2>&1` after --repo=o/r, so this only adds to
+    what _has_unknown_gh_command() refuses."""
+    if _has_unknown_gh_command(text.translate(_QUOTES)):
+        return True
+    raw = text.split()
+    words = [word.translate(_QUOTES) for word in raw]
+    unknown = max((i for i, word in enumerate(words) if "$" in word), default=0)
+    create = max((i for i, word in enumerate(words) if word in _CREATE), default=0)
+    pr = max((i for i, word in enumerate(words[:create]) if word == "pr"), default=0)
+    # Where the run of skipped words at each word ends, read from the back so that
+    # every word is read once however many gh words stand before it.
+    after = list(range(len(raw) + 1))
+    for index in range(len(raw) - 1, -1, -1):
+        after[index] = after[index + _skipped_size(raw[index : index + 2])]
+    for start, word in enumerate(words):
+        if not _ENDS_IN_GH.search(word):
+            continue
+        index = after[start + 1]
+        if index <= max(unknown, pr) and words[index] == "pr":
+            index, last, role = after[index + 1], max(unknown, create), _CREATE
+        else:
+            last, role = max(unknown, pr), frozenset()
+        if index <= last and (
+            words[index].startswith("-") or "$" in words[index] or words[index] in role
+        ):
+            return True
+    return False
+
+
+def _skipped_size(words: list[str]) -> int:
+    """How many words at the start of ``words`` take no place of `pr` or `create`: a
+    word of symbols, or a -R or --repo option whose value holds no blank."""
+    if not _NOT_SYMBOLS.search(words[0]) or _GLUED_REPO.fullmatch(words[0]):
+        return 1
+    if len(words) > 1 and words[0] in {"-R", "--repo"} and _REPO.fullmatch(words[1]):
+        return 2
+    return 0
+
+
+def _may_run_gh(text: str) -> bool:
+    """Whether joined arguments, their quotes dropped, have a gh where a command
+    starts or before a word that a PR creation needs. In `which gh "$x"` the gh is
+    only a word."""
+    if _GH_COMMAND.search(text):
+        return True
+    gh, *roles = _PR_CREATION_WORDS
+    match = gh.search(text)
+    return match is not None and any(role.search(text, match.end()) for role in roles)
+
+
 def _may_hold_code_naming_gh(text: str) -> bool:
     """Whether an argument may give its program code that runs gh (#340).
 
@@ -1703,8 +1771,10 @@ def _may_hold_code_naming_gh(text: str) -> bool:
         _AFTER_KEY.sub(" : ", _LIST_SEPARATOR.sub(" ", reading)) for reading in readings
     }
     for reading in readings:
+        if _may_reach_pr_creation(reading):
+            return True
         reading = reading.translate(_QUOTES)
-        if _GLUED_GH.search(reading) or _has_unknown_gh_command(reading):
+        if _GLUED_GH.search(reading):
             return True
         end = 0
         for word in _PR_CREATION_WORDS:
@@ -1753,9 +1823,8 @@ def _may_run_arguments_as_code(
     if arguments and _could_be_eval(executable):
         # eval reads an unknown value after gh as any words, quoted or not.
         text = " ".join(word.named_text or word.text for word in arguments)
-        if _STARTS_WITH_GH.match(text) and _has_unknown_gh_command(
-            _UNKNOWN_VALUE.sub("$", text).translate(_QUOTES)
-        ):
+        text = _UNKNOWN_VALUE.sub("$", text)
+        if _may_run_gh(text.translate(_QUOTES)) and _may_reach_pr_creation(text):
             return True
         joined = [
             _Word(_UNKNOWN_WORD) if word.dynamic or word.shell_expansion else word
