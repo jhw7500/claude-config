@@ -79,7 +79,9 @@ review 상태는 현재 저장소의 ignored `.review/`에만 남고 HOME이나 
 `PATH=/usr/bin:/bin /usr/bin/gh pr create --base <verdict-base>` shell command가 통과한다. Base는 literal로 명시해야
 하며 verdict는 symbolic branch 이름까지 저장한다. Repo/head override, 선행·후행 command,
 command substitution, redirection, shell expansion, 동적 shell/env 또는 Git target 환경을 섞은
-형태는 `COMMAND_AMBIGUOUS`로 차단된다. GNU `env -S`의 option cluster/long-option 축약과
+형태는 `COMMAND_AMBIGUOUS`로 차단된다. 이 검사는 PR 생성이 글자로 보이는 명령에만 적용한다. 따옴표와
+역슬래시를 빼고 줄바꿈을 공백으로 읽었을 때 대소문자와 관계없이 `gh`가 있거나, 단어 `pr` 뒤 200자 안에
+단어 `create`나 `new`가 있는 명령이다. 그 밖의 명령은 통과한다. GNU `env -S`의 option cluster/long-option 축약과
 split operand 뒤 argv, shell `-c` 앞의 operand option, `pr`과 `create` 사이의 `gh` global
 option도 같은 candidate 경계에서 검사한다. 실행 위치의 정적 quote/escape 제거 이름은 실제
 argv 이름으로 인식하며, GNU split-string의 `\c` 종료 문법, official `gh pr new` alias와
@@ -98,7 +100,8 @@ loader override는 `COMMAND_AMBIGUOUS`로 차단된다. 인식 범위에는 Bash
 `[PRE-PR-TRIBUNAL:COMMAND_AMBIGUOUS:<REASON>]`에 포함되지만 명령 원문과 환경 값은
 반사하지 않는다.
 
-이 gate는 Claude/Codex shell hook에 보이는 direct `gh pr create`만 다룬다. GitHub UI에서의 PR
+이 gate는 실수를 막기 위한 것이며 Claude/Codex shell hook에 보이는 direct `gh pr create`만 다룬다.
+`bash < file`처럼 실행할 내용이 명령에 보이지 않거나 이름을 변수로 숨긴 형태는 막지 않는다. GitHub UI에서의 PR
 생성, `gh api`, shell alias/function, 또는 다른 간접 API 호출은 gate 대상이 아니므로 별도 운영 통제가
 필요하다. 1 MiB를 넘는 hook payload는 command를 신뢰할 수 없으므로 bounded deny한다.
 

@@ -322,6 +322,8 @@ _SHELL_REDIRECTIONS = (
 # file models more precisely cannot drop a refusal it used to make. One gate call
 # site lets no_match through and another lets only pr_create through, so a
 # verdict passes only when both scanners give it; any disagreement is refused.
+# The gate asks them only about a command whose text shows a PR creation
+# (gate.py, #312); any other command passes whatever they would say.
 # The floor changes only by copying a merged revision of this file byte for
 # byte, with the digest pinned in tests/pre_pr_tribunal/test_shell_scan.py.
 _CD_SPLIT_REASON = "UNSAFE_PR_CONTEXT"

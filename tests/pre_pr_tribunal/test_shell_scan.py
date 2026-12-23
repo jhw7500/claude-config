@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from pre_pr_tribunal import shell_scan
+from pre_pr_tribunal import gate, shell_scan
 from pre_pr_tribunal.gate import GateCode, evaluate_gate
 from pre_pr_tribunal.shell_scan import (
     MAX_COMMAND_BYTES,
@@ -15,6 +15,12 @@ from pre_pr_tribunal.shell_scan import (
     ScanResult,
     scan_pr_create,
 )
+
+
+@pytest.fixture(autouse=True)
+def _every_command_reaches_the_scanner(monkeypatch):
+    """Judge every command here; test_gate_scope.py covers which ones are judged."""
+    monkeypatch.setattr(gate, "_names_pr_creation", lambda command: True)
 
 
 @pytest.mark.parametrize(
