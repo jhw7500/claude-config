@@ -23,6 +23,7 @@ def configured(tmp_path):
                     "smb_root": str(root),
                     "smb_host": "files.example.invalid",
                     "smb_share": "build-share",
+                    "receiver_port": 8765,
                 }
             }
         ),
@@ -244,6 +245,23 @@ def registered(tmp_path, monkeypatch):
     return root, config, document, tmp_path / ".config/claude-config/windows-report-links"
 
 
+def test_registration_needs_a_confirmed_receiver(tmp_path, monkeypatch):
+    root, config, document, folder = registered(tmp_path, monkeypatch)
+    report = root / "report.md"
+    report.touch()
+    data = json.loads(config.read_text(encoding="utf-8"))
+    del data[socket.gethostname()]["receiver_port"]
+    config.write_text(json.dumps(data), encoding="utf-8")
+
+    for path in (document, report):
+        result = run(path, config, "--register")
+        assert (result.returncode, result.stdout) == (2, ""), path.name
+        assert "receiver_port is not set" in result.stderr
+        # The links that need no receiver still work.
+        assert run(path, config, "--copy").returncode == 0, path.name
+    assert not folder.parent.exists()
+
+
 def test_registering_the_same_target_reuses_its_record(tmp_path, monkeypatch):
     root, config, document, folder = registered(tmp_path, monkeypatch)
     report = root / "report.md"
@@ -294,6 +312,20 @@ def test_registration_reuses_only_the_oldest_well_formed_record(tmp_path, monkey
     write("6" * 16, {**record, "id": "6" * 16}, 100)
     write("7" * 16, {**record, "id": "7" * 16}, 50)
     assert run(document, config, "--register").stdout.strip().endswith("7" * 16)
+
+
+def test_registration_does_not_reuse_a_record_with_a_second_hard_link(tmp_path, monkeypatch):
+    _, config, document, folder = registered(tmp_path, monkeypatch)
+    interrupted = run(document, config, "--register").stdout
+    record = folder / f"{interrupted.strip().rsplit('/', 1)[1]}.json"
+    # A process killed between os.link() and the removal of its temporary file leaves this.
+    os.link(record, folder / "tmpleftover")
+
+    replacement = run(document, config, "--register")
+    assert replacement.returncode == 0, replacement.stderr
+    assert replacement.stdout != interrupted
+    assert run(document, config, "--register").stdout == replacement.stdout
+    assert len(list(folder.glob("*.json"))) == 2
 
 
 def test_registration_ignores_records_the_receiver_would_reject(tmp_path, monkeypatch):
