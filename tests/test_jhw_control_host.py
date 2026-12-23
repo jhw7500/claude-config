@@ -62,6 +62,10 @@ V6_COMMANDS = [
     "board with",
     "repository register",
 ]
+V7_COMMANDS = [
+    *V6_COMMANDS,
+    "project register",
+]
 V4_TASK_SUBCOMMANDS = [
     "start", "child-start", "contract", "completion-ready", "promote",
     "status", "handoff", "finish", "recover", "assert-owner",
@@ -95,6 +99,25 @@ REPOSITORY_REGISTER_RESULT = {
     "slug": "jhw7500/meta-cts-wlan",
     "allow_public": True,
     "created": True,
+}
+PROJECT_REGISTER_REQUEST = (
+    "project", "register",
+    "--title", "Claude Config",
+    "--repo-id", "repo-claude-config",
+    "--project", "prj-claude-config",
+    "--health", "on-track",
+    "--objective", "Maintain the secure launcher contract",
+    "--repo-id", "repo-meta-cts-wlan",
+    "--priority", "P1",
+    "--next-action", "wait:deploy-launcher-v7",
+    "--status", "proposed",
+    "--last-reviewed", "2026-12-20",
+)
+PROJECT_REGISTER_RESULT = {
+    "project_id": "prj-claude-config",
+    # The producer treats node IDs as opaque bounded strings.
+    "project_item_id": "PVTI:project+record",
+    "source_node_id": "DI:project/record",
 }
 V4_PRODUCER_ROLLOUT = (
     "`producer merge → install.sh 재실행 → clean-shell --contract/preflight\n"
@@ -260,10 +283,10 @@ def test_executable_startup_ignores_path_and_python_poison(tmp_path: Path) -> No
 
     assert path_result.returncode == 0, path_result.stderr
     assert module_result.returncode == 0, module_result.stderr
-    assert json.loads(path_result.stdout)["version"] == 6
-    assert json.loads(module_result.stdout)["version"] == 6
-    assert json.loads(path_result.stdout)["commands"] == V6_COMMANDS
-    assert json.loads(module_result.stdout)["commands"] == V6_COMMANDS
+    assert json.loads(path_result.stdout)["version"] == 7
+    assert json.loads(module_result.stdout)["version"] == 7
+    assert json.loads(path_result.stdout)["commands"] == V7_COMMANDS
+    assert json.loads(module_result.stdout)["commands"] == V7_COMMANDS
     assert not path_marker.exists()
     assert not module_marker.exists()
 
@@ -287,10 +310,10 @@ def test_contract_needs_no_config_or_provider_and_is_path_free(
     assert result.stderr == b""
     payload = json.loads(result.stdout)
     assert payload == {
-        "commands": V6_COMMANDS,
+        "commands": V7_COMMANDS,
         "credential_policy": "secure-store-only",
         "name": "jhw-control-host",
-        "version": 6,
+        "version": 7,
     }
     assert str(tmp_path).encode() not in result.stdout
     assert b"ambient-must-not-appear" not in result.stdout
@@ -386,6 +409,142 @@ def test_repository_register_non_utf8_path_returns_stable_invalid_argument(
     assert result.returncode == 2
     assert not result.stdout
     assert json.loads(result.stderr) == {"error": {"code": "INVALID_ARGUMENT"}}
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        PROJECT_REGISTER_REQUEST,
+        (*PROJECT_REGISTER_REQUEST[:12], *PROJECT_REGISTER_REQUEST[14:]),
+        (
+            *PROJECT_REGISTER_REQUEST,
+            *(value for index in range(62) for value in ("--repo-id", f"repo-extra-{index}")),
+        ),
+    ],
+    ids=["arbitrary-order", "one-repository", "64-repositories"],
+)
+def test_project_register_accepts_approved_argument_boundaries(
+    launcher: ModuleType,
+    argv: tuple[str, ...],
+) -> None:
+    assert launcher._allowed_invocation(argv) is True
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("project", "register"),
+        PROJECT_REGISTER_REQUEST[:-2],
+        (*PROJECT_REGISTER_REQUEST, "--unexpected", "value"),
+        (*PROJECT_REGISTER_REQUEST, "--title", "duplicate"),
+        (*PROJECT_REGISTER_REQUEST, "--repo-id", "repo-claude-config"),
+        (
+            *PROJECT_REGISTER_REQUEST,
+            *(value for index in range(63) for value in ("--repo-id", f"repo-extra-{index}")),
+        ),
+        tuple("" if value == "Claude Config" else value for value in PROJECT_REGISTER_REQUEST),
+        tuple("   " if value == "Claude Config" else value for value in PROJECT_REGISTER_REQUEST),
+        tuple("\t" if value == "Maintain the secure launcher contract" else value for value in PROJECT_REGISTER_REQUEST),
+        tuple("bad project" if value == "prj-claude-config" else value for value in PROJECT_REGISTER_REQUEST),
+        tuple("urgent" if value == "P1" else value for value in PROJECT_REGISTER_REQUEST),
+        tuple("waiting" if value == "wait:deploy-launcher-v7" else value for value in PROJECT_REGISTER_REQUEST),
+        tuple("active" if value == "proposed" else value for value in PROJECT_REGISTER_REQUEST),
+        tuple("2026-02-30" if value == "2026-12-20" else value for value in PROJECT_REGISTER_REQUEST),
+        tuple("0000-01-01" if value == "2026-12-20" else value for value in PROJECT_REGISTER_REQUEST),
+    ],
+    ids=[
+        "no-fields", "missing-field", "unknown-field", "duplicate-scalar", "duplicate-repo",
+        "too-many-repos", "empty-title", "blank-title", "blank-objective", "invalid-project", "invalid-priority",
+        "invalid-next-action", "active-with-wait-action", "invalid-date", "year-0000",
+    ],
+)
+def test_project_register_rejects_unapproved_or_invalid_arguments_before_providers(
+    launcher: ModuleType,
+    tmp_path: Path,
+    argv: tuple[str, ...],
+) -> None:
+    assert launcher._allowed_invocation(argv) is False
+
+    result = launcher.run_program(
+        argv,
+        home=tmp_path / "missing-home",
+        environment={"GH_TOKEN": "ambient-must-not-appear"},
+        uid=os.getuid(),
+        command_runner=lambda *_args, **_kwargs: pytest.fail(
+            "invalid project registration must be rejected before providers"
+        ),
+    )
+
+    assert result.returncode == 2
+    assert not result.stdout
+    assert json.loads(result.stderr) == {"error": {"code": "INVALID_ARGUMENT"}}
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [("😀" * 128, True), ("😀" * 129, False)],
+    ids=["utf16-limit", "over-utf16-limit"],
+)
+def test_project_register_title_matches_upstream_utf16_limit(
+    launcher: ModuleType,
+    title: str,
+    expected: bool,
+) -> None:
+    argv = tuple(title if value == "Claude Config" else value for value in PROJECT_REGISTER_REQUEST)
+
+    assert launcher._allowed_invocation(argv) is expected
+
+
+def _portfolio_page(argv: tuple[str, ...]) -> dict[str, object]:
+    """The first page jhw-notion prints for this Project beside 40 repositories."""
+    pairs = list(zip(argv[2::2], argv[3::2]))
+    field = dict(pairs)
+    repo_ids = [value for flag, value in pairs if flag == "--repo-id"]
+    row = [
+        field["--project"], field["--title"], field["--objective"], ", ".join(repo_ids), field["--status"],
+        field["--health"], field["--next-action"], field["--last-reviewed"], "STALE",
+    ]
+    repositories = [
+        {"repo_id": f"repo-project-control-{index:02}", "slug": f"jhw7500/project-control-{index:02}", "allow_public": False}
+        for index in range(40)
+    ]
+    lines = [
+        "# Portfolio", "", "Page: page-1 · Total: 99", "", "## P1", "",
+        "Project ID | Title | Objective | Repositories | Status | Health | Next Action | Last Reviewed | Warning",
+        "--- | --- | --- | --- | --- | --- | --- | --- | ---",
+        " | ".join(cell.replace("|", "\\|") for cell in row),
+        "", "## Repositories", "", "Repo ID | Slug | Public Opt-In", "--- | --- | ---",
+        *(f"{item['repo_id']} | {item['slug']} | no" for item in repositories), "", "Next Page: page-2", "",
+    ]
+    item = {
+        "project_item_id": "PVTI_lAHOABCDEF4A1234567zgABCDEF", "source_node_id": "DI_lAHOABCDEF4A1234567zgABCDEF",
+        "project_id": field["--project"], "title": field["--title"], "objective": field["--objective"],
+        "repo_ids": repo_ids, "stale": True,
+        "fields": {
+            "status": field["--status"], "priority": field["--priority"], "health": field["--health"],
+            "next_action": field["--next-action"], "last_reviewed": field["--last-reviewed"],
+        },
+    }
+    return {
+        "page_id": "page-1", "markdown": "\n".join(lines), "items": [item], "repositories": repositories,
+        "truncated": True, "total_items": 99, "next_page_id": "page-2",
+    }
+
+
+@pytest.mark.parametrize("letter", ["a", "가", "|", '"'], ids=["ascii", "korean", "pipe", "quote"])
+def test_largest_accepted_project_still_fits_one_portfolio_page(launcher: ModuleType, letter: str) -> None:
+    def request(length: int) -> tuple[str, ...]:
+        objective = "Maintain the secure launcher contract"
+        return tuple(letter * length if value == objective else value for value in PROJECT_REGISTER_REQUEST)
+
+    largest = max(length for length in range(1, 4097) if launcher._allowed_invocation(request(length)))
+    page = _portfolio_page(request(largest))
+    printed = json.dumps({"command": "portfolio status", "result": page}, ensure_ascii=False, separators=(",", ":")) + "\n"
+
+    # jhw-notion keeps 256 bytes of the shared cap for its journal warning.
+    assert len(printed.encode("utf-8")) <= launcher.MAX_CONTROL_OUTPUT_BYTES - 256
+    assert launcher._validate_portfolio_result(page)["total_items"] == 99
+    assert largest >= 600
 
 
 def test_reads_exact_literal_control_config(launcher: ModuleType, tmp_path: Path) -> None:
@@ -660,6 +819,17 @@ class FakeCommandRunner:
                     {
                         "command": "repository register",
                         "result": REPOSITORY_REGISTER_RESULT,
+                    },
+                    separators=(",", ":"),
+                ).encode() + b"\n",
+                b"",
+            ),
+            PROJECT_REGISTER_REQUEST: launcher.CommandResult(
+                0,
+                json.dumps(
+                    {
+                        "command": "project register",
+                        "result": PROJECT_REGISTER_RESULT,
                     },
                     separators=(",", ":"),
                 ).encode() + b"\n",
@@ -1883,6 +2053,18 @@ def test_interactive_runner_restores_terminal_state_after_timeout(
             ).encode() + b"\n",
         ),
         (
+            list(PROJECT_REGISTER_REQUEST),
+            [("preflight",), PROJECT_REGISTER_REQUEST],
+            json.dumps(
+                {
+                    "command": "project register",
+                    "result": PROJECT_REGISTER_RESULT,
+                },
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode() + b"\n",
+        ),
+        (
             ["task", "start", "--issue", "https://example.test/issues/28"],
             [("preflight",), ("task", "start", "--issue", "https://example.test/issues/28")],
             json.dumps(
@@ -2156,8 +2338,102 @@ def test_repository_register_bound_slug_does_not_hide_strict_canary(
     }
 
 
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda result: result.update({"project_id": "prj-other"}),
+        lambda result: result.update({"project_item_id": ""}),
+        lambda result: result.update({"source_node_id": "node\nrecord"}),
+        lambda result: result.update({"project_item_id": "/private/path"}),
+        lambda result: result.update({"project_item_id": "A" * 257}),
+        lambda result: result.update({"source_node_id": "가" * 43}),
+        lambda result: result.update({"created": True}),
+        lambda result: result.pop("source_node_id"),
+    ],
+    ids=[
+        "project-mismatch", "empty-item-id", "unsafe-node-id", "path-like-item-id",
+        "item-id-over-256-bytes", "node-id-over-128-bytes", "extra-field", "missing-field",
+    ],
+)
+def test_project_register_rejects_unbound_or_nonpublic_success_fields(
+    launcher: ModuleType,
+    tmp_path: Path,
+    mutate,
+) -> None:
+    runner = FakeCommandRunner(launcher)
+    malformed = dict(PROJECT_REGISTER_RESULT)
+    mutate(malformed)
+    runner.control_results[PROJECT_REGISTER_REQUEST] = launcher.CommandResult(
+        0,
+        json.dumps(
+            {"command": "project register", "result": malformed},
+            separators=(",", ":"),
+        ).encode() + b"\n",
+        b"",
+    )
+
+    result = run_secure(launcher, tmp_path, list(PROJECT_REGISTER_REQUEST), runner)
+
+    assert result.returncode == 78
+    assert not result.stdout
+    assert json.loads(result.stderr) == {"error": {"code": "CONTROL_OUTPUT_INVALID"}}
+    assert [call["argv"][2:] for call in runner.calls[4:]] == [
+        ("preflight",),
+        PROJECT_REGISTER_REQUEST,
+    ]
+
+
+@pytest.mark.parametrize("surface", ["success-stdout", "error-stderr"])
+@pytest.mark.parametrize("canary_source", ["credential", "protected-path"])
+def test_project_register_rejects_sensitive_child_output_on_both_streams(
+    launcher: ModuleType,
+    tmp_path: Path,
+    surface: str,
+    canary_source: str,
+) -> None:
+    runner = FakeCommandRunner(launcher)
+    canary = (
+        PROJECT_TOKEN
+        if canary_source == "credential"
+        else str(tmp_path / ".config" / "jhw-control" / "control.env")
+    )
+    if surface == "success-stdout":
+        unsafe = dict(PROJECT_REGISTER_RESULT, project_item_id=canary)
+        child_result = launcher.CommandResult(
+            0,
+            json.dumps(
+                {"command": "project register", "result": unsafe},
+                separators=(",", ":"),
+            ).encode() + b"\n",
+            b"",
+        )
+    else:
+        child_result = launcher.CommandResult(
+            1,
+            b"",
+            json.dumps(
+                {
+                    "error": {
+                        "code": "COMMAND_FAILED",
+                        "detail": {"command": canary, "exit_code": 1},
+                    }
+                },
+                separators=(",", ":"),
+            ).encode() + b"\n",
+        )
+    runner.control_results[PROJECT_REGISTER_REQUEST] = child_result
+
+    result = run_secure(launcher, tmp_path, list(PROJECT_REGISTER_REQUEST), runner)
+
+    assert result.returncode == 78
+    assert not result.stdout
+    assert json.loads(result.stderr) == {"error": {"code": "SENSITIVE_OUTPUT_REJECTED"}}
+    assert canary.encode() not in result.stderr
+
+
 @pytest.mark.parametrize("argv", [
     list(REPOSITORY_REGISTER_REQUEST),
+    list(PROJECT_REGISTER_REQUEST),
     ["task", "start"],
     ["task", "child-start"],
     ["task", "contract"],
@@ -4526,11 +4802,23 @@ def _readme_inline_code_spans(markdown: str) -> list[str]:
     return spans
 
 
-def _assert_readme_v6_contract_boundaries(readme: str) -> None:
-    outer_start = "<!-- jhw-control-host-v6-operator-contract:start -->"
-    outer_end = "<!-- jhw-control-host-v6-operator-contract:end -->"
-    inventory_start = "<!-- jhw-control-host-v6-contract:start -->"
-    inventory_end = "<!-- jhw-control-host-v6-contract:end -->"
+V7_PRODUCER_ROLLOUT = (
+    "`jhw-notion 설치기 v5·v6·v7 호환 배포 → claude-config launcher v7 배포 → clean-shell\n"
+    "--contract/preflight → 별도 승인 후 실제 Project 등록`"
+)
+V7_CONTRACT_JSON = {
+    "commands": V7_COMMANDS,
+    "credential_policy": "secure-store-only",
+    "name": "jhw-control-host",
+    "version": 7,
+}
+
+
+def _assert_readme_v7_contract_boundaries(readme: str) -> None:
+    outer_start = "<!-- jhw-control-host-v7-operator-contract:start -->"
+    outer_end = "<!-- jhw-control-host-v7-operator-contract:end -->"
+    inventory_start = "<!-- jhw-control-host-v7-contract:start -->"
+    inventory_end = "<!-- jhw-control-host-v7-contract:end -->"
 
     assert readme.count(outer_start) == 1
     assert readme.count(outer_end) == 1
@@ -4552,7 +4840,7 @@ def _assert_readme_v6_contract_boundaries(readme: str) -> None:
     lines = [line for line in inventory.splitlines() if line]
     assert len(lines) == 9
     assert lines[:2] == [
-        "| Inventory | Exact v6 values |",
+        "| Inventory | Exact v7 values |",
         "| --- | --- |",
     ]
     rows = {}
@@ -4570,11 +4858,11 @@ def _assert_readme_v6_contract_boundaries(readme: str) -> None:
         "downstream errors",
     }
     command_families = re.findall(r"`([^`]+)`", rows["launcher command families"])
-    assert command_families == V6_COMMANDS
+    assert command_families == V7_COMMANDS
     assert re.findall(r"`([^`]+)`", rows["hidden preflight mutations"]) == [
         "task start", "task child-start", "task contract", "task completion-ready",
         "task promote", "task finish", "task recover --action force-end|takeover|cleanup",
-        "repository register",
+        "repository register", "project register",
     ]
     assert re.findall(r"`([^`]+)`", rows["read-only without hidden preflight"]) == [
         "task status", "task handoff", "task assert-owner", "task recover --action status", "board status",
@@ -4601,11 +4889,11 @@ def _assert_readme_v6_contract_boundaries(readme: str) -> None:
     )
     documented_command_families = set(re.findall(
         r"(?<![A-Za-z0-9_-])(?:jhw-control-host[\"`]?\s+)?"
-        r"(unlock|preflight|portfolio\s+[a-z][a-z-]*|task\s+[a-z][a-z-]*|board\s+(?:status|acquire|with)|repository\s+register)"
+        r"(unlock|preflight|portfolio\s+[a-z][a-z-]*|task\s+[a-z][a-z-]*|board\s+(?:status|acquire|with)|repository\s+register|project\s+register)"
         r"(?![A-Za-z0-9_-])",
         operator_prose,
     ))
-    assert documented_command_families == set(V6_COMMANDS)
+    assert documented_command_families == set(V7_COMMANDS)
 
     expected_identifier_tokens = {
         "allow_public",
@@ -4615,11 +4903,15 @@ def _assert_readme_v6_contract_boundaries(readme: str) -> None:
         "command",
         "conflicting_board",
         "conflicting_claim",
+        "credential_policy",
         "exit_code",
         "created",
         "gh",
         "host",
         "keyring",
+        "name",
+        "project_id",
+        "project_item_id",
         "repo_id",
         "slug",
         "retained_claim",
@@ -4627,6 +4919,7 @@ def _assert_readme_v6_contract_boundaries(readme: str) -> None:
         "task_id",
         "started_at",
         "stderr_head",
+        "source_node_id",
         "worktree_ref",
     }
     documented_identifier_tokens = {
@@ -4647,20 +4940,32 @@ def _assert_readme_v6_contract_boundaries(readme: str) -> None:
         "conflicting_claim",
         "retained_claim",
         "retained_task",
-        V4_PRODUCER_ROLLOUT,
+        V7_PRODUCER_ROLLOUT,
         V4_COORDINATE_POLICY,
     ):
         assert required in operator_contract
 
+    contract_json = operator_contract.split("```json\n", 1)[1].split("\n```", 1)[0]
+    assert json.loads(contract_json) == V7_CONTRACT_JSON
+    assert contract_json == json.dumps(V7_CONTRACT_JSON, separators=(",", ":"))
 
-def _add_to_v5_contract_section(readme: str, addition: str) -> str:
-    marker = "<!-- jhw-control-host-v6-contract:end -->"
+    assert "v5·v6 계약과 위 exact v7 계약을 함께 수용" in operator_contract
+    assert "command family가\n하나라도 빠지거나 임의 command가 추가된 계약" in operator_contract
+    assert "v5 commands는 위 v7 목록의 앞 16개, v6 commands는 앞 17개, v7 commands는 18개\n전체" in operator_contract
+    assert "exact v5·v6·v7 세 입력을 각각\n수용" in operator_contract
+    assert "version과 commands 교차 조합" in operator_contract
+    assert "최상위 필드 추가를 각각 거부" in operator_contract
+    assert "운영\n배포와 실제 Project 등록은 각각 별도 승인 단계" in operator_contract
+
+
+def _add_to_v7_contract_section(readme: str, addition: str) -> str:
+    marker = "<!-- jhw-control-host-v7-contract:end -->"
     assert readme.count(marker) == 1
     return readme.replace(marker, f"{addition}\n{marker}", 1)
 
 
-def _add_after_v5_contract_inventory(readme: str, addition: str) -> str:
-    marker = "<!-- jhw-control-host-v6-contract:end -->"
+def _add_after_v7_contract_inventory(readme: str, addition: str) -> str:
+    marker = "<!-- jhw-control-host-v7-contract:end -->"
     assert readme.count(marker) == 1
     return readme.replace(marker, f"{marker}\n{addition}", 1)
 
@@ -4683,7 +4988,7 @@ def test_readme_documents_secure_store_only_provision_and_no_migration() -> None
         "현재 UID",
         "0500",
         "--contract",
-        "contract v6",
+        "contract v7",
         "preflight",
         "portfolio status",
         "task start",
@@ -4691,7 +4996,7 @@ def test_readme_documents_secure_store_only_provision_and_no_migration() -> None
         "--resolve-from-checkout true",
         "hidden preflight",
         "generic Task results",
-        "producer merge → install.sh 재실행 → clean-shell --contract/preflight",
+        "jhw-notion 설치기 v5·v6·v7 호환 배포",
     ):
         assert required in readme
     assert "자동 migration하지" in readme
@@ -4708,44 +5013,44 @@ def test_readme_documents_secure_store_only_provision_and_no_migration() -> None
     assert "`task start`와 `task finish`는 v3 public projection과 caller-coordinate binding을 유지" in readme
     assert "`task child-start`는 `task_id`, `claim_id`, `branch`,\n`worktree_ref` 네 좌표만 반환" in readme
     assert "host는 command별\ncode allowlist나 code-to-exit 표를 복제하지 않습니다" in readme
-    assert V4_PRODUCER_ROLLOUT in readme
+    assert V7_PRODUCER_ROLLOUT in readme
     assert V4_COORDINATE_POLICY in readme
-    _assert_readme_v6_contract_boundaries(readme)
+    _assert_readme_v7_contract_boundaries(readme)
 
-    extra_command = _add_to_v5_contract_section(
+    extra_command = _add_to_v7_contract_section(
         readme,
         "`jhw-control-host task cancel --task <tsk-id>`",
     )
     with pytest.raises(AssertionError):
-        _assert_readme_v6_contract_boundaries(extra_command)
+        _assert_readme_v7_contract_boundaries(extra_command)
 
-    extra_conditional_field = _add_to_v5_contract_section(
+    extra_conditional_field = _add_to_v7_contract_section(
         readme,
         "abandoned 결과에는 `release_note`도 반환할 수 있다.",
     )
     with pytest.raises(AssertionError):
-        _assert_readme_v6_contract_boundaries(extra_conditional_field)
+        _assert_readme_v7_contract_boundaries(extra_conditional_field)
 
 
 @pytest.mark.parametrize(
     "mutate",
     [
-        lambda readme: _add_after_v5_contract_inventory(
+        lambda readme: _add_after_v7_contract_inventory(
             readme,
             "`jhw-control-host task cancel --task <tsk-id>`",
         ),
-        lambda readme: _add_after_v5_contract_inventory(
+        lambda readme: _add_after_v7_contract_inventory(
             readme,
             "abandoned 결과에는 `release_note`도 반환할 수 있다.",
         ),
-        lambda readme: _add_after_v5_contract_inventory(
+        lambda readme: _add_after_v7_contract_inventory(
             readme,
             "운영자 note `operator_note`도 required/base output이다.",
         ),
     ],
     ids=["extra-launcher-command", "extra-conditional-field", "extra-required-base-field"],
 )
-def test_readme_documents_v5_contract_boundaries_rejects_outside_inventory_bypasses(
+def test_readme_documents_v7_contract_boundaries_rejects_outside_inventory_bypasses(
     mutate,
 ) -> None:
     readme = (REPO / "README.md").read_text(encoding="utf-8")
@@ -4753,7 +5058,7 @@ def test_readme_documents_v5_contract_boundaries_rejects_outside_inventory_bypas
 
     assert mutated != readme
     with pytest.raises(AssertionError):
-        _assert_readme_v6_contract_boundaries(mutated)
+        _assert_readme_v7_contract_boundaries(mutated)
 
 
 def _recovery_guard_fixture() -> dict[str, object]:
