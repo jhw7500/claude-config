@@ -2266,7 +2266,7 @@ def test_repository_manifest_passes_secret_safe_planning(tmp_path):
 
     combined = result.stdout + result.stderr
     assert result.returncode == 2, combined
-    assert "[MISSING] user/morph-mcp" in result.stdout
+    assert "[MISSING] user/brave-search" in result.stdout
     assert "cts-email" not in combined
     assert "cts-ta" not in combined
     assert "jhw-notion" not in combined

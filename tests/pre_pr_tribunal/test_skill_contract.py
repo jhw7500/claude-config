@@ -497,6 +497,16 @@ def test_skill_binds_reviewer_b_executions_to_helper_captures():
     assert "On either runtime, for reviewer B also pass `submit-report` `--captures <store>`" in readme
 
 
+def test_claude_reviewer_b_always_runs_at_high_effort():
+    """The rule stands in the Claude part of the dispatch step and covers every way B is started."""
+    dispatch = numbered_steps(text("SKILL.md"))[5]
+    claude = dispatch.split("On Claude use native `Agent` calls.", 1)[1].split("On Codex use native", 1)[0]
+    assert 'Pass `effort: "high"` in every `Agent` call that starts Reviewer B' in claude
+    assert "including a fresh replacement and a pending-round resume" in claude
+    assert "unless the user names another effort for this round" in claude
+    assert "Leave `effort` out for Reviewers A and C" in claude
+
+
 def test_codex_reviewer_b_runs_the_capture_helper_like_a_claude_one():
     """No Codex exception remains, B gets no role that competes with the helper, and B reads its line whole."""
     skill = text("SKILL.md")
@@ -804,6 +814,46 @@ def test_observation_and_terminal_cleanup_failures_are_warnings_only():
         "changed contract",
     ):
         assert token in skill
+
+
+def test_auto_run_reference_defines_stopped_pending_recovery_boundary():
+    reference = text("references/auto-run.md")
+    for token in (
+        "auto-run-successor-preview",
+        "auto-run-successor-grant",
+        "후속 심사 승인",
+        "existing `.review/lock`",
+        "carries every",
+        "PR gate stays closed",
+        "fail closed",
+        "fresh reviewer",
+        "nominally different branch",
+    ):
+        assert token in reference
+
+
+def test_auto_run_reference_defines_the_same_commit_restart():
+    reference = text("references/auto-run.md")
+    section = reference.split("### Restarting on the same commit", 1)[1].split("\n### ", 1)[0]
+    for token in (
+        "같은 커밋 후속 심사 승인",
+        "same_head",
+        "unsealed_reviewers",
+        "rejected_answers",
+        "`unverified` claim",
+        "AUTO_RUN_SUCCESSOR_SAME_HEAD_BLOCKED",
+        "AUTO_RUN_SUCCESSOR_REPORT_UNSEALED",
+        "AUTO_RUN_NO_PROGRESS",
+        "consumes one round",
+        "reviewer-response",
+        "number of findings",
+        "before asking",
+        "unconfirmed_fixes",
+        "`refuted` or `unverified` claim",
+        "ATTEMPT_EVIDENCE_UNSAFE",
+        "finish the stopped round",
+    ):
+        assert token in section
 
 
 def test_report_reference_documents_v5_shapes_and_real_controller_commands():

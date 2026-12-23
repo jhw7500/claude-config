@@ -170,6 +170,31 @@ def _existing_private_directory(parent_fd: int, name: str, stack: ExitStack) -> 
     return fd
 
 
+def retained_answers(
+    review_fd: int, *, round_number: int, reviewer: Reviewer,
+) -> list[bytes]:
+    """Return the kept bytes of this slot's rejected answers, oldest first; the caller holds the lock."""
+    try:
+        with ExitStack() as stack:
+            parent_fd = review_fd
+            for name in ("attempts", f"round-{round_number}", reviewer.value):
+                parent_fd = _existing_private_directory(parent_fd, name, stack)
+                if parent_fd is None:
+                    return []
+            answers = []
+            for sequence in _existing_attempts(parent_fd, reviewer, round_number):
+                raw_name = f"attempt-{sequence}.raw"
+                if raw_name in _verified_attempt(
+                    parent_fd, sequence, reviewer, round_number, stack,
+                ):
+                    answers.append(_read_pinned(
+                        parent_fd, raw_name, MAX_ATTEMPT_RAW_BYTES, stack,
+                    )[1])
+            return answers
+    except OSError:
+        raise SchemaError(_UNSAFE) from None
+
+
 def reset_round_attempt_evidence(
     review_fd: int, *, round_number: int, allow_reset: bool,
 ) -> None:

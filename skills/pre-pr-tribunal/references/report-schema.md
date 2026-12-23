@@ -1,5 +1,12 @@
 # Strict Tribunal Report and Decision Schema
 
+When the role context includes `base_advance`, each active reviewer must inspect both the normal
+snapshot diff and the upstream diff from `old_base_sha` to `new_base_sha` in the detached view.
+Use the supplied diff recipe with the upstream OIDs, verify the measured digest against
+`base_advance.base_diff_sha256`, and include it in the report as `snapshot.base_diff_sha256`.
+For ordinary rounds the snapshot object keeps its usual two keys. The receiver checks the
+additional digest before sealing and validates the bound context receipt at finalization.
+
 Reviewer reports are strict JSON objects with exactly `schema`, `reviewer`, `round`, `snapshot`, `status`, `findings`, `executions`, `claims`, and `prior_decisions`; Reviewer B additionally requires `coverage`. Report size is at most 128 KiB; evidence text is at most 8 KiB; commands and repository-relative paths are at most 4 KiB. Each reviewer has at most 128 findings, 128 executions, 128 claims, and 128 prior decision responses. Decision files contain at most 384 decisions.
 
 The strict parser is authoritative for accepted report text. Every JSON-decoded string must already be Unicode NFC. A physical unescaped newline is invalid JSON; JSON escapes decode to LF and TAB, which are allowed only in `stdout_excerpt` and `stderr_excerpt`. CR, NUL, ESC, DEL, every other `Cc`, and all `Cs` remain invalid. Reports must not be altered: do not trim and do not reserialize the received bytes; compute `capture_sha256` from the full original capture. Emit the final report as one physical line of minified JSON. Examples below are pretty-printed only for readability.

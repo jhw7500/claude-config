@@ -226,6 +226,12 @@ def _evaluate_direct_pr_create(
     snapshot, snapshot_error = _current_snapshot(root, verdict.base_ref)
     if snapshot_error is not None or snapshot is None:
         return _decision(True, snapshot_error or GateCode.VERDICT_INVALID)
+    if verdict.base_advance is not None:
+        from .auto_run import _verify_current_main
+        try:
+            _verify_current_main(snapshot)
+        except SchemaError:
+            return _decision(True, GateCode.VERDICT_STALE)
     if not _snapshot_is_bound(verdict, snapshot):
         return _decision(True, GateCode.VERDICT_STALE)
     if (

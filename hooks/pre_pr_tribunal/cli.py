@@ -153,6 +153,18 @@ def _parser() -> argparse.ArgumentParser:
     auto_grant.add_argument("--choice", required=True)
     auto_grant.add_argument("--reason", required=True)
     auto_grant.add_argument("--relayed", action="store_true")
+    successor_preview = commands.add_parser("auto-run-successor-preview", add_help=False)
+    successor_preview.add_argument("--auto-run", required=True)
+    successor_preview.add_argument("--base", required=True)
+    successor_preview.add_argument("--runtime", required=True, choices=("claude", "codex"))
+    successor_grant = commands.add_parser("auto-run-successor-grant", add_help=False)
+    successor_grant.add_argument("--auto-run", required=True)
+    successor_grant.add_argument("--base", required=True)
+    successor_grant.add_argument("--runtime", required=True, choices=("claude", "codex"))
+    successor_grant.add_argument("--binding-sha256", required=True)
+    successor_grant.add_argument("--choice", required=True)
+    successor_grant.add_argument("--reason", required=True)
+    successor_grant.add_argument("--relayed", action="store_true")
     auto_status = commands.add_parser("auto-run-status", add_help=False)
     auto_status.add_argument("--auto-run")
     auto_stop = commands.add_parser("auto-run-stop", add_help=False)
@@ -999,12 +1011,34 @@ _CODEX_TURN_FAILURE = b"Agent errored:"
 _CODEX_CALL_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
+def _codex_controller_path(meta: dict, thread_id: str) -> str:
+    source = meta.get("source")
+    if isinstance(source, str):
+        return "/root"
+    subagent = source.get("subagent") if isinstance(source, dict) else None
+    spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
+    path = meta.get("agent_path")
+    parent = meta.get("parent_thread_id")
+    if not isinstance(spawn, dict) or not isinstance(path, str) or not path.startswith("/root/"):
+        raise TribunalError("RESPONSE_INVALID")
+    parts = path[len("/root/"):].split("/")
+    if (
+        not all(_CODEX_TASK_NAME.fullmatch(part) for part in parts)
+        or spawn.get("agent_path") != path
+        or type(spawn.get("depth")) is not int or spawn["depth"] != len(parts)
+        or not isinstance(parent, str) or not _CODEX_THREAD_ID.fullmatch(parent)
+        or spawn.get("parent_thread_id") != parent or parent == thread_id
+    ):
+        raise TribunalError("RESPONSE_INVALID")
+    return path
+
+
 def _codex_reply(transcript: Path, thread_id: str, agent: str) -> bytes:
     """Return the exact payload of a Codex reviewer's first final answer to the controller's latest request.
 
     The transcript is the controller's own rollout, whose first record is the
-    root session `thread_id`. `agent` is the reviewer's task name, bare or as
-    the `/root/<name>` path that `spawn_agent` returns. The latest request to
+    controller thread `thread_id`. `agent` is the reviewer's task name, bare or as
+    the exact direct-child path that `spawn_agent` returns. The latest request to
     the reviewer must have a recorded result that shows it was accepted; a
     rejected request, such as one refused at the agent thread limit, never
     reached the reviewer. `RESPONSE_PENDING` means the answer or that result is
@@ -1013,17 +1047,18 @@ def _codex_reply(transcript: Path, thread_id: str, agent: str) -> bytes:
     identify exactly one answer from this reviewer.
     """
 
-    name = agent[len("/root/"):] if agent.startswith("/root/") else agent
-    if _CODEX_THREAD_ID.fullmatch(thread_id) is None or _CODEX_TASK_NAME.fullmatch(name) is None:
+    if _CODEX_THREAD_ID.fullmatch(thread_id) is None:
         raise TribunalError("RESPONSE_INVALID")
     if not (transcript.name.startswith("rollout-") and transcript.name.endswith(f"-{thread_id}.jsonl")):
         raise TribunalError("RESPONSE_INVALID")
-    sender = f"/root/{name}"
+    awaiting_controller_start = False
     no_result = object()
     # The latest request to this reviewer and its recorded result.
     latest = {"call_id": None, "name": None, "marker": None, "result": no_result}
 
     def keep(number, line):
+        if awaiting_controller_start:
+            return b'"thread_settings_applied"' in line
         if number == 0 or any(marker in line for marker in _CODEX_RECORD_MARKERS):
             return True
         # Results are read only for the latest request; earlier ones cannot change the answer.
@@ -1043,14 +1078,25 @@ def _codex_reply(transcript: Path, thread_id: str, agent: str) -> bytes:
             or session.get("type") != "session_meta"
             or not isinstance(meta, dict)
             or meta.get("id") != thread_id
-            or not isinstance(meta.get("source"), str)
         ):
             raise TribunalError("RESPONSE_INVALID")
+        controller = _codex_controller_path(meta, thread_id)
+        name = agent.removeprefix(controller + "/")
+        if not _CODEX_TASK_NAME.fullmatch(name):
+            raise TribunalError("RESPONSE_INVALID")
+        sender = f"{controller}/{name}"
+        # A nested rollout can begin with a copy of the parent's history.
+        awaiting_controller_start = controller != "/root"
         requested = False
         answer = None
         unattributable = False
         for record in records:
             payload = record.get("payload")
+            if awaiting_controller_start:
+                if (record.get("type") == "event_msg" and isinstance(payload, dict)
+                        and payload.get("type") == "thread_settings_applied" and payload.get("thread_id") == thread_id):
+                    awaiting_controller_start = False
+                continue
             if record.get("type") != "response_item" or not isinstance(payload, dict):
                 continue
             if payload.get("type") == "function_call" and payload.get("name") in ("spawn_agent", "followup_task"):
@@ -1115,11 +1161,11 @@ def _codex_reply(transcript: Path, thread_id: str, agent: str) -> bytes:
         raise TribunalError("RESPONSE_INVALID")
     if answer is None:
         raise TribunalError("RESPONSE_PENDING")
-    envelope = f"{_CODEX_FINAL_ANSWER}Task name: /root\nSender: {sender}\nPayload:\n"
+    envelope = f"{_CODEX_FINAL_ANSWER}Task name: {controller}\nSender: {sender}\nPayload:\n"
     content = answer.get("content")
     block = content[0] if isinstance(content, list) and len(content) == 1 else None
     text = block.get("text") if isinstance(block, dict) and block.get("type") == "input_text" else None
-    if answer.get("recipient") != "/root" or not isinstance(text, str) or not text.startswith(envelope):
+    if answer.get("recipient") != controller or not isinstance(text, str) or not text.startswith(envelope):
         raise TribunalError("RESPONSE_INVALID")
     try:
         reply = text[len(envelope):].encode("utf-8")
@@ -1536,6 +1582,71 @@ def main(argv: list[str] | None = None, *, wall_clock=utc_now, monotonic_ns=time
                 channel="relayed" if arguments.relayed else "tty",
                 now=wall_clock,
             )
+        elif arguments.command == "auto-run-successor-preview":
+            payload = auto_run.successor_preview(
+                cwd,
+                predecessor_id=arguments.auto_run,
+                base=arguments.base,
+                runtime=arguments.runtime,
+                now=wall_clock,
+            )
+        elif arguments.command == "auto-run-successor-grant":
+            if not arguments.relayed:
+                if not sys.stdin.isatty():
+                    raise TribunalError("AUTO_RUN_TTY_REQUIRED")
+                confirmation = arguments.choice
+                binding = auto_run.successor_preview(
+                    cwd,
+                    predecessor_id=arguments.auto_run,
+                    base=arguments.base,
+                    runtime=arguments.runtime,
+                    now=wall_clock,
+                )
+                auto_run._check_successor_choice(binding, confirmation)
+                if binding["binding_sha256"] != arguments.binding_sha256:
+                    raise TribunalError("AUTO_RUN_SUCCESSOR_BINDING_CHANGED")
+                if "base_advance" in binding:
+                    sys.stderr.write(json.dumps(binding, ensure_ascii=False, indent=2) + "\n")
+                predecessor = binding["predecessor"]
+                same_head = binding.get("same_head")
+                unsealed = ", ".join(
+                    item["reviewer"] + (
+                        f" (rejected answers kept: {item['rejected_answers']})"
+                        if item["rejected_answers"] else ""
+                    ) + (
+                        f" (fixes not yet accepted: {' '.join(item['unconfirmed_fixes'])})"
+                        if item["unconfirmed_fixes"] else ""
+                    )
+                    for item in (same_head or {}).get("unsealed_reviewers", ())
+                )
+                restart = "" if same_head is None else (
+                    f"  same commit {same_head['head_sha']}, stopped with {same_head['stop_reason']}\n"
+                    f"  reviewers without an accepted report: {unsealed or 'none'}\n"
+                    "  an unsubmitted answer is not visible here; check it for findings first\n"
+                )
+                sys.stderr.write(
+                    "pre-pr-tribunal stopped-run successor consent\n"
+                    f"  predecessor {predecessor['id']}  consumed rounds {predecessor['consumed_rounds']}\n"
+                    f"  successor head {binding['snapshot']['head_sha']}  diff {binding['snapshot']['diff_sha256']}\n"
+                    f"  remaining rounds {binding['max_rounds']}  reviewers {', '.join(binding['active_reviewers'])}\n"
+                    f"{restart}"
+                    "  prior evidence is retained; a fresh independent review is required before the PR gate opens\n"
+                    f"Type {json.dumps(confirmation, ensure_ascii=False)} to authorize this successor: "
+                )
+                sys.stderr.flush()
+                if sys.stdin.readline().strip() != confirmation:
+                    raise TribunalError("AUTO_RUN_CONFIRMATION_MISMATCH")
+            payload = auto_run.record_successor_grant(
+                cwd,
+                predecessor_id=arguments.auto_run,
+                base=arguments.base,
+                runtime=arguments.runtime,
+                expected_binding_sha256=arguments.binding_sha256,
+                choice=arguments.choice,
+                reason=arguments.reason,
+                channel="relayed" if arguments.relayed else "tty",
+                now=wall_clock,
+            )
         elif arguments.command == "auto-run-status":
             payload = auto_run.status(cwd, auto_run_id=arguments.auto_run)
         elif arguments.command == "auto-run-stop":
@@ -1666,7 +1777,7 @@ def main(argv: list[str] | None = None, *, wall_clock=utc_now, monotonic_ns=time
                     _report_stdin(),
                     expected_reviewer=reviewer,
                     expected_round=verdict.round,
-                    snapshot=snapshot,
+                    snapshot=snapshot, base_advance=verdict.base_advance,
                 )
                 payload = _report_projection(reviewer, verdict.round, "valid", digest)
         elif arguments.command == "finalize":

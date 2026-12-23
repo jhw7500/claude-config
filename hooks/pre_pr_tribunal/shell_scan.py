@@ -135,6 +135,11 @@ class _Word:
     may_expand_to_multiple_words: bool = False
     # The word's source is exactly `$?`, `$#`, `$$` or `$!` (#312).
     digit_parameter: bool = False
+    # The text with _NAME_END after each unbraced expansion in double quotes and
+    # in the place of each substitution there, or empty when the word has none:
+    # the text alone reads `"$P"gh` as `$Pgh` and drops `$(...)`.
+    named_text: str = ""
+    name_ends: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -481,6 +486,32 @@ def _dollar_region_end(command: str, index: int, *, quoted: bool) -> int | None:
     return closing + 1
 
 
+# Stands after an unbraced expansion in _Word.named_text, and for a substitution.
+_NAME_END = "\0"
+_UNBRACED_EXPANSION = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-])")
+_UNKNOWN_VALUE = re.compile(_UNBRACED_EXPANSION.pattern + r"\0?|\0")
+
+
+def _note_name_end(ends: list[int], length: int, command: str, index: int) -> None:
+    """Record where the expansion at ``index`` ends, counted in the word's
+    pieces: each of its characters becomes one piece."""
+    expansion = _UNBRACED_EXPANSION.match(command, index)
+    if expansion is not None:
+        ends.append(length + expansion.end() - index)
+
+
+def _text_with_name_ends(pieces: list[str], ends: list[int]) -> str:
+    if not ends:
+        return ""
+    marked: list[str] = []
+    start = 0
+    for end in ends:
+        marked += pieces[start:end]
+        marked.append(_NAME_END)
+        start = end
+    return "".join(marked + pieces[start:])
+
+
 _BACKQUOTE_BOUNDARY = re.compile(r"\\[\\$`]|`")
 _FUNCTION_HEADER = re.compile(
     r"(?:[A-Za-z_][\w.-]*[ \t]*\([ \t]*\)|"
@@ -769,6 +800,7 @@ class _Parser:
             pieces.append(char)
             self.index += 1
         word.text = "".join(pieces)
+        word.named_text = _text_with_name_ends(pieces, word.name_ends)
         if ansi_escapes:
             word.literal_ansi_escapes = not word.dynamic
             # The other word consumers still treat escaped ANSI-C arguments
@@ -911,11 +943,13 @@ class _Parser:
                 continue
             if char == "$" and self._peek(1) == "(":
                 word.dynamic = True
+                word.name_ends.append(len(pieces))
                 self.index += 2
                 word.nested.append(self.parse(depth + 1, ")"))
                 continue
             if char == "`":
                 word.dynamic = True
+                word.name_ends.append(len(pieces))
                 word.nested.append(self._parse_backquote(depth))
                 continue
             if char == "$":
@@ -929,6 +963,7 @@ class _Parser:
                     pieces.append(self.command[self.index : end])
                     self.index = end
                     continue
+                _note_name_end(word.name_ends, len(pieces), self.command, self.index)
             pieces.append(char)
             self.index += 1
         if heredoc:
@@ -1120,6 +1155,7 @@ def _scan_context(
 ) -> ScanResult:
     budget = _Budget(environment=_shell_environment(command))
     context = _Parser(command, budget).parse(depth)
+    _settle_literal_references(command, context)
     if _scan_parsed_context(context, budget, expected_base, inherited_stdin=False):
         return ScanResult(ScanKind.PR_CREATE)
     if budget.has_function_definition and _has_unquoted_candidate_hint(command):
@@ -1589,8 +1625,166 @@ _PLAIN_WORD = re.compile(r"[A-Za-z0-9_./:,+@%=-]*")
 # as a word (#321); code that spells gh only through quotes or expansions is
 # outside the model.
 _GH_WORD = re.compile(r"(?<![A-Za-z0-9_.@%+-])gh(?![A-Za-z0-9_.@%+-])")
+# A program may read code out of an argument in a form of its own (#340): env
+# splits an option's word and reads options out of the result, git runs an alias
+# after `!`, and make, perl or ssh have theirs. So gh is found by where it
+# stands: after an expansion, after short options, or as a word of an option's
+# text or behind a `!`. `-high` or `-rough` in an expression is no option: -i and
+# -u take no code in env, git, make, perl, script, ssh or a shell.
+_GLUED_GH = re.compile(
+    r"[$}]gh(?![A-Za-z0-9_.@%+-])"
+    r"|(?<![A-Za-z0-9_.@%+-])-(?:[A-Za-z0-9_]+-)*[A-Za-z0-9_]*(?<![iu])gh(?![A-Za-z0-9_.@%+}-])"
+    r"|\A(?:-(?=\S)|[^!]*!).*(?<![A-Za-z0-9_.@%+-])gh(?![A-Za-z0-9_.@%+-])",
+    re.DOTALL,
+)
+# The words of a PR creation, looked for in this order in any argument.
+_PR_CREATION_WORDS = (
+    re.compile(r"(?<![A-Za-z0-9_])gh(?![A-Za-z0-9_.@+-])"),
+    re.compile(r"(?<![A-Za-z0-9_-])pr(?![A-Za-z0-9_-])"),
+    re.compile(r"(?<![A-Za-z0-9_-])(?:create|new)(?![A-Za-z0-9_-])"),
+)
+_CREATE = frozenset({"create", "new"})
+# What a program drops when it reads code.
+_QUOTES = str.maketrans("", "", "\\'\"")
+_GH_COMMAND = re.compile(
+    r"(?:\A\s*(?:--\s+)?|[;&|({`\n][^\S\n]*)(?:[^\s;&|({`]*/)?gh\s"
+)
+_ENDS_IN_GH = re.compile(r"(?<![A-Za-z0-9_])gh\Z")
+# A repository that is one word in any program: a quote around it closes, and no
+# substitution or default value in it holds a blank.
+_REPO = re.compile(r"""(\\*['"]|)(?:[A-Za-z0-9_./:$-]|\$\{[A-Za-z0-9_]+\})+\1""")
+# An empty value glued to -R makes it take the next word, so none with a `$` counts.
+_GLUED_REPO = re.compile(
+    r"(?:-R=|--repo=)" + _REPO.pattern + r"""|-R(\\*['"]|)[A-Za-z0-9_./:-]+\2"""
+)
+# What makes a word more than symbols, which join two lines or strings: `\\`, `''`, `+`.
+_NOT_SYMBOLS = re.compile(r"[\w$-]")
+# What stands between the strings of a list, as in 'gh', ['pr', '$x'], and after a
+# key. A comma that is not between two quotes is text or stands before a keyword.
+_LIST_SEPARATOR = re.compile(
+    r"(?<=['\"])[\s)\]}]*,(?=[\s(\[{\\]*['\"])[\s(\[{]*"
+)
+_AFTER_KEY = re.compile(r"(?<=['\"])\s*:")
+# An escape that a program may decode to a blank or a line break.
+_ESCAPE = re.compile(
+    r"\\(?:x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,4}|[A-Za-z_])"
+)
+# `[` and `[[` have an unquoted `[`, so they look like a program of unknown
+# value, but they only compare their arguments.
+_TEST_COMMANDS = frozenset({"[", "[["})
 # Stands for an argument of unknown value where arguments are joined as code.
 _UNKNOWN_WORD = '"$__unknown"'
+
+
+def _has_unknown_gh_command(text: str) -> bool:
+    """Whether a gh in ``text`` has an unknown value, `$`, where it reads `pr` or
+    `create`: gh skips options first, and the word after one may be its value."""
+    place = ""
+    option = ""
+    for word in text.split():
+        if _ENDS_IN_GH.search(word):
+            place, option = "pr", ""
+        elif not place:
+            continue
+        elif word.startswith("-"):
+            option = word
+        elif option in {"-R", "--repo"}:
+            option = ""
+        elif "$" in word:
+            return True
+        elif word == place:
+            place, option = "create", ""
+        elif option:
+            option = ""
+        else:
+            place = ""
+    return False
+
+
+def _may_reach_pr_creation(text: str) -> bool:
+    """Whether a gh in ``text``, which keeps its quotes, may read `pr` and `create`
+    or `new`, each as it stands or as an unknown value, `$`. Every program reads
+    quotes its own way, so where the value of an option ends is unknown, and any
+    such word after the option counts. Only -R and --repo with a plain value are
+    skipped, and words of symbols alone, which gh may never see (#345). Other words
+    may hide the place too, such as `2>&1` after --repo=o/r, so this only adds to
+    what _has_unknown_gh_command() refuses."""
+    if _has_unknown_gh_command(text.translate(_QUOTES)):
+        return True
+    raw = text.split()
+    words = [word.translate(_QUOTES) for word in raw]
+    unknown = max((i for i, word in enumerate(words) if "$" in word), default=0)
+    create = max((i for i, word in enumerate(words) if word in _CREATE), default=0)
+    pr = max((i for i, word in enumerate(words[:create]) if word == "pr"), default=0)
+    # Where the run of skipped words at each word ends, read from the back so that
+    # every word is read once however many gh words stand before it.
+    after = list(range(len(raw) + 1))
+    for index in range(len(raw) - 1, -1, -1):
+        after[index] = after[index + _skipped_size(raw[index : index + 2])]
+    for start, word in enumerate(words):
+        if not _ENDS_IN_GH.search(word):
+            continue
+        index = after[start + 1]
+        if index <= max(unknown, pr) and words[index] == "pr":
+            index, last, role = after[index + 1], max(unknown, create), _CREATE
+        else:
+            last, role = max(unknown, pr), frozenset()
+        if index <= last and (
+            words[index].startswith("-") or "$" in words[index] or words[index] in role
+        ):
+            return True
+    return False
+
+
+def _skipped_size(words: list[str]) -> int:
+    """How many words at the start of ``words`` take no place of `pr` or `create`: a
+    word of symbols, or a -R or --repo option whose value holds no blank."""
+    if not _NOT_SYMBOLS.search(words[0]) or _GLUED_REPO.fullmatch(words[0]):
+        return 1
+    if len(words) > 1 and words[0] in {"-R", "--repo"} and _REPO.fullmatch(words[1]):
+        return 2
+    return 0
+
+
+def _may_run_gh(text: str) -> bool:
+    """Whether joined arguments, their quotes dropped, have a gh where a command
+    starts or before a word that a PR creation needs. In `which gh "$x"` the gh is
+    only a word."""
+    if _GH_COMMAND.search(text):
+        return True
+    gh, *roles = _PR_CREATION_WORDS
+    match = gh.search(text)
+    return match is not None and any(role.search(text, match.end()) for role in roles)
+
+
+def _may_hold_code_naming_gh(text: str) -> bool:
+    """Whether an argument may give its program code that runs gh (#340).
+
+    ``text`` is a word's named_text, so an expansion's name never counts as gh.
+    Programs drop quotes and backslashes from such code or decode the escapes in
+    it, so both readings are searched, and again with the strings of a list as
+    words. What follows a glued gh is not read: each program splits it its own
+    way, and part of it may be unknown."""
+    text = _UNKNOWN_VALUE.sub("$", text)
+    readings = {text, _ESCAPE.sub(" ", text)}
+    readings |= {
+        _AFTER_KEY.sub(" : ", _LIST_SEPARATOR.sub(" ", reading)) for reading in readings
+    }
+    for reading in readings:
+        if _may_reach_pr_creation(reading):
+            return True
+        reading = reading.translate(_QUOTES)
+        if _GLUED_GH.search(reading):
+            return True
+        end = 0
+        for word in _PR_CREATION_WORDS:
+            match = word.search(reading, end)
+            if match is None:
+                break
+            end = match.end()
+        else:
+            return True
+    return False
 
 
 def _may_run_arguments_as_code(
@@ -1613,13 +1807,25 @@ def _may_run_arguments_as_code(
     alone and in a second joined code, the expansion staying an expansion of
     unknown value (#325). The first joined code still keeps it one unknown word:
     its text's own syntax may comment out or quote the words after it, while
-    eval reads the expanded value, where a backslash it holds escapes them."""
+    eval reads the expanded value, where a backslash it holds escapes them.
+
+    An argument that may hold code naming gh in the program's own form is
+    refused unread (#340)."""
+    if (executable.dynamic or executable.text not in _TEST_COMMANDS) and any(
+        _may_hold_code_naming_gh(word.named_text or word.text) for word in arguments
+    ):
+        return True
     codes = [
         [_Word(word.text) if word.dynamic or word.shell_expansion else word]
         for word in arguments
         if not _PLAIN_WORD.fullmatch(word.text) and _GH_WORD.search(word.text)
     ]
     if arguments and _could_be_eval(executable):
+        # eval reads an unknown value after gh as any words, quoted or not.
+        text = " ".join(word.named_text or word.text for word in arguments)
+        text = _UNKNOWN_VALUE.sub("$", text)
+        if _may_run_gh(text.translate(_QUOTES)) and _may_reach_pr_creation(text):
+            return True
         joined = [
             _Word(_UNKNOWN_WORD) if word.dynamic or word.shell_expansion else word
             for word in arguments
@@ -2271,6 +2477,30 @@ def _skip_env(
     return index, invocation_environment
 
 
+_ENV_CHARACTER_ESCAPES = {"t": "\t", "n": "\n", "v": "\v", "f": "\f", "r": "\r"}
+_ENV_ESCAPED_PART = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.""", re.DOTALL)
+
+
+def _decode_env_escapes(text: str) -> str:
+    """env -S turns `\\t` or `\\n` outside single quotes into that character, kept
+    inside its word, and a shell the command starts splits there (#340)."""
+
+    def decode(part: re.Match[str]) -> str:
+        if part[0].startswith("'"):
+            return part[0]
+        if part[0].startswith('"'):
+            return re.sub(
+                r"\\(.)",
+                lambda escape: _ENV_CHARACTER_ESCAPES.get(escape[1], escape[0]),
+                part[0],
+                flags=re.DOTALL,
+            )
+        character = _ENV_CHARACTER_ESCAPES.get(part[0][1])
+        return part[0] if character is None else f'"{character}"'
+
+    return _ENV_ESCAPED_PART.sub(decode, text)
+
+
 def _scan_env_split_string(
     word: _Word,
     suffix: list[_Word],
@@ -2287,7 +2517,7 @@ def _scan_env_split_string(
     if "$" in word.text or "`" in word.text or "\\c" in word.text:
         raise ScanFailure("ENV_SPLIT_STRING")
     try:
-        candidate_text = word.text.replace("\\_", " ")
+        candidate_text = _decode_env_escapes(word.text).replace("\\_", " ")
         parser = _Parser(candidate_text, budget)
         nested = parser.parse(depth + 1)
         if any(
@@ -3005,6 +3235,280 @@ def _literal_gh_option_states(value: str) -> tuple[int, int] | None:
     return None
 
 
+# Issue #312: a variable the command itself assigned one plain word. Bash splits
+# and globs an unquoted reference to it into exactly that word, so the reference
+# is judged as its double-quoted form: only the number of words is settled, and
+# every rule for a quoted word of unknown value still applies.
+#
+# Only the arguments of a program that is known to run none of them are judged so.
+# The rules for quoted words miss some words that another program runs, as in
+# `"$E" '-Sgh ...'` (#340), so there an unquoted reference stays unsettled.
+#
+# The variable's own name, outside plain references, stands in the text only
+# once, at the assignment, and nothing is settled in a command that may change a
+# variable its text does not name.
+_REFERENCE = re.compile(
+    r"\$(?:([A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_])|\{([A-Za-z_][A-Za-z0-9_]*)\})"
+)
+_PLAIN_VALUE = re.compile(r"[A-Za-z0-9_./:,+@%=-]+")
+# The source of a word whose only expansions are plain references.
+_REFERENCE_WORD = re.compile(
+    rf"(?:[A-Za-z0-9_./:,+@%=-]|{_REFERENCE.pattern}|'[^'\"$]*'"
+    rf"|\"(?:[^'\"$`\\]|{_REFERENCE.pattern})*\")+"
+)
+_LITERAL_ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.DOTALL)
+_WORD_CHARACTERS = re.compile(r"[A-Za-z0-9_]+")
+# Text the settling pass does not read: a backquoted command; a line break after a
+# backslash, which joins two lines or, as in a comment, does not; arithmetic and
+# subscripts, which evaluate a variable's value as an expression; and the `${...}`
+# forms other than `${name}`, some of which do so too, or fail.
+_UNREAD_TEXT = re.compile(
+    r"`|\S\\\n\S|\(\(|\$\[|[A-Za-z0-9_]\[|\$\{(?![A-Za-z_][A-Za-z0-9_]*\})"
+)
+# `IFS`, and the variables bash sets itself or whose new value it evaluates.
+_SHELL_SET_VARIABLES = frozenset(
+    {
+        "_", "BASHOPTS", "BASHPID", "BASH_ALIASES", "BASH_ARGC", "BASH_ARGV",
+        "BASH_ARGV0", "BASH_CMDS", "BASH_COMMAND", "BASH_EXECUTION_STRING",
+        "BASH_LINENO", "BASH_REMATCH", "BASH_SOURCE", "BASH_SUBSHELL",
+        "BASH_VERSINFO", "BASH_VERSION", "COLUMNS", "COMPREPLY", "COMP_CWORD",
+        "COMP_KEY", "COMP_LINE", "COMP_POINT", "COMP_TYPE", "COMP_WORDBREAKS",
+        "COMP_WORDS", "COPROC", "COPROC_PID", "DIRSTACK", "EPOCHREALTIME",
+        "EPOCHSECONDS", "EUID", "FUNCNAME", "GROUPS", "HISTCMD", "IFS", "LINENO",
+        "LINES", "MAPFILE", "OLDPWD", "OPTARG", "OPTERR", "OPTIND", "PIPESTATUS",
+        "PPID", "PWD", "RANDOM", "READLINE_LINE", "READLINE_MARK",
+        "READLINE_POINT", "REPLY", "SECONDS", "SHELLOPTS", "SHLVL", "SRANDOM",
+        "UID",
+    }
+)
+# Variables that choose the program a name runs, or name a program to start.
+_PROGRAM_VARIABLE = re.compile(
+    r"PATH|BROWSER|VISUAL|[A-Z_]*(?:PAGER|EDITOR)|(?:GIT|GH)(?:_[A-Z0-9_]*)?"
+    r"|LESS(?!ON)[A-Z0-9_]*|MAN(?!AGE|DATORY|IFEST|UAL)[A-Z0-9_]*"
+)
+# Programs that run none of their arguments, whatever these are, and the forms of
+# git, gh and sed that do not: `git -c alias.x=!...`, `git fetch --upload-pack`,
+# `gh repo clone -- -u ...` and sed's `e` do.
+_RUN_NO_ARGUMENT = frozenset(
+    {
+        "basename", "cat", "cd", "chmod", "cksum", "cmp", "cp", "cut", "date",
+        "diff", "dirname", "du", "echo", "egrep", "fgrep", "file", "grep", "head",
+        "jq", "ln", "ls", "md5sum", "mkdir", "mv", "readlink", "realpath", "rm",
+        "rmdir", "sha1sum", "sha256sum", "stat", "tail", "tee", "touch", "tr",
+        "uniq", "wc",
+    }
+)
+_GIT_READS = frozenset(
+    {
+        "add", "blame", "cat-file", "check-ignore", "describe", "diff",
+        "for-each-ref", "log", "ls-files", "ls-tree", "merge-base", "rev-list",
+        "rev-parse", "show", "show-ref", "status",
+    }
+)
+_GH_READS = frozenset(
+    {
+        ("issue", "list"), ("issue", "view"), ("pr", "checks"), ("pr", "diff"),
+        ("pr", "list"), ("pr", "view"), ("run", "list"), ("run", "view"),
+    }
+)
+_SED_PRINTS = re.compile(r"(?:(?:[0-9]+|\$)(?:,(?:[0-9]+|\$))?p(?:;|$))+")
+# The builtins but `cd` and `echo`, and three reserved words. Many of them assign a
+# variable, or run code, that the text does not name.
+_UNREAD_COMMANDS = frozenset(
+    {
+        ".", ":", "[", "alias", "bg", "bind", "break", "builtin", "caller",
+        "command", "compgen", "complete", "compopt", "continue", "coproc",
+        "declare", "dirs", "disown", "enable", "eval", "exec", "exit", "export",
+        "false", "fc", "fg", "function", "getopts", "hash", "help", "history",
+        "jobs", "kill", "let", "local", "logout", "mapfile", "popd", "printf",
+        "pushd", "pwd", "read", "readarray", "readonly", "return", "set", "shift",
+        "shopt", "source", "suspend", "test", "time", "times", "trap", "true",
+        "type", "typeset", "ulimit", "umask", "unalias", "unset", "wait",
+    }
+)
+# Reserved words after which a command starts, and the words that may stand before
+# one of them in the same statement.
+_COMMAND_INTRODUCERS = frozenset(
+    {"!", "do", "elif", "else", "if", "then", "until", "while", "{"}
+)
+_BEFORE_INTRODUCERS = frozenset({"done", "esac", "fi", "for", "select", "}"})
+
+
+def _reference_text(source: str, known: dict[str, str]) -> str | None:
+    """The one word source becomes, or None unless known gives every reference."""
+    if _REFERENCE_WORD.fullmatch(source) is None:
+        return None
+    names = [first or second for first, second in _REFERENCE.findall(source)]
+    if any(name not in known for name in names):
+        return None
+    if len(source) + sum(len(known[name]) for name in names) > _MATCH_TEXT_LIMIT:
+        return None
+    text = _REFERENCE.sub(lambda match: known[match[1] or match[2]], source)
+    return text.replace("'", "").replace('"', "")
+
+
+def _names_written(command: str) -> dict[str, int]:
+    """How often each name stands in the command other than as `$name` or `${name}`."""
+    written: dict[str, int] = {}
+    for match in _WORD_CHARACTERS.finditer(command):
+        start, end = match.span()
+        if command[start - 1 : start] == "$" or (
+            command[max(0, start - 2) : start] == "${" and command[end : end + 1] == "}"
+        ):
+            continue
+        written[match[0]] = written.get(match[0], 0) + 1
+    return written
+
+
+def _settle_literal_references(command: str, context: _Context) -> None:
+    written = _names_written(command)
+    if not _SHELL_SET_VARIABLES.isdisjoint(written) or _UNREAD_TEXT.search(command):
+        return
+    if any(_PROGRAM_VARIABLE.fullmatch(name) for name in written):
+        return
+    settled: list[_Word] = []
+    if _collect_literal_references(command, context, {}, written, settled):
+        for word in settled:
+            word.quoted = True
+            word.shell_expansion = word.may_expand_to_multiple_words = False
+
+
+def _collect_literal_references(
+    command: str,
+    context: _Context,
+    known: dict[str, str],
+    written: dict[str, int],
+    settled: list[_Word],
+) -> bool:
+    """Collect the unquoted references known settles; False settles none at all."""
+    known = dict(known)
+    segment: list[_Token] = []
+    in_block = joined = ran = False
+    line_start = True
+    for token in context.tokens + [_Token("OP", -1, -1, ";")]:
+        children: list[_Context] = []
+        if token.kind == "NESTED" and token.nested is not None:
+            children = [token.nested]
+        elif token.word is not None:
+            children = token.word.nested
+        for child in children:
+            if not _collect_literal_references(command, child, known, written, settled):
+                return False
+        if token.kind not in {"OP", "NESTED"}:
+            segment.append(token)
+            source = command[token.start : token.end]
+            if token.word is not None and token.role == "NORMAL" and "$" in source:
+                text = _reference_text(source, known)
+                if text is not None and (text in _VALUE_TRAITS or _basename(text) == "gh"):
+                    return False
+            continue
+        if segment:
+            ran = True
+            for (program, _, name), *arguments in _simple_commands(command, segment, known):
+                if name is None or name in _UNREAD_COMMANDS:
+                    return False
+                if _runs_no_argument(program, [text for _, _, text in arguments]):
+                    settled += [
+                        word
+                        for word, source, text in arguments
+                        if "$" in source and text is not None
+                    ]
+            first = segment[0].word
+            in_block |= (
+                first is not None and not first.quoted and first.text in _ALIASABLE_PREFIXES
+            )
+            # A statement of its own runs in this shell, unless an error before
+            # or in it made bash drop the rest of its line.
+            assigned: dict[str, str] = {}
+            if line_start and not in_block and not joined and token.value in {";", "\n"}:
+                assigned = _literal_assignments(command, segment, known, written)
+                known.update(assigned)
+            line_start = bool(assigned)
+            segment = []
+        if token.kind == "NESTED":
+            ran, line_start = True, False
+        elif token.value in {"&&", "||", "|"}:
+            joined, ran = True, False
+        elif ran or token.value == ";":
+            # A line break, and the `&` of `|&`, leave the list open.
+            joined = ran = False
+        line_start |= token.value == "\n"
+    return True
+
+
+def _literal_assignments(
+    command: str,
+    segment: list[_Token],
+    known: dict[str, str],
+    written: dict[str, int],
+) -> dict[str, str]:
+    """The variables of a statement that only gives variables one plain word each."""
+    assigned: dict[str, str] = {}
+    for token in segment:
+        match = _LITERAL_ASSIGNMENT.fullmatch(command[token.start : token.end])
+        if token.kind != "WORD" or token.role != "NORMAL" or match is None:
+            return {}
+        value = _reference_text(match[2], known | assigned)
+        if (
+            value is None
+            or _PLAIN_VALUE.fullmatch(value) is None
+            or written.get(match[1]) != 1
+        ):
+            return {}
+        assigned[match[1]] = value
+    return assigned
+
+
+def _simple_commands(
+    command: str, segment: list[_Token], known: dict[str, str]
+) -> list[list[tuple[_Word, str, str | None]]]:
+    """The commands of a statement: the words of each, from its program on, with
+    their source and their text, or None for a word the gate cannot read."""
+    commands: list[list[tuple[_Word, str, str | None]]] = []
+    name: str | None = None
+    for token in segment:
+        word = token.word
+        if token.kind != "WORD" or token.role != "NORMAL" or word is None:
+            continue
+        source = command[token.start : token.end]
+        if not word.dynamic and (not word.shell_expansion or source in {"{", "}"}):
+            text: str | None = word.text
+        else:
+            text = _reference_text(source, known)
+        if text in _COMMAND_INTRODUCERS and (name is None or name in _BEFORE_INTRODUCERS):
+            name = None
+        elif name is not None:
+            commands[-1].append((word, source, text))
+        elif not _is_assignment(word):
+            commands.append([(word, source, text)])
+            name = text or ""
+    return commands
+
+
+def _runs_no_argument(program: _Word, arguments: list[str | None]) -> bool:
+    """Whether a program, named literally, is known to run none of these."""
+    if program.dynamic or program.shell_expansion:
+        return False
+    directory, _, name = program.text.rpartition("/")
+    if directory not in {"", "/bin", "/usr/bin"}:
+        return False
+    if name == "git":
+        while arguments[:1] in (["-C"], ["--no-pager"]):
+            arguments = arguments[2 if arguments[0] == "-C" else 1 :]
+        return bool(arguments) and arguments[0] in _GIT_READS
+    if name == "gh":
+        return tuple(arguments[:2]) in _GH_READS
+    if name == "sed":
+        # An option may stand after the operands, and may carry a script.
+        return (
+            arguments[:1] == ["-n"]
+            and len(arguments) > 1
+            and _SED_PRINTS.fullmatch(arguments[1] or "") is not None
+            and all(text is not None and text[:1] != "-" for text in arguments[2:])
+        )
+    return name in _RUN_NO_ARGUMENT
+
+
 def _summary_step(word: _Word, after: int) -> int:
     if not _word_traits(word) & _TRAIT_SEVERAL:
         return _one_word_summary_step(word, after)
@@ -3383,6 +3887,7 @@ class _HintFrame:
     phase: str = "EXEC"
     quote: str | None = None
     chars: list[str] = field(default_factory=list)
+    name_ends: list[int] = field(default_factory=list)
     started: bool = False
     quoted: bool = False
     dynamic: bool = False
@@ -3410,6 +3915,8 @@ class _HintFrame:
     # executable is known (#321): each as the joined reading keeps it, and as
     # read with the text of an expansion that names gh (#325).
     unknown_arguments: list[tuple[str, str]] | None = None
+    # That executable is `[`, which only looks unknown and is no eval (#340).
+    test_command: bool = False
     shell_script: str | None = None
     eval_arguments: list[str] | None = None
     env_split_text: str | None = None
@@ -3435,6 +3942,7 @@ class _HintFrame:
 
     def reset_word(self) -> None:
         self.chars.clear()
+        self.name_ends.clear()
         self.started = False
         self.quoted = False
         self.dynamic = False
@@ -3575,11 +4083,13 @@ class _StreamingHint:
                 return False
             if self.command.startswith("$(", self.index):
                 frame.dynamic = True
+                frame.name_ends.append(len(frame.chars))
                 self.index += 2
                 self._push_command(")")
                 return False
             if char == "`":
                 frame.dynamic = True
+                frame.name_ends.append(len(frame.chars))
                 return self._scan_backquote()
             if char == "$":
                 frame.dynamic = True
@@ -3595,6 +4105,7 @@ class _StreamingHint:
                         self._append(frame, piece)
                     self.index = end
                     return False
+                _note_name_end(frame.name_ends, len(frame.chars), self.command, self.index)
             self._append(frame, char)
             self.index += 1
             return False
@@ -4033,6 +4544,7 @@ class _StreamingHint:
             frame.shell_unknown = True
             if not (static and not frame.quoted and text in _ALIASABLE_PREFIXES):
                 frame.unknown_arguments = []
+                frame.test_command = static and text in _TEST_COMMANDS
         elif frame.unknown_arguments is not None and not prefix_assignment:
             # The parser's rule for an executable of unknown value (see
             # _may_run_arguments_as_code): a static argument with a blank or
@@ -4042,7 +4554,12 @@ class _StreamingHint:
             # executable may be eval. An argument with an expansion whose
             # text names gh is also read as its text, as the parser reads it,
             # while the first joined reading keeps it one unknown word (#325).
-            if len(frame.unknown_arguments) >= MAX_TOKENS:
+            # One that may hold code in the program's own form is refused
+            # unread (#340).
+            named_text = _text_with_name_ends(frame.chars, frame.name_ends)
+            if len(frame.unknown_arguments) >= MAX_TOKENS or (
+                not frame.test_command and _may_hold_code_naming_gh(named_text or text)
+            ):
                 return True
             if unresolved and not _GH_WORD.search(text):
                 frame.unknown_arguments.append((_UNKNOWN_WORD, _UNKNOWN_WORD))
@@ -4529,7 +5046,7 @@ class _StreamingHint:
 
         unknown_arguments = frame.unknown_arguments
         frame.unknown_arguments = None
-        if unknown_arguments:
+        if unknown_arguments and not frame.test_command:
             kept = " ".join(pair[0] for pair in unknown_arguments)
             read = " ".join(pair[1] for pair in unknown_arguments)
             for joined in (kept,) if read == kept else (kept, read):

@@ -17,6 +17,7 @@ from .model import SchemaError
 
 
 _DESCENDANT_SETTLE_SECONDS = 0.1
+_TRACK_INTERVAL_SECONDS = 0.01
 
 
 def _descendants(roots):
@@ -136,9 +137,15 @@ def run_owned(argv, *, cwd, env, timeout_seconds, limit, control_pipe=None,
             selector.register(control_read, selectors.EVENT_READ, 2)
         deadline = started + timeout_seconds
         cleanup_deadline = None
+        track_at = started
         while selector.get_map() or process.poll() is None:
-            _track(process.pid, handles)
             now = time.monotonic()
+            # A scan reads all of /proc and a pipe may hold only 4 KiB, so one scan per
+            # read could take seconds. Between two scans, only read.
+            if now >= track_at or now >= deadline and not timed_out:
+                _track(process.pid, handles)
+                now = time.monotonic()
+                track_at = now + _TRACK_INTERVAL_SECONDS
             if now >= deadline and not timed_out:
                 timed_out = True
                 cleanup_failed |= _kill(handles)
@@ -150,7 +157,7 @@ def run_owned(argv, *, cwd, env, timeout_seconds, limit, control_pipe=None,
                 cleanup_deadline = now + 1
             if cleanup_deadline is not None and now >= cleanup_deadline:
                 break  # Unknown pipe holders cannot force an unbounded drain.
-            for key, _ in selector.select(.01):
+            for key, _ in selector.select(track_at - now):
                 if isinstance(key.fileobj, int):
                     chunk = os.read(key.fileobj, 65536)
                 else:

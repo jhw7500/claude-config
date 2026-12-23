@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -88,9 +89,61 @@ def test_file_link_examples_preserve_the_default_link_and_encode_windows_targets
     source = "/build/output/한 글(1).md"
     pdf = "/build/output/한 글(1).pdf"
     remote = f"vscode://vscode-remote/ssh-remote+build.example.invalid{quote(source)}:1:1#open"
-    windows = f"file://files.example.invalid/build-share/{quote('한 글(1).pdf')}"
+    windows = "http://127.0.0.1:8765/r/0123456789abcdef"
     assert f"[최종 정리본](<{source}:1>) · [VS Code로 열기]({remote})" in guidance
-    assert f"[결과 PDF](<{pdf}>) · [Windows 기본 앱으로 열기]({windows})" in guidance
+    assert f"[결과 PDF](<{pdf}>) · [Windows에서 열기]({windows})" in guidance
+
+
+# The default itself, word for word. Conditions such as "if the user wants it" cannot be
+# listed, so any edit to these paragraphs must be reviewed here (#331).
+DEFAULT_LINK_POLICY = """\
+When an answer hands over a file to open (a deliverable, draft or report), put two links on one line from the first answer, without waiting for a request: the title as the usual clickable absolute-path link for the terminal, then a separate Windows link. A path in code formatting is not a link. Source locations cited in an explanation (`file:line`) need no Windows link.
+
+Get the Windows link from the installed helper, `python3 ~/.claude/scripts/windows-file-link.py`, which checks the host mapping in `~/.config/claude-config/windows-file-links.json`. If it rejects the file, offer only the terminal link. A write or permission error is not a rejection: rerun it with the needed approval, or report the failure beside the terminal link.
+
+| File | Claude Code | Codex CLI |
+|---|---|---|
+| PDF, Word, PowerPoint | `Windows에서 열기` with the loopback URL printed by `--register PATH` | same |
+| Editable (`.md`, `.txt`, source) | `VS Code로 열기` with the `vscode://` URI printed by `--copy PATH --line N --column N` | terminal link only; say that no short Windows link is available |
+| Anything else (Excel, images, archives) | terminal link only | same |
+
+The loopback URL opens on the Windows PC where the operator's document receiver runs, and `--register` returns the same URL for the same target. If the host mapping sets no `receiver_port`, the receiver is not confirmed: offer only the terminal link.
+"""
+
+
+def test_default_link_policy_is_pinned(installer):
+    guidance = file_link_block(
+        (installer.REPO / "claude-md" / "global-guidance.md").read_bytes()
+    ).decode("utf-8")
+    assert guidance.startswith("## File links\n\n" + DEFAULT_LINK_POLICY)
+
+
+# Every sentence that mentions a request. A new one must be reviewed here, because
+# #306 made the Windows link conditional on a request and dropped it from answers (#331).
+REVIEWED_REQUEST_SENTENCES = (
+    "without waiting for a request",
+    "Give the PowerShell fallback when a click fails or the user requests it",
+    "open only the requested filenames",
+)
+
+
+def test_windows_link_does_not_wait_for_a_request(installer):
+    guidance = file_link_block(
+        (installer.REPO / "claude-md" / "global-guidance.md").read_bytes()
+    ).decode("utf-8")
+    sentences = [
+        sentence
+        for line in guidance.splitlines()
+        for sentence in re.split(r"(?<=[.:;])\s+", line)
+        if re.search(r"\b(?:request|ask)", sentence, re.IGNORECASE)
+    ]
+    unreviewed = [
+        sentence
+        for sentence in sentences
+        if not any(reviewed in sentence for reviewed in REVIEWED_REQUEST_SENTENCES)
+    ]
+    assert unreviewed == []
+    assert any("from the first answer, without waiting for a request" in s for s in sentences)
 
 
 def test_file_link_block_rejects_overlap_with_other_managed_guidance(installer):

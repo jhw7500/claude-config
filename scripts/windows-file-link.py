@@ -2,6 +2,7 @@
 """Print a short Windows file link for a path on a mapped SSH host."""
 
 import argparse
+from collections.abc import Mapping
 import json
 import os
 import secrets
@@ -17,6 +18,7 @@ DEFAULT_CONFIG = Path("~/.config/claude-config/windows-file-links.json")
 WINDOWS_DOCUMENT_SUFFIXES = {".doc", ".docx", ".pdf", ".ppt", ".pptx"}
 SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 WINDOWS_COMPONENT = re.compile(r'[^\\/:*?"<>|\x00-\x1f\x7f-\x9f]+')
+RECORD_ID = re.compile(r"[0-9a-f]{16}")
 WINDOWS_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL"}
 WINDOWS_RESERVED_NAMES.update(f"{prefix}{number}" for prefix in ("COM", "LPT") for number in "123456789")
 WINDOWS_RESERVED_NAMES.update(f"{prefix}{number}" for prefix in ("COM", "LPT") for number in "¹²³")
@@ -36,10 +38,11 @@ def _mapping(config_path: Path, hostname: str) -> dict[str, str]:
     smb_fields = {"smb_root", "smb_host", "smb_share"}
     if not isinstance(mapping, dict) or not mapping or not set(mapping) <= allowed:
         raise LinkError(f"no valid mapping for host {hostname!r}")
-    port = mapping.get("receiver_port", 8765)
-    if type(port) is not int or not 1024 <= port <= 65535:
-        raise LinkError("receiver_port must be an integer between 1024 and 65535")
-    mapping = {**mapping, "receiver_port": str(port)}
+    if "receiver_port" in mapping:
+        port = mapping["receiver_port"]
+        if type(port) is not int or not 1024 <= port <= 65535:
+            raise LinkError("receiver_port must be an integer between 1024 and 65535")
+        mapping = {**mapping, "receiver_port": str(port)}
     if not all(isinstance(value, str) and value for value in mapping.values()):
         raise LinkError(f"mapping for host {hostname!r} has an empty field")
     has_any_smb_field = bool(smb_fields & set(mapping))
@@ -120,7 +123,29 @@ def targets(path: Path, mapping: dict[str, str], line: int, column: int) -> tupl
     return uri, uri, "VS Code로 열기"
 
 
+def _registered_id(directory: Path, record_data: Mapping[str, str | int]) -> str | None:
+    """Return the oldest private record that already names this exact target."""
+    matches = []
+    for path in directory.glob("*.json"):
+        try:
+            info = path.lstat()
+            # The receiver checks for links, and an interrupted registration leaves a second hard link.
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+                continue
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            continue
+        # Compare JSON text: 1 == 1.0 == True in Python, but the receiver accepts only integers.
+        expected = json.dumps({"id": path.stem, **record_data}, sort_keys=True)
+        if RECORD_ID.fullmatch(path.stem) and json.dumps(record, sort_keys=True) == expected:
+            matches.append((info.st_mtime_ns, path.stem))
+    return min(matches)[1] if matches else None
+
+
 def register_report(path: Path, mapping: dict[str, str], line: int, column: int) -> str:
+    if "receiver_port" not in mapping:
+        raise LinkError("receiver_port is not set, so no Windows receiver is confirmed for this host")
     suffix = path.suffix.lower()
     if suffix == ".md":
         if "ssh_alias" not in mapping:
@@ -150,6 +175,10 @@ def register_report(path: Path, mapping: dict[str, str], line: int, column: int)
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
                 or stat.S_IMODE(info.st_mode) != 0o700):
             raise LinkError(f"expected a private, user-owned directory: {folder}")
+    link = f"http://127.0.0.1:{mapping['receiver_port']}/r/"
+    existing = _registered_id(directory, record_data)
+    if existing:
+        return link + existing
     record_id = secrets.token_hex(8)
     record = {"id": record_id, **record_data}
     with tempfile.NamedTemporaryFile(dir=directory, mode="w", encoding="utf-8") as temporary:
@@ -157,7 +186,7 @@ def register_report(path: Path, mapping: dict[str, str], line: int, column: int)
         json.dump(record, temporary, ensure_ascii=False)
         temporary.flush()
         os.link(temporary.name, directory / f"{record_id}.json")
-    return f"http://127.0.0.1:{mapping['receiver_port']}/r/{record_id}"
+    return link + record_id
 
 
 def positive(value: str) -> int:

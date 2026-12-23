@@ -1,6 +1,5 @@
 {
   "brave-search": {"scope":"user","command":"npx","args":["-y","@modelcontextprotocol/server-brave-search"],"env":{"BRAVE_API_KEY":"${BRAVE_API_KEY}"}},
-  "morph-mcp": {"scope":"user","command":"npx","args":["-y","@morphllm/morphmcp"],"env":{"MORPH_API_KEY":"${MORPH_API_KEY}","ENABLED_TOOLS":"${MORPH_ENABLED_TOOLS}"}},
   "pdf-reader-mcp": {"scope":"user","command":"npx","args":["@sylphx/pdf-reader-mcp"]},
   "sequentialthinking": {"scope":"user","command":"npx","args":["-y","@modelcontextprotocol/server-sequential-thinking"]},
   "filesystem": {"scope":"user","command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","${FILESYSTEM_MCP_ROOT}"]},

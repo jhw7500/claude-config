@@ -137,6 +137,100 @@ def test_writes_the_final_answer_payload_bytes_privately_and_reports_their_diges
     }
 
 
+def nested_exchange(controller, name, text):
+    sender = f"{controller}/{name}"
+    request = call("spawn_agent", {"task_name": name})
+    answer = final_answer(text, recipient=controller)
+    answer["payload"]["author"] = sender
+    answer["payload"]["content"][0]["text"] = (
+        f"Message Type: FINAL_ANSWER\nTask name: {controller}\nSender: {sender}\nPayload:\n{text}"
+    )
+    return [request, result(request, json.dumps({"task_name": sender})), answer]
+
+
+def nested_start(controller):
+    # A nested controller's own session record, and the event that ends its copy of the parent's history.
+    spawn_meta = {"agent_path": controller, "depth": 1, "parent_thread_id": OTHER_THREAD}
+    meta = session_meta(source={"subagent": {"thread_spawn": spawn_meta}})
+    meta["payload"].update(agent_path=controller, parent_thread_id=OTHER_THREAD)
+    return meta, {"type": "event_msg", "payload": {"type": "thread_settings_applied", "thread_id": THREAD}}
+
+
+@pytest.mark.parametrize("case,success", [
+    ("bare", True), ("absolute", True), ("followup", True),
+    ("sibling", False), ("same-leaf-elsewhere", False), ("other-controller", False),
+    ("inherited-only", False), ("wrong-recipient", False), ("wrong-author", False),
+])
+def test_nested_controller_selects_its_own_direct_child(tmp_path, case, success):
+    controller = "/root/transition313"
+    sender = f"{controller}/{AGENT}"
+    meta, start = nested_start(controller)
+    inherited = nested_exchange(controller, AGENT, "parent history")
+    exchange = nested_exchange(controller, AGENT, TERMINAL)
+    agent = AGENT
+    if case == "absolute":
+        agent = sender
+    elif case == "followup":
+        exchange = nested_exchange(controller, AGENT, "first") + follow_up(sender) + exchange[-1:]
+    elif case == "sibling":
+        agent = OTHER_AGENT
+    elif case == "same-leaf-elsewhere":
+        agent = f"/root/other/{AGENT}"
+    elif case == "other-controller":
+        start["payload"]["thread_id"] = OTHER_THREAD
+    elif case == "inherited-only":
+        exchange = []
+    elif case == "wrong-recipient":
+        exchange[-1]["payload"]["recipient"] = "/root/other"
+    elif case == "wrong-author":
+        exchange[-1]["payload"]["author"] = f"/root/other/{AGENT}"
+
+    response, output = extract(tmp_path, [*inherited, start, *exchange], head=[meta], agent=agent)
+    if success:
+        assert response.returncode == 0
+        assert output.read_bytes() == TERMINAL.encode()
+    else:
+        assert response.returncode != 0
+        assert not output.exists()
+
+
+@pytest.mark.parametrize("namespace", [None, "mcp__other"], ids=["missing", "other"])
+@pytest.mark.parametrize("case, expected", [
+    ("only request", "answer"),
+    ("follow-up answered", "answer"),
+    ("follow-up unanswered", "RESPONSE_PENDING"),
+    ("respawn unanswered", "RESPONSE_PENDING"),
+    ("follow-up not accepted", "RESPONSE_INVALID"),
+    ("follow-up by agent id", "RESPONSE_INVALID"),
+])
+def test_nested_controller_counts_a_request_whatever_its_namespace(tmp_path, case, expected, namespace):
+    controller = "/root/transition313"
+    sender = f"{controller}/{AGENT}"
+    meta, start = nested_start(controller)
+    first = nested_exchange(controller, AGENT, "first")
+    last = nested_exchange(controller, AGENT, TERMINAL)
+    earlier, latest = {
+        "only request": ([], last),
+        "follow-up answered": (first, [*follow_up(sender), last[-1]]),
+        "follow-up unanswered": (first, follow_up(sender)),
+        "respawn unanswered": (first, last[:-1]),
+        "follow-up not accepted": (first, follow_up(sender, output="unknown tool")),
+        "follow-up by agent id": (first, follow_up(AGENT_ID)),
+    }[case]
+    request = latest[0]["payload"]
+    del request["namespace"]
+    if namespace is not None:
+        request["namespace"] = namespace
+
+    response, output = extract(tmp_path, [start, *earlier, *latest], head=[meta])
+
+    if expected == "answer":
+        assert response.returncode == 0 and output.read_bytes() == TERMINAL.encode()
+    else:
+        assert response.returncode != 0 and expected.encode() in response.stderr
+        assert not output.exists()
+
+
 @pytest.mark.parametrize("target", [f"/root/{AGENT}", AGENT])
 def test_selects_the_answer_to_the_latest_follow_up(tmp_path, target):
     result, output = extract(tmp_path, [
