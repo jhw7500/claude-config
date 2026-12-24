@@ -488,7 +488,9 @@ producing wrong output the user should know about. Otherwise: log, don't
 act.
 
 When acting: small, clearly-additive, low-risk changes (a new rule, a
-clarification, a factual fix) may be applied directly. Substantial changes
+clarification, a factual fix) may be applied directly; the need check of the
+review (Step 5) covers rules from a review and staged drafts, not a single rule
+added under (2) or (3). Substantial changes
 (restructuring, new capabilities, changed methodology) and all new-skill
 creation: load `references/skill-authoring.md` first and follow its editing
 and staging rules. If an observation reveals a principle that applies to

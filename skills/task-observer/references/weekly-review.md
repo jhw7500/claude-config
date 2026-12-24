@@ -197,8 +197,10 @@ item that asks for a new rule (a factual fix needs no such check):
    When one misses it, ask three more and draft it when at least two of the six
    miss it. Leave the others out: list them in the report with their count ("3/3
    pass without the rule") as proposed declines, and keep their entries OPEN
-   until the user decides. A later review reuses that count unless the skill has
-   changed there. An approval that the user gave before the count was known does
+   until the user decides. When no agent missed any situation of the set, nothing
+   shows that the set can catch a miss: write "detection ability unconfirmed"
+   beside its counts. A later review reuses a count unless the skill has changed
+   there. An approval that the user gave before the count was known does
    not settle this: show the count and ask.
 3. After drafting, give the same situations to three fresh agents that read the
    edited skill. Reword or leave out a rule that two of them still miss. Ask one
