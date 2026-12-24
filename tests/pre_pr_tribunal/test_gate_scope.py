@@ -1,4 +1,4 @@
-"""Issue #312: the gate judges only a command whose text names a PR creation.
+"""Issues #312 and #365: the gate judges only a command whose text names a PR creation.
 
 ``test_command_without_*`` and ``test_code_the_text_does_not_show_*`` fail on
 code that judges every command. ``test_command_that_names_*`` is a preservation
@@ -24,6 +24,13 @@ from tests.pre_pr_tribunal.test_shell_scan import _TASK_TEMPORARY_START_BLOCK
         "T=/x/tool.sh; R=abc; $T run --id $R",
         "B=/x/build; find $B/conf -name '*.c'",
         "cp {a,b} /x",
+        # `gh` inside another word names no program (#365).
+        'for f in a b; do bash "$f" preflight; done',
+        "for s in a b; do npx playwright test $s; done",
+        "for n in a b; do echo $n right; done",
+        'L=/x/a.sh; bash -n "$L" through',
+        "for t in $GH_TOKEN; do echo $t; done",
+        "grep -c high $(ls)",
         pytest.param(_TASK_TEMPORARY_START_BLOCK, id="task-temporary-start-block"),
     ),
 )
@@ -63,6 +70,15 @@ def test_code_the_text_does_not_show_is_out_of_scope(tmp_path: Path, command: st
         pytest.param("gh pr x* new", id="gh"),
         pytest.param('g""h "$x" "$y"', id="gh-quoted"),
         pytest.param('. /x/env.sh; "$GH" "${ARGS[@]}"', id="gh-upper-case"),
+        pytest.param('g\\\nh "$x" "$y"', id="gh-two-lines"),
+        pytest.param('/usr/bin/gh pr "$x"', id="gh-path"),
+        pytest.param('${a}gh pr "$x"', id="gh-after-variable"),
+        pytest.param('$1gh pr "$x"', id="gh-after-positional"),
+        pytest.param('env -S"gh pr $x"', id="gh-after-option-quote"),
+        pytest.param("bash -c $'cd /x\\ngh pr '\"$x\"", id="gh-after-escape"),
+        pytest.param("bash -c $'cd /x\\x0agh pr '\"$x\"", id="gh-after-hex-escape"),
+        pytest.param("printf 'gh\\tpr\\tcreate' | bash", id="gh-before-escape"),
+        pytest.param('env -iSgh pr "$x"', id="gh-after-option-letters"),
         pytest.param("$a$b pr create --base master", id="pr-create"),
         pytest.param("$a$b pr new --base master", id="pr-new"),
         pytest.param("$a$b pr --base master create", id="pr-option-create"),
