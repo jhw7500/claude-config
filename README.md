@@ -31,6 +31,7 @@ source ~/.bashrc
   nudge·pre-PR tribunal 배포는 변경하지 않습니다.
 - **Backlog drain (Claude/Codex)**: 이미 승인된 단일 Task Claim을 durable checkpoint로 진행하는 공통 Skill이다. 전체 설치는 양쪽 runtime의 `skills/backlog-drain`과 `scripts/backlog-checkpoint.py`를 같은 저장소 소스에 연결한다. helper는 명시 argv와 JSON 파일 또는 stdin만 받고 `next_action`이나 임의 shell을 실행하지 않는다. 설치 검증은 임시 HOME에서 수행하며 `--launcher-only`에는 이 자산이 포함되지 않는다.
 - **Windows Terminal에서 빌드 서버 파일 열기**는 [호스트 매핑 설정과 클릭 검증 절차](docs/windows-file-links.md)를 참고한다.
+- **Windows PC 확인 (`win-ps`)**: `~/.claude/scripts/win-ps`가 SSH 별칭 `winpc`의 PC에서 PowerShell 스크립트를 실행한다. 별칭과 비밀번호 없는 키는 `~/.ssh/config`에 직접 준비하고 실제 주소는 저장소에 넣지 않는다. 사용법과 세션이 지킬 안전 규칙은 [windows-pc.md](claude-md/guidance/windows-pc.md)에 있다. 이 규칙은 지침이며 명령을 막는 장치는 아니다. 실제 PC로 하는 시험은 `WIN_PS_LIVE=1 python3 -m pytest tests/test_win_ps.py`로 실행한다.
 - **CLAUDE.md 전역지침 (env-aware)**: `~/.claude/CLAUDE.md`의 `claude-config:START/END` 블록만 관리 — 항상 `@global-guidance.md`, **notion MCP 있으면** `@CLAUDE-notion.md`, **`rtk` 있으면** `@RTK.md`를 자동 추가. **OMC 블록은 미변경**(inline/file-split 무관), 실행 전 `.bak` 백업
 - **훅 자동 배선**: `settings.json`에 멱등 추가 — `.bak` 백업, `statusLine`·기존 훅 보존
   - **항상**: `timestamp`(프롬프트/완료) · `stop-text-required`(조기종료 방지·한국어 최종 답변 검사) · `general-continuation`
