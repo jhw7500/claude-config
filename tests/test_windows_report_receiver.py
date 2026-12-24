@@ -1,4 +1,5 @@
 """Exercise the real loopback receiver with a stand-in for the Windows editor."""
+import errno
 import http.client
 import json
 import os
@@ -13,12 +14,6 @@ import pytest
 
 
 RECEIVER = Path(__file__).resolve().parents[1] / "scripts/windows-report-link.ps1"
-
-
-def available_port():
-    with socket.socket() as port_probe:
-        port_probe.bind(("127.0.0.1", 0))
-        return port_probe.getsockname()[1]
 
 
 def browser_request(port, method, path, headers):
@@ -56,8 +51,19 @@ NAVIGATION_HEADERS = {
 }
 
 
+def test_reserved_port_refuses_a_plain_bind_and_admits_the_receiver(reserved_port):
+    with socket.socket() as other:
+        with pytest.raises(OSError) as refused:
+            other.bind(("127.0.0.1", reserved_port))
+        assert refused.value.errno == errno.EADDRINUSE
+    with socket.socket() as receiver:
+        receiver.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        receiver.bind(("127.0.0.1", reserved_port))
+        receiver.listen()
+
+
 @pytest.mark.skipif(os.name != "posix" or not shutil.which("pwsh"), reason="requires POSIX and pwsh")
-def test_only_registered_report_opens_on_navigation(tmp_path):
+def test_only_registered_report_opens_on_navigation(tmp_path, reserved_port):
     record = {
         "id": "1020304050607080", "ssh_alias": "build.example.invalid",
         "path": "/work/테스트 문서(1).md", "line": 12, "column": 3,
@@ -72,7 +78,7 @@ def test_only_registered_report_opens_on_navigation(tmp_path):
     )
     editor.chmod(0o700)
     env = dict(os.environ, PATH=str(tmp_path) + os.pathsep + os.environ["PATH"], EDITOR_MARKER=str(marker))
-    port = available_port()
+    port = reserved_port
     proc = subprocess.Popen(["pwsh", "-NoProfile", "-File", str(RECEIVER), "-Record", str(approved), "-ListenPort", str(port)],
                             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     endpoint = "/r/" + record["id"]
@@ -99,7 +105,7 @@ def test_only_registered_report_opens_on_navigation(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "posix" or not shutil.which("pwsh"), reason="requires POSIX and pwsh")
-def test_registered_documents_open_without_restarting_receiver(tmp_path):
+def test_registered_documents_open_without_restarting_receiver(tmp_path, reserved_port):
     approved = tmp_path / "report.json"
     approved.write_text(json.dumps({
         "id": "1020304050607080", "ssh_alias": "build.example.invalid",
@@ -156,7 +162,7 @@ def test_registered_documents_open_without_restarting_receiver(tmp_path):
         ". $Receiver -Record $Record -ListenPort $ListenPort\n",
         encoding="ascii",
     )
-    port = available_port()
+    port = reserved_port
     proc = subprocess.Popen([
         "pwsh", "-NoProfile", "-File", str(wrapper), "-Receiver", str(RECEIVER),
         "-Record", str(approved), "-ListenPort", str(port),
