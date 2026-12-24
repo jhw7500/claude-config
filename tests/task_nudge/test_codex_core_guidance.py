@@ -23,6 +23,7 @@ CODEX_CORE_HEADINGS = [
     "## Unattended run on request — 승인 없는 진행 (전역)",
     "## Shrink the tribunal review unit — tribunal 심사 단위 축소 (전역)",
     "## Review and verification budget — 리뷰·검증 예산 (전역)",
+    "## Windows PC checks — Windows PC 확인 (전역)",
 ]
 # Claude-only sections, and sections Codex already receives through their own managed blocks.
 NOT_IN_CODEX_CORE = [

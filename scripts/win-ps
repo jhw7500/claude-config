@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# ssh 별칭 winpc가 가리키는 사용자 Windows PC에서 PowerShell 스크립트를 실행한다.
+# 사용법과 안전 규칙: claude-md/guidance/windows-pc.md
+set -u
+
+HOST_ALIAS=winpc
+# 실측: 130KB까지는 끝까지 전달됐고 200KB부터는 전송이 멈췄다.
+MAX_BYTES=100000
+
+usage() {
+  cat <<'EOF'
+사용법: win-ps [파일|-]
+  파일이나 표준 입력의 PowerShell 스크립트를 winpc에서 실행하고 출력과 종료 코드를 돌려준다.
+  예: win-ps check.ps1
+      win-ps <<'PS'
+      Get-PnpDevice -Class Ports
+      PS
+EOF
+}
+
+case "$#:${1-}" in
+  1:-h|1:--help) usage; exit 0 ;;
+  0:|1:-) if [ -t 0 ]; then usage >&2; exit 2; fi; source_file=/dev/stdin ;;
+  1:-*) echo "win-ps: 알 수 없는 옵션: $1" >&2; usage >&2; exit 2 ;;
+  1:*) source_file=$1 ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+work="$(mktemp -d)" || exit 1
+trap 'rm -rf -- "$work"' EXIT
+if ! cat -- "$source_file" > "$work/script"; then
+  echo "win-ps: 스크립트를 읽지 못했습니다: $source_file" >&2
+  exit 2
+fi
+bytes="$(stat -c %s -- "$work/script")"
+if [ "$bytes" -gt "$MAX_BYTES" ]; then
+  echo "win-ps: 스크립트가 ${bytes}바이트입니다. ${MAX_BYTES}바이트까지만 보낼 수 있습니다." >&2
+  exit 2
+fi
+
+# Windows sshd는 입력이 약 4KB를 넘으면 EOF를 전달하지 않는다. 그래서 길이를 명령에 넣고
+# 그만큼만 읽는다. 덜 받은 스크립트는 실행하지 않는다.
+# -EncodedCommand로 실행하면 오류와 경고가 XML로 나오므로 스트림을 받아 글자로 쓴다.
+bootstrap="$(cat <<'EOF'
+$ProgressPreference='SilentlyContinue'
+$OutputEncoding=New-Object Text.UTF8Encoding $false
+[Console]::OutputEncoding=$OutputEncoding
+function Read-WinPsInput($size){
+$buffer=New-Object byte[] $size;$got=0;$in=[Console]::OpenStandardInput()
+while($got -lt $size){$k=$in.Read($buffer,$got,$size-$got);if(!$k){break};$got+=$k}
+if($got -lt $size){[Console]::Error.WriteLine("win-ps: $size bytes expected, $got received; not run");exit 1}
+(New-Object IO.StreamReader((New-Object IO.MemoryStream(,$buffer)),$OutputEncoding)).ReadToEnd()}
+$WinPsScript=Read-WinPsInput @SIZE@
+$WinPsFailed=$false;$global:LASTEXITCODE=0
+try{&([ScriptBlock]::Create($WinPsScript)) *>&1|ForEach-Object{
+if($_ -is [Management.Automation.ErrorRecord]){
+if($_.FullyQualifiedErrorId -like 'NativeCommandError*'){[Console]::Error.WriteLine($_.ToString())}
+else{$WinPsFailed=$true;[Console]::Error.Write(($_|Out-String -Width 4096))}}
+elseif($_ -is [Management.Automation.InformationalRecord]){[Console]::Error.WriteLine($_.ToString())}
+else{$_}}}
+catch{$WinPsFailed=$true;[Console]::Error.Write(($_|Out-String -Width 4096))}
+if($LASTEXITCODE -band 255){exit $LASTEXITCODE}
+if($WinPsFailed -or $LASTEXITCODE){exit 1}
+EOF
+)"
+encoded="$(printf '%s' "${bootstrap/@SIZE@/$bytes}" | iconv -f UTF-8 -t UTF-16LE | base64 -w 0)" || exit 1
+
+# ssh는 접속 실패와 원격 종료 코드 255를 같은 값으로 돌려준다. 접속된 뒤에만 실행되는
+# LocalCommand로 둘을 구분한다. ssh가 %를 토큰으로 읽으므로 두 번 쓴다.
+printf -v mark '%q' "$work/connected"
+ssh -T \
+  -o BatchMode=yes -o ConnectTimeout=10 -o ControlPath=none \
+  -o PermitLocalCommand=yes -o "LocalCommand=: > ${mark//%/%%}" \
+  "$HOST_ALIAS" \
+  "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded" \
+  < "$work/script" &
+ssh_pid=$!
+stop() {
+  kill "$ssh_pid" 2>/dev/null
+  echo "win-ps: 중단했습니다. PC에서 시작한 프로그램은 계속 실행 중일 수 있습니다." >&2
+  exit "$1"
+}
+trap 'stop 129' HUP
+trap 'stop 130' INT
+trap 'stop 143' TERM
+wait "$ssh_pid"
+code=$?
+
+if [ ! -e "$work/connected" ]; then
+  echo "win-ps: ${HOST_ALIAS}에 접속하지 못했습니다. 스크립트는 실행하지 않았습니다." >&2
+  echo "win-ps: ~/.ssh/config에 ${HOST_ALIAS} 별칭이 있는지, PC가 켜져 있는지 확인하세요." >&2
+  [ "$code" -ne 0 ] || code=255
+elif [ "$code" -eq 255 ]; then
+  echo "win-ps: 종료 코드 255: 스크립트가 돌려준 값이거나 실행 중에 접속이 끊긴 것입니다." >&2
+fi
+exit "$code"
