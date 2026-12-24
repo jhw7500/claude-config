@@ -145,7 +145,9 @@ def test_intensity_is_announced_and_changed_only_on_the_users_request():
     assert "only when the user asks for another intensity in their own words" in step
     assert "Only when the user explicitly approves the lower value" in step
     assert "Never choose or suggest a value yourself" in step
-    assert "tell the user that their earlier approval lowered this round" in step
+    assert "Unless the user approved a lowering for this round" in step
+    assert "always run `intensity-grant --base \"$BASE\" --runtime \"$RUNTIME\" --revoke` right before that `begin`" in step
+    assert "When it prints `\"revoked\":true`, tell the user" in step
     guidance = (REPOSITORY_ROOT / "claude-md/guidance/tribunal-review-units.md").read_text()
     assert "고르라고 묻지 않고" in guidance
     for document in (text("SKILL.md"), text("references/auto-run.md"), guidance):
@@ -173,6 +175,23 @@ def test_reviewer_b_only_round_requires_both_pr_reviews():
     assert "tell the user which one before the merge" in step
     unattended = (REPOSITORY_ROOT / "claude-md/guidance/unattended-run.md").read_text()
     assert "after a round that only Reviewer B ran both the Claude" in unattended
+    items = numbered_steps(unattended)
+    assert "after a round that only Reviewer B ran, both reviews are among them" in " ".join(
+        items[7].split()
+    )
+    assert "or the Claude or the Codex review that item 7 needs cannot be requested" in " ".join(
+        items[8].split()
+    )
+
+
+def test_reviewer_b_judges_prose_itself_when_reviewer_a_does_not_run():
+    role = text("references/reviewer-b.md")
+    assert "belongs to Reviewer A" in role
+    step = numbered_steps(text("SKILL.md"))[5]
+    rule = step[step.index("contain `single-mode-reviewer-b-only`, tell Reviewer B"):]
+    assert "in its dispatch prompt that Reviewer A does not run in this round" in rule
+    assert "B itself judges every prose question that its role reference leaves to Reviewer A" in rule
+    assert "never passes one over as Reviewer A's" in rule
 
 
 def test_pass_places_pr_appendix_inside_impact_and_risks_field():

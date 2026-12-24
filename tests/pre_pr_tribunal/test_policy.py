@@ -408,14 +408,36 @@ def test_raising_source_to_iterative_uses_every_configured_reviewer(tmp_path):
     assert "single-mode-reviewer-b-only" not in verdict.policy.reasons
 
 
-def test_single_keeps_the_configured_reviewers_when_b_is_disabled(tmp_path):
-    repo = _repo(tmp_path, config="[reviewer.B]\nenabled = false\n")
+B_OFF = "[reviewer.B]\nenabled = false\n"
+C_ON = "[reviewer.C]\nenabled = true\n"
+DECLARED = '[unexecutable]\n"drivers/**" = "NO_SDK"\n'
+B_ONLY = "single-mode-reviewer-b-only"
+FORCED_B = "unexecutable-requires-reviewer-b"
+
+
+@pytest.mark.parametrize(("config", "active", "first_reasons"), (
+    (B_OFF, ("A",), ()),
+    (B_OFF + C_ON, ("A", "C"), ()),
+    # A declaration adds B to the reviewers the configuration chose.
+    (DECLARED + B_OFF, ("A", "B"), (FORCED_B,)),
+    (DECLARED + B_OFF + C_ON, ("A", "B", "C"), (FORCED_B,)),
+    (DECLARED, ("B",), (FORCED_B, B_ONLY)),
+    (C_ON, ("B",), (B_ONLY,)),
+    ("[reviewer.A]\nenabled = false\n", ("B",), (B_ONLY,)),
+))
+def test_single_narrows_to_b_only_when_the_configuration_enables_b(
+    tmp_path, config, active, first_reasons
+):
+    repo = _repo(tmp_path, config=config)
     _git(repo, "update-ref", "refs/remotes/origin/master", "HEAD")
     _write(repo, "src/app.py", "changed again\n")
     _git(repo, "commit", "-qam", "change source only")
-    verdict = begin_round(repo, base="master", runtime="codex", round_number=1, now=NOW)
-    assert verdict.policy.mode is ReviewMode.SINGLE
-    assert verdict.policy.active_reviewers == ("A",)
+    policy = begin_round(
+        repo, base="master", runtime="codex", round_number=1, now=NOW
+    ).policy
+    assert policy.mode is ReviewMode.SINGLE
+    assert policy.active_reviewers == active
+    assert policy.reasons == (*first_reasons, "source:src/app.py")
 
 
 def _policy_for(tmp_path, *paths):
@@ -466,6 +488,21 @@ def test_instruction_and_unlisted_text_files_stay_at_100(tmp_path, path):
     policy = _policy_for(tmp_path, path)
     assert policy.risk_floor == 100
     assert policy.active_reviewers == ("A", "B")
+
+
+@pytest.mark.parametrize("path", (
+    "docs/prompts/system.md", "docs/.claude/agents/x.md", "doc/skills/a/guide.md",
+))
+def test_instruction_directories_under_docs_stay_documentation(tmp_path, path):
+    policy = _policy_for(tmp_path, path)
+    assert policy.risk_floor == 0
+    design = Path(__file__).resolve().parents[2] / (
+        "docs/superpowers/specs/2026-09-17-pre-pr-tribunal-v2-design.md"
+    )
+    assert (
+        "outside `docs/` and `doc/`, prose under a hidden, `agents`, `commands`, "
+        "`hooks`, `prompts`, `rules`, or `skills` directory"
+    ) in design.read_text(encoding="utf-8")
 
 
 def test_sensitive_and_binary_changes_are_iterative(tmp_path):

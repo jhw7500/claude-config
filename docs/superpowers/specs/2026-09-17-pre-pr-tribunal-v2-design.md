@@ -53,7 +53,7 @@ Built-in classification cannot be lowered by repository configuration.
 | ---: | --- | --- |
 | 0 | off | content edits to `.md`, `.mdx`, `.rst`, or `.txt` files under `docs/` or `doc/` only |
 | 50 | single | ordinary recognized source or test changes; other `.md`, `.mdx`, or `.rst` prose such as a repository-root `README.md` |
-| 100 | iterative | tribunal/config/hooks/workflows/deploy/auth/data/dependency changes; installed instruction prose under `claude-md/`, `skills/`, or `commands/`; instruction files such as `CLAUDE.md`, `AGENTS.md`, or `SKILL.md` anywhere, and prose under a hidden, `agents`, `commands`, `hooks`, `prompts`, `rules`, or `skills` directory; rename/copy/type/unknown status; binary, symlink, submodule, or unknown paths |
+| 100 | iterative | tribunal/config/hooks/workflows/deploy/auth/data/dependency changes; installed instruction prose under `claude-md/`, `skills/`, or `commands/`; instruction files such as `CLAUDE.md`, `AGENTS.md`, or `SKILL.md` anywhere; outside `docs/` and `doc/`, prose under a hidden, `agents`, `commands`, `hooks`, `prompts`, `rules`, or `skills` directory; rename/copy/type/unknown status; binary, symlink, submodule, or unknown paths |
 
 Every changed path is classified, including both sides of a rename. The final
 floor is the maximum, also when the paths have different floors (#362; before
@@ -120,10 +120,11 @@ records `channel: relayed`, and the verdict records
 requester `human-relayed` instead of `human-direct`. The parser accepts only
 these two requesters for `human_grant`. Grants written before #166 carry no
 channel and are read as terminal grants. After recording a relayed grant the
-agent runs `begin` with no intensity arguments. When the user declines or
-withdraws a lowering it runs `intensity-grant --revoke`, which removes any
-earlier grant for the repository so that this answer is never overridden by an
-older grant.
+agent runs `begin` with no intensity arguments. Unless the user approved a
+lowering for this round, the agent runs `intensity-grant --revoke` right before
+`begin`. `policy-preview` does not read a stored grant, so an older one would
+otherwise start a lower mode than the one announced. When a grant was removed,
+the agent tells the user.
 
 Both paths are friction against policy-following agent mistakes, the threat
 model this design already states, not a security boundary: an agent running as
@@ -259,10 +260,12 @@ snapshot policy remains off.
 
 Only Reviewer B runs, whatever else the configuration enables, and the policy
 reasons record `single-mode-reviewer-b-only` (#362). A configuration that
-disables B keeps its own reviewers. The round is about half as long, but nobody
-reads the whole diff for correctness and security: in the records checked for
-#362, five of the six HIGH findings in this band came from Reviewer A alone. The
-skill therefore requires the Claude and Codex reviews on the PR.
+disables B keeps its own reviewers, and a declared pattern adds B to them. The
+round is about half as long, but nobody reads the whole diff for correctness and
+security: in the records checked for #362, five of the six HIGH findings in this
+band came from Reviewer A alone. The skill therefore requires the Claude and
+Codex reviews on the PR, and Reviewer B itself judges the prose questions its
+role reference leaves to Reviewer A.
 
 Only round 1 is valid. PASS permits PR creation. FAIL cannot be rerun on the
 same snapshot. After a committed fix changes the snapshot, a new round-1

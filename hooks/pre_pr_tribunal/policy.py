@@ -677,6 +677,15 @@ def resolve_policy(
         and not any(bool(value["enabled"]) for value in config.reviewers.values())
     ):
         raise model.SchemaError("CONFIG_INVALID")
+    # `single` is the light mode: Reviewer B runs the change, and the PR's own AI
+    # reviews read the diff. The committed value of B decides, like the check
+    # above: a configuration that disables B keeps its reviewers, and the override
+    # below then adds B to them instead of replacing them.
+    reviewer_b_only = mode is model.ReviewMode.SINGLE and bool(
+        config.reviewers["B"]["enabled"]
+    )
+    if reviewer_b_only:
+        reasons.insert(0, "single-mode-reviewer-b-only")
     # A declaration is enforced only through Reviewer B's sealed coverage, so a
     # config that declares one while disabling B would void it silently. `off`
     # dispatches no reviewer at all, so forcing there would record an override
@@ -691,24 +700,12 @@ def resolve_policy(
                 True
                 if request.fail_closed_reason is not None
                 or (key == "B" and requires_reviewer_b)
-                else bool(value["enabled"])
+                else bool(value["enabled"]) and (key == "B" or not reviewer_b_only)
             ),
             model=str(value["model"][runtime]),
         )
         for key, value in config.reviewers.items()
     }
-    # `single` is the light mode: Reviewer B runs the change, and the PR's own AI
-    # reviews read the diff. A configuration that disables B keeps its reviewers.
-    if (
-        mode is model.ReviewMode.SINGLE
-        and reviewers["B"].enabled
-        and any(reviewers[key].enabled for key in "AC")
-    ):
-        reviewers = {
-            key: model.ReviewerPolicy(enabled=key == "B", model=value.model)
-            for key, value in reviewers.items()
-        }
-        reasons.insert(0, "single-mode-reviewer-b-only")
     unique_reasons = tuple(dict.fromkeys(reasons))
     if len(unique_reasons) > MAX_POLICY_REASONS:
         unique_reasons = (*unique_reasons[: MAX_POLICY_REASONS - 1], "reason-limit")
