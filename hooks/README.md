@@ -96,7 +96,8 @@ fi
 새 스냅샷과 이전 verdict에 결합된 `re-review-preview`를 사용자에게 보여 준 뒤 명시적 답을
 받아 기록하며, 이전 intensity 승인이나 일반적인 계속 진행 지시는 이 grant를 대체하지 못한다.
 relayed grant는 에이전트가 사용자의 답을 기록했다는 증명이지 인간 존재의 암호학적 인증은 아니다.
-강도 선택에서 사용자가 별도로 **100 자동**을 선택하면, 새 실행의 시작 스냅샷·저장소/작업 경로·
+강도는 변경 경로가 자동으로 정하고 사용자에게는 결과만 알린다. 사용자가 다른 강도를 직접 요청할 때만
+승인을 받아 바꾼다. 사용자가 직접 **100 자동**을 요청하면, 새 실행의 시작 스냅샷·저장소/작업 경로·
 브랜치·base·runtime·policy·reviewer와 최대 3라운드에 결합된 `auto-run-grant`를 기록한다.
 숫자 `100`이나 일반적인 "진행" 답변은 이 동의를 만들지 않는다. 사용자가 현재 작업을 승인 없이
 진행하라고 명시하면 그 말이 동의이며, 범위와 중단 조건은 `claude-md/guidance/unattended-run.md`가 정한다. `auto-run-preview` → 동의 기록 →
@@ -190,10 +191,11 @@ malformed/unsafe grant, early-round blocker, incomplete review, ambiguous comman
 The legacy numeric selector is a compatibility interface, not a continuous review-depth control:
 `0=off`, `1..66=single`, and `67..100=iterative`. Scores within a band do not change review rounds or
 reviewer selection, but can still affect numeric policy floors and same-snapshot transition checks. The
-configured reviewer set is independent. In `policy-preview` and verdict JSON, interpret `risk_floor`,
+mode also selects reviewers: `single` runs Reviewer B alone unless the configuration disables it, and
+`iterative` runs the configured set. In `policy-preview` and verdict JSON, interpret `risk_floor`,
 `effective_intensity`, and `mode` as three distinct fields. Human approval should name the mode transition
-(such as `iterative -> single`) and explain that `off` skips review, `single` runs one decision round,
-and `iterative` allows up to three. The numeric value is only the backward-compatible encoding for that mode.
+(such as `iterative -> single`) and explain that `off` skips review, `single` runs one decision round
+with Reviewer B, and `iterative` allows up to three. The numeric value is only the backward-compatible encoding for that mode.
 
 Relayed grant는 기존 intensity grant와 마찬가지로 policy-following agent가 사용자 답을 기록한 운영
 증거이며 human presence의 암호학적 증명은 아니다.

@@ -40,8 +40,7 @@ question that offered it by name.
    it, the user's message is that request and approval, even though it came earlier. Every other
    condition of that rule stays: ownership and clean-worktree checks, the PR gate, evidence checks, and
    the scan for live rounds before an update.
-6. **Tribunal.** Report the `policy-preview` result instead of asking the intensity question. Keep the
-   computed floor and never lower it.
+6. **Tribunal.** Announce the `policy-preview` result. Keep the computed floor and never lower it.
    - Mode `iterative`, no round begun yet: this message is the explicit automatic choice of the
      `pre-pr-tribunal` skill's `references/auto-run.md`. Show its preview, then record `auto-run-grant`
      with the user's exact words as `--reason`; `--choice "100 자동"` is only the code the tool needs.
@@ -54,7 +53,8 @@ question that offered it by name.
      in a row, fix every remaining blocker at once inside the agreed scope without asking;
      splitting the change is a stop. After a PASS, leave non-blocking findings in the PR body and
      create the PR at the PASS HEAD.
-7. **PR.** Request the default PR reviews, then wait for them and for every CI run of the current head.
+7. **PR.** Request the default PR reviews, and after a round that only Reviewer B ran both the Claude
+   and the Codex review; then wait for them and for every CI run of the current head.
    Fix the findings worth fixing in one commit, including a CI failure this change caused, and request
    the reviews again. This one commit replaces the fix-round caps of other rules, also for security
    findings. Rerun a CI failure that this change did not cause once. Merge only when all of these

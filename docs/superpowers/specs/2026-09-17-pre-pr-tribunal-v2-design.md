@@ -52,19 +52,22 @@ Built-in classification cannot be lowered by repository configuration.
 | Floor | Mode | Examples |
 | ---: | --- | --- |
 | 0 | off | content edits to `.md`, `.mdx`, `.rst`, or `.txt` files under `docs/` or `doc/` only |
-| 50 | single | ordinary recognized source or test changes |
-| 100 | iterative | tribunal/config/hooks/workflows/deploy/auth/data/dependency changes; installed instruction prose under `claude-md/`, `skills/`, or `commands/`; rename/copy/type/unknown status; binary, symlink, submodule, mixed or unknown paths |
+| 50 | single | ordinary recognized source or test changes; other `.md`, `.mdx`, or `.rst` prose such as a repository-root `README.md` |
+| 100 | iterative | tribunal/config/hooks/workflows/deploy/auth/data/dependency changes; installed instruction prose under `claude-md/`, `skills/`, or `commands/`; instruction files such as `CLAUDE.md`, `AGENTS.md`, or `SKILL.md` anywhere, and prose under a hidden, `agents`, `commands`, `hooks`, `prompts`, `rules`, or `skills` directory; rename/copy/type/unknown status; binary, symlink, submodule, or unknown paths |
 
 Every changed path is classified, including both sides of a rename. The final
-floor is the maximum. Ambiguous Git metadata or classification errors resolve
-to 100.
+floor is the maximum, also when the paths have different floors (#362; before
+that, any mix resolved to 100). Ambiguous Git metadata or classification errors
+resolve to 100.
 
 "Documentation-only" means the floor-0 row above and nothing wider. Changing only
 Markdown files is not enough. Sensitive file names and path prefixes are checked
-before the documentation rule, so `docs/requirements-guide.md` is 100, and a
-`.md` file outside `docs/` or `doc/` is 100 as well: a repository-root
-`README.md` is an unknown path. Prose under `claude-md/`, `skills/`, and
-`commands/` is deliberately classified as configuration, not documentation.
+before the documentation rule, so `docs/requirements-guide.md` and
+`docs/CLAUDE.md` are 100. Prose outside `docs/` or `doc/` is 50, not 0: the
+instruction-file names cannot all be listed, so an unlisted one still gets one
+round instead of skipping review. A `.txt` file there stays an unknown path.
+Prose under `claude-md/`, `skills/`, and `commands/` is deliberately classified
+as configuration, not documentation.
 `install.sh` installs those files into `~/.claude/`, where they become the
 instructions every agent session runs under, so a wording change there is a
 behavior change (#160, option 2). A rename or copy is 100 even between two
@@ -106,26 +109,28 @@ pre-grant `risk_floor`, and its request has source `human_grant`, requester
 every parser, the PR gate's recomputation, and the INCONCLUSIVE restart rule
 check it. At N=0 the gate is the existing `skipped`, told apart by that source.
 
-A grant can also be relayed (#166). Before round 1 the controlling agent shows
-the `policy-preview` result in its own prompt and asks whether to keep the
-floor. Only when the user chooses a lower value does it run `intensity-grant
---relayed`, right after showing the preview; it needs no terminal. Neither path
+A grant can also be relayed (#166). Before round 1 the controlling agent
+announces the `policy-preview` result and does not ask for an intensity (#362).
+Only when the user asks for a lower one and approves that transition does it run
+`intensity-grant --relayed`, right after showing the preview; it needs no
+terminal. Neither path
 asks the user to retype a SHA: the grant binds the snapshot it was recorded for,
 so a head, base, diff or config that changes before `begin` voids it. The grant
 records `channel: relayed`, and the verdict records
 requester `human-relayed` instead of `human-direct`. The parser accepts only
 these two requesters for `human_grant`. Grants written before #166 carry no
 channel and are read as terminal grants. After recording a relayed grant the
-agent runs `begin` with no intensity arguments. When the user keeps the floor it
-runs `intensity-grant --revoke`, which removes any earlier grant for the
-repository so that a keep-floor answer is never overridden by an older grant.
+agent runs `begin` with no intensity arguments. When the user declines or
+withdraws a lowering it runs `intensity-grant --revoke`, which removes any
+earlier grant for the repository so that this answer is never overridden by an
+older grant.
 
 Both paths are friction against policy-following agent mistakes, the threat
 model this design already states, not a security boundary: an agent running as
 the same user can obtain a pseudo-terminal (for example with `script`), and a
 relayed grant is the agent's record of the user's answer. The skill contract
-forbids agents from choosing the value, asking again after the user keeps the
-floor, or running the terminal path.
+forbids agents from choosing or suggesting the value, or running the terminal
+path.
 
 ## Declared-unexecutable paths
 
@@ -251,6 +256,13 @@ report exists. The gate allows PR creation only while the recomputed exact
 snapshot policy remains off.
 
 ### single
+
+Only Reviewer B runs, whatever else the configuration enables, and the policy
+reasons record `single-mode-reviewer-b-only` (#362). A configuration that
+disables B keeps its own reviewers. The round is about half as long, but nobody
+reads the whole diff for correctness and security: in the records checked for
+#362, five of the six HIGH findings in this band came from Reviewer A alone. The
+skill therefore requires the Claude and Codex reviews on the PR.
 
 Only round 1 is valid. PASS permits PR creation. FAIL cannot be rerun on the
 same snapshot. After a committed fix changes the snapshot, a new round-1

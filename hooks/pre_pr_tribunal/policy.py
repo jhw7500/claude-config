@@ -85,6 +85,24 @@ _SOURCE_SUFFIXES = frozenset(
     }
 )
 _DOC_SUFFIXES = frozenset({".md", ".mdx", ".rst", ".txt"})
+# Outside docs/ a .txt file is often a manifest or a dependency list, so only
+# these suffixes count as prose there.
+_PROSE_SUFFIXES = frozenset({".md", ".mdx", ".rst"})
+# Prose an agent loads as instructions changes behavior, wherever it lies.
+_INSTRUCTION_BASENAMES = frozenset(
+    {
+        "agents.md",
+        "agents.override.md",
+        "claude.local.md",
+        "claude.md",
+        "copilot-instructions.md",
+        "gemini.md",
+        "skill.md",
+    }
+)
+_INSTRUCTION_DIRECTORIES = frozenset(
+    {"agents", "commands", "hooks", "prompts", "rules", "skills"}
+)
 _HIGH_PREFIXES = (
     ".codex/",
     ".config/",
@@ -158,7 +176,7 @@ def intensity_mode(value: int) -> model.ReviewMode:
     """Map the legacy 0..100 selector to its three actual review modes.
 
     Values within a band are compatibility scores, not a continuous review-
-    depth control; reviewer selection is configured independently.
+    depth control. `single` also narrows the configured reviewers to B.
     """
     if value == 0:
         return model.ReviewMode.OFF
@@ -537,10 +555,19 @@ def _path_floor(path: str) -> tuple[int, str]:
         return 100, f"dependency-or-deploy:{path}"
     if any(lower.startswith(prefix) for prefix in _HIGH_PREFIXES):
         return 100, f"sensitive-path:{path}"
+    if name in _INSTRUCTION_BASENAMES:
+        return 100, f"instruction-file:{path}"
     if lower.startswith(("docs/", "doc/")) and suffix in _DOC_SUFFIXES:
         return 0, f"documentation:{path}"
     if suffix in _SOURCE_SUFFIXES:
         return 50, f"source:{path}"
+    # The lists above cannot name every instruction file, so other prose still
+    # gets the one light round instead of skipping review.
+    if suffix in _PROSE_SUFFIXES and not any(
+        part.startswith(".") or part in _INSTRUCTION_DIRECTORIES
+        for part in lower.split("/")[:-1]
+    ):
+        return 50, f"prose:{path}"
     return 100, f"unknown-path:{path}"
 
 
@@ -628,9 +655,6 @@ def resolve_policy(
                 reasons.append(f"config:{pattern}:{configured}")
     if not floors:
         raise model.SchemaError("POLICY_INVALID")
-    if len(set(floors)) > 1:
-        floors.append(100)
-        reasons.append("mixed-risk-change")
     special, binary = _unsafe_git_kinds(root, snapshot)
     if special:
         floors.append(100)
@@ -673,6 +697,18 @@ def resolve_policy(
         )
         for key, value in config.reviewers.items()
     }
+    # `single` is the light mode: Reviewer B runs the change, and the PR's own AI
+    # reviews read the diff. A configuration that disables B keeps its reviewers.
+    if (
+        mode is model.ReviewMode.SINGLE
+        and reviewers["B"].enabled
+        and any(reviewers[key].enabled for key in "AC")
+    ):
+        reviewers = {
+            key: model.ReviewerPolicy(enabled=key == "B", model=value.model)
+            for key, value in reviewers.items()
+        }
+        reasons.insert(0, "single-mode-reviewer-b-only")
     unique_reasons = tuple(dict.fromkeys(reasons))
     if len(unique_reasons) > MAX_POLICY_REASONS:
         unique_reasons = (*unique_reasons[: MAX_POLICY_REASONS - 1], "reason-limit")
