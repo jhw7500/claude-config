@@ -52,7 +52,7 @@ fi
 |------|--------|------|
 | `carl-hook.py` | UserPromptSubmit | CARL 컨텍스트 브래킷, 도메인 규칙, 결정 기록을 주입 (외부 도구 유지) |
 | `notion-continuous-exec-hook.py` | UserPromptSubmit (배선 해제됨) | Notion 저장/불러오기 스킬 승인 응답 감지 시 "연속 실행" reminder 주입 |
-| `general-continuation-hook.py` | UserPromptSubmit | "한번에/끝까지/연속으로" 등 사용자의 연속 실행 의도 감지 시 reminder 주입. "승인 없이 알아서 머지까지"처럼 승인 없는 진행을 말하면 대신 `claude-md/guidance/unattended-run.md`를 안내. 요청인지 거절인지는 세션이 판단하며, 훅은 분명한 거절만 거른다 |
+| `general-continuation-hook.py` | UserPromptSubmit | "한번에/끝까지/연속으로" 등 사용자의 연속 실행 의도 감지 시 reminder 주입. "승인 없이 알아서 머지까지"처럼 승인 없는 진행을 말하면 대신 `claude-md/guidance/unattended-run.md`를 안내. 거절하는 말에도 같은 안내가 나오며, 요청인지 거절인지는 세션이 판단한다 |
 | `bg-task-progress-hook.py` | PreToolUse + PostToolUse (배선 해제됨) | Agent / Bash `run_in_background=true` 시작·완료 알림 강제 + statusLine 카운터 관리 |
 | `control-char-guard-hook.py` | PostToolUse | Edit/Write/MultiEdit/NotebookEdit 로 **기록한 내용**에 raw 제어문자(C0/DEL)가 섞이면 위치와 함께 경고 |
 | `verification-command-hygiene-hook.py` | PreToolUse: `Bash` | 실제 `|| echo` fallback에 결론 연결 표지(`→`/`뿐`)가 있으면 중립 출력으로 바꾸도록 경고 |

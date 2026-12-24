@@ -70,21 +70,12 @@ TRIGGER_PATTERNS = [
 
 
 # 승인 없이 진행하는 일에 관한 말. 규칙과 조건은 claude-md/guidance/unattended-run.md가 정하고, 여기서는 읽으라고만 한다.
+# 거절인지는 가려내지 않는다. 거절 표현은 다 적을 수 없고, "설치는 하지 마"처럼 일부만 빼는 요청까지 놓친다.
 UNATTENDED_PATTERN = re.compile(
-    r'(?:승인\s*(?:요청\s*)?없이|(?:묻지|물어보지)\s*(?:말고|않고)|(?<!재)확인\s*없이)(?=.{0,30}?(?:[까꺼]지|진행|계속|이어))'
-    r'|알아서(?=.{0,30}?[까꺼]지)',
+    r'(?:승인\s*(?:요청\s*)?없이|(?:묻지|물어보지)\s*(?:말고|않고)|(?<!재)확인\s*없이).{0,30}?(?:[까꺼]지|진행|계속|이어)'
+    r'|알아서.{0,30}?[까꺼]지',
     re.DOTALL,
 )
-# 거절 표현은 다 적을 수 없다. 위 말 뒤의 같은 절에 있는 분명한 것만 거르고, 나머지는 안내문의 조건에 맡긴다.
-CLAUSE_END = re.compile(r'[.!?,\n]|하되')
-REFUSAL_PATTERN = re.compile(r'하지\s*(?:는\s*)?(?:마|말)|(?<![까꺼])지\s*않|안\s*(?:돼|됩|됨|된|되(?!면))|금지|꺼\s*줘|그만|멈춰')
-
-
-def mentions_unattended_run(text: str) -> bool:
-    match = UNATTENDED_PATTERN.search(text)
-    return bool(match) and not REFUSAL_PATTERN.search(CLAUSE_END.split(text[match.end():], maxsplit=1)[0])
-
-
 UNATTENDED_REMINDER = """<system-reminder>
 [UNATTENDED-RUN] 승인 없이 진행하는 일에 관한 말이 있다. 이 훅은 승인을 만들지 않는다. 요청인지 거절인지는 사용자의 말을 직접 읽고 판단한다.
 
@@ -143,7 +134,7 @@ def main() -> int:
     if len(text) > 400:
         return 0
 
-    if mentions_unattended_run(text):
+    if UNATTENDED_PATTERN.search(text):
         sys.stdout.write(UNATTENDED_REMINDER)
         sys.stdout.flush()
         return 0

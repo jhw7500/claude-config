@@ -196,6 +196,12 @@ def test_skill_treats_the_message_as_the_request_it_asks_for():
         "걱정하지 말고 승인 없이 머지까지 진행해",
         "중간에 멈추지 말고 알아서 머지까지 해",
         "승인 없이 머지까지 진행하고 안 되면 알려줘",
+        "승인 없이 머지까지 진행하고 설치는 하지 마",
+        "승인 없이 머지까지 진행해 설치는 하지 마",
+        "승인 없이 머지는 하지 말고 PR까지만 진행해",
+        "승인 없이 끝까지 진행하고 설치는 하지 마",
+        "승인 없이 끝까지 해 안 되는 건 나중에 알려줘",
+        "묻지 말고 머지까지 해 중간에 멈춰 서지 말고",
     ],
 )
 def test_continuation_hook_points_to_the_rule(prompt):
@@ -209,24 +215,28 @@ def test_continuation_hook_points_to_the_rule(prompt):
 @pytest.mark.parametrize(
     "prompt",
     [
-        "승인 없이 머지하지 마",
         "승인 없이 진행하지 말고 물어봐",
         "알아서 머지까지 하지는 마",
         "묻지 말고 머지까지 하지는 말아줘",
-        "승인 없이 머지하면 안 돼",
         "승인 없이 진행하면 안 됩니다",
         "승인 없이 머지까지 진행하면 안 된다",
         "승인 없이 머지까지 진행하면 안됨",
         "승인 없이 진행하지 않도록 해",
         "승인 없이 머지까지 하지 않도록 해",
         "승인 없이 진행하는 모드는 꺼줘",
-        "알아서 해",
-        "진행",
-        "권장으로",
+        "승인 없이 끝까지 하지 마",
     ],
 )
-def test_continuation_hook_ignores_refusals_and_ordinary_answers(prompt):
-    assert "[UNATTENDED-RUN]" not in continuation(prompt)
+def test_continuation_hook_leaves_a_refusal_to_the_reader(prompt):
+    output = continuation(prompt)
+    assert "[CONTINUOUS-EXEC]" not in output
+    assert "요청인지 거절인지는 사용자의 말을 직접 읽고 판단한다" in output
+    assert "거절, 끄거나 멈추라는 말, 질문, 설명이면 시작하지 않는다" in output
+
+
+@pytest.mark.parametrize("prompt", ["승인 없이 머지하지 마", "승인 없이 머지하면 안 돼", "알아서 해", "진행", "권장으로"])
+def test_continuation_hook_ignores_ordinary_answers(prompt):
+    assert continuation(prompt) == ""
 
 
 def test_ordinary_keep_going_keeps_the_one_round_boundary():
