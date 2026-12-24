@@ -1488,6 +1488,10 @@ recount it and open each cited line: the problem a finding points at is usually
 real, while the supporting detail — the count, the line it cites — is where it
 goes wrong. Dense `file:line` evidence is a signal of accuracy, not a
 guarantee; the sentence you copy into the artifact stays your responsibility.
+This also holds for a finding you leave unfixed and pass on: its impact
+sentence ("fix before first use") sets your human partner's priority. Run the
+cheapest check of that impact first, or write "reviewer's claim, not checked
+by me" beside it.
 
 **A predictor of a later step's refusals is an invariant you cannot
 enumerate.** When a read-only check is meant to predict every refusal of a

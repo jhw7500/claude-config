@@ -220,13 +220,31 @@ act of memory.
    If it fires, increment past all existing numbers and re-check (and log a
    meta-observation — it signals a parallel-session collision).
 
+   Then append the whole entry with one write. `$entry` is one temporary
+   file that holds a blank line, the header and the body:
+
+   ```bash
+   if grep -q "^### Observation ${PROPOSED}:" "$entry" &&
+      grep -q '^\*\*Status:\*\*' "$entry" &&
+      grep -q '^\*\*Principle:\*\* .' "$entry"; then
+     cat "$entry" >> log.md
+   else
+     echo "NOT APPENDED: header, Status or Principle line missing"; exit 1
+   fi
+   ```
+
+   A group such as `{ printf header; cat body; } >> log.md` leaves a header
+   without a body when its second command fails, and the count in step 3
+   still reports 1.
+
 3. *Post-write verification:* after appending, count occurrences of the
    number; if >1, a parallel writer collided between check and write —
    renumber YOUR entry to max+1. Identify your entry from your own append
    operation (capture the file's line count immediately before and after
-   your `>>`; your entry starts at the old line count + 1) — do NOT
-   re-grep and take the last occurrence, which may be a colliding writer's
-   entry appended after yours. After any `sed` renumber, re-read the
+   your `>>`; your header is the first `### Observation` line after the
+   old line count) — do NOT re-grep the whole file and take the last
+   occurrence, which may be a colliding writer's entry appended after
+   yours. After any `sed` renumber, re-read the
    affected line to confirm the substitution actually took effect — a
    line-addressed `s///` whose target shifted finds no match and still
    exits 0. Pre-write catches stale reads; only a post-write check catches
@@ -368,6 +386,16 @@ stay visible in the review queue. A validated bundle alone never earns
 and a read-back of the live skill confirm the intended change. Report staged
 and installed counts separately; retain pending bundles until installed or
 explicitly declined.
+
+**Before an installation, list the drafts in every `skill-updates/` folder**,
+not only the newest draft or the ones a report names. Each workspace can have
+its own folder and the scheduler's output root has another, so search for them:
+`find ~/.claude/projects <parent of your repositories> -type d -name skill-updates`.
+Compare each draft with the live skill. In the message to the user, name the
+folders you found and give one line per draft that is not live: its date, its
+number of observations, and whether it is installed now, replaced by a later
+draft (name it), declined (with the date), or still waiting. A draft that later
+reports mention only in passing is otherwise forgotten.
 
 ## Archival on Write
 
