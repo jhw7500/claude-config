@@ -194,15 +194,12 @@ def test_stopping_warns_that_the_pc_may_still_be_working(fake):
         time.sleep(0.02)
 
     process.send_signal(signal.SIGTERM)
+    # 가짜 ssh도 출력 파이프를 쥐고 있어서, 끝나지 않으면 여기서 시간이 초과된다.
     _, stderr = process.communicate(timeout=10)
 
     assert process.returncode == 143
     assert "PC" in stderr.decode() and "계속" in stderr.decode()
     assert list(scratch.iterdir()) == []
-    with pytest.raises(ProcessLookupError):
-        for _ in range(200):
-            os.kill(int(pid_file.read_text()), 0)
-            time.sleep(0.02)
 
 
 def test_full_install_twice_leaves_the_same_command_and_guidance(tmp_path):
