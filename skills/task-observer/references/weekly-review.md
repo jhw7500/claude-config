@@ -49,8 +49,8 @@ the observation proposes a NEW skill (naming/scope/type/licence need the
 user); (2) it removes or substantially restructures existing content; (3)
 it self-flags uncertainty ("not sure if…", "worth discussing…"); (4) two
 observations conflict. A scheduled run should still apply every
-non-escalated item — a review that applies nothing is just a report
-generator.
+non-escalated item except a rule that Step 5 leaves out — a review that applies
+nothing and has no counts for it is just a report generator.
 
 ## Steps
 
@@ -181,12 +181,44 @@ above and continue.
 **Step 4 — cross-check principles.** Flag every skill that doesn't yet
 comply with each active cross-cutting principle.
 
-**Step 5 — apply.** For each skill with approved/non-escalated items,
-produce an updated SKILL.md: integrate insights into the sections where
-they belong (never append an observations list at the bottom); preserve
-structure, voice, and attribution; place new rules where they logically
-live. Follow the editing rules in `references/skill-authoring.md` (live
-file as base, staging, diff-before-overwrite).
+**Step 5 — check the need, then apply.** A rule whose wording is new to the
+skill is not always a behaviour that is missing: of 40 rules that the review of
+2026-12-14 drafted, agents that had read only the current skill already answered
+38 as the rule asks (claude-config issue #371). For every approved/non-escalated
+item that asks for a new rule (a factual fix needs no such check):
+
+1. Write a situation that calls for the behaviour without naming the rule, and
+   the line that an answer must contain to pass. Fix both before you read any
+   answer. Do not put two situations side by side when one gives away the other,
+   and add one for a rule that the skill already has, as a control: when agents
+   miss it, the situations are at fault, so rewrite them and ask again.
+2. Give the situations to three fresh agents that read only the current skill,
+   its reference files included. Draft a rule when at least two of them miss it.
+   When one misses it, ask three more and draft it when at least two of the six
+   miss it. Leave the others out: list them in the report with their count ("3/3
+   pass without the rule") as proposed declines, and keep their entries OPEN
+   until the user decides. A later review reuses that count unless the skill has
+   changed there. An approval that the user gave before the count was known does
+   not settle this: show the count and ask.
+3. After drafting, give the same situations to three fresh agents that read the
+   edited skill. Reword or leave out a rule that two of them still miss. Ask one
+   more for contradictions among the new rules and with every other file of the
+   skill.
+
+Record the situations, the pass lines and the counts in the review report, not
+in a file of their own. A situation points at its rule, so a pass shows that
+agents know the behaviour, not that they notice the moment. When agents pass but
+the observation is about a step that was forgotten, or, whatever the count, when
+it says that an existing rule was broken, propose a check or a tool instead of
+more text. When no agent can be started, draft the rules as before and say in
+the report that the need was not checked.
+
+For each skill with items left, produce an updated SKILL.md: integrate
+insights into the sections where they belong (never append an observations
+list at the bottom); preserve structure, voice, and attribution; place new
+rules where they logically live. Follow the editing rules in
+`references/skill-authoring.md` (live file as base, staging,
+diff-before-overwrite).
 
 **Step 6 — mark STAGED.** After validating the delivered bundle, record:
 `STAGED (YYYY-MM-DD) — <bundle path>; installation pending`.

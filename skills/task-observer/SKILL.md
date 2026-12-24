@@ -395,7 +395,10 @@ Compare each draft with the live skill. In the message to the user, name the
 folders you found and give one line per draft that is not live: its date, its
 number of observations, and whether it is installed now, replaced by a later
 draft (name it), declined (with the date), or still waiting. A draft that later
-reports mention only in passing is otherwise forgotten.
+reports mention only in passing is otherwise forgotten. When the report of a
+draft does not say how agents without the new text answered, run that check
+(`references/weekly-review.md`, Step 5) before you copy the draft, and let the
+user decide with the counts which of its rules to install.
 
 ## Archival on Write
 
