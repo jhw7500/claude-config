@@ -374,10 +374,20 @@ def _split_cd_prefix(command: str) -> tuple[str, str] | None:
 # The gate prevents mistakes; it is not a boundary against a command that hides
 # what it runs. So it judges only a command whose text shows a PR creation, and
 # a scan refusal cannot stop one that shows none (issue #312).
-_PR_CREATION_NAME = re.compile(r"gh|\bpr\b.{0,200}?\b(?:create|new)\b")
+#
+# `gh` counts as a word, not inside `right` (issue #365). It is sought in the
+# command as written, because in `-S"gh` or `/x\ngh` a quote or a backslash is
+# what sets it apart. After `\`, `$` or `-` a word may open with an escape, a
+# parameter or option letters, so there `gh` also counts at the end of the word.
+_GH_NAME = re.compile(
+    r"(?:(?<![a-z0-9_])|[\\$-][a-z0-9_]*?)g(?:\\\n|[\"'\\])*h(?![a-z0-9_])"
+)
+_PR_CREATION_NAME = re.compile(r"\bpr\b.{0,200}?\b(?:create|new)\b")
 
 
 def _names_pr_creation(command: str) -> bool:
+    if _GH_NAME.search(command.lower()) is not None:
+        return True
     # A backslash-newline pair joins the text around it, so it goes first.
     text = re.sub(r"\\\n|[\"'\\]", "", command).replace("\n", " ").lower()
     return _PR_CREATION_NAME.search(text) is not None

@@ -112,9 +112,10 @@ PASS·INCONCLUSIVE·미검증 증거·quota/실행 실패·무결성 오류·상
 않으며 이미 시작한 reviewer와 증거는 안전하게 보존한다.
 
 설치기는 Claude의 `Bash` matcher와 Codex의 matcherless `PreToolUse` group, 양쪽의
-`UserPromptSubmit` 안내 group을 한 transaction으로 추가한다. 따옴표·역슬래시·줄 이음을 빼고 나머지
-줄바꿈을 공백으로 읽었을 때 `gh`도, 단어 `pr` 뒤 200자 안의 단어 `create`·`new`도 없는 command는 판정하지
-않는다(대소문자 무시). 이 gate는 실수를 막기 위한 것이라 `bash < file`처럼 실행할 내용이 보이지 않거나 이름을
+`UserPromptSubmit` 안내 group을 한 transaction으로 추가한다. 단어 `gh`가 없고, 따옴표·역슬래시·줄 이음을
+빼고 나머지 줄바꿈을 공백으로 읽었을 때 단어 `pr` 뒤 200자 안에 단어 `create`·`new`도 없는 command는 판정하지
+않는다(대소문자 무시). `right`나 `GH_TOKEN`처럼 다른 단어 속의 `gh`는 세지 않는다. 따옴표·역슬래시·줄 이음으로
+쪼갠 `gh`와, 역슬래시·`$`·`-` 바로 뒤에서 시작해 `gh`로 끝나는 단어(`-Sgh`)는 센다. 이 gate는 실수를 막기 위한 것이라 `bash < file`처럼 실행할 내용이 보이지 않거나 이름을
 변수나 ANSI-C 표기로 모두 숨긴 command는 막지 않는다. 관련 없는 command와 current
 pass verdict에 결합된 direct PR command에는 adapter가 아무
 decision도 출력하지 않는다. direct 후보가 모호하거나 현재 verdict가 없거나 안전하지 않으면
