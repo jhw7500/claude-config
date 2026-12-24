@@ -1302,7 +1302,7 @@ def _intensity_grant(cwd, arguments, *, wall_clock=utc_now):
         f"  proposed effective_intensity: {value}  resulting mode: {requested_mode.value}\n"
         f"  mode transition from floor: {floor_mode.value} -> {requested_mode.value}\n"
         "  mapping: 0=off, 1-66=single, 67-100=iterative\n"
-        "  off skips review; single runs one decision round; iterative allows up to three decision rounds\n"
+        "  off skips review; single runs one decision round with Reviewer B; iterative allows up to three decision rounds\n"
         "  scores within a mode do not change review depth or reviewer selection\n"
         "  numeric scores can still affect policy floors and same-snapshot transition checks\n"
         f"  reasons: {', '.join(policy.reasons)}\n"

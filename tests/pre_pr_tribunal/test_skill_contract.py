@@ -137,6 +137,68 @@ def test_one_request_stops_after_one_round_and_requires_a_new_request_for_follow
     assert "an intensity grant or earlier general instruction" in skill.lower()
 
 
+def test_intensity_is_announced_and_changed_only_on_the_users_request():
+    step = numbered_steps(text("SKILL.md"))[3]
+    assert "the changed paths decide the intensity" in step
+    assert "do not ask the user to choose it" in step
+    assert "without waiting for an answer about the intensity" in step
+    assert "only when the user asks for another intensity in their own words" in step
+    assert "Only when the user explicitly approves the lower value" in step
+    assert "Never choose or suggest a value yourself" in step
+    assert "Unless the user approved a lowering for this round" in step
+    assert "always run `intensity-grant --base \"$BASE\" --runtime \"$RUNTIME\" --revoke` right before that `begin`" in step
+    assert "When it prints `\"revoked\":true`, tell the user" in step
+    restart = text("SKILL.md")
+    restart = restart[restart.index("When one is there before a new round 1"):]
+    assert restart.index("`intensity-grant` revocation") < restart.index("run `re-review-preview`")
+    guidance = (REPOSITORY_ROOT / "claude-md/guidance/tribunal-review-units.md").read_text()
+    assert "고르라고 묻지 않고" in guidance
+    for document in (text("SKILL.md"), text("references/auto-run.md"), guidance):
+        assert "100 유지" not in document
+        assert "intensity question" not in document
+        assert "강도 질문" not in document
+
+
+def test_automatic_run_starts_only_from_the_users_own_words():
+    skill = text("SKILL.md")
+    assert "Do not ask which way to run: the default is one round." in skill
+    assert "starts only when the user asks for it in their own words" in skill
+    assert "before you record the grant, show active reviewers" in skill
+    assert "Before you record the grant, show the installed" in text("references/auto-run.md")
+
+
+def test_reviewer_b_only_round_requires_both_pr_reviews():
+    from pre_pr_tribunal import policy
+
+    marker = "single-mode-reviewer-b-only"
+    assert marker in Path(policy.__file__).read_text(encoding="utf-8")
+    step = numbered_steps(text("SKILL.md"))[8]
+    assert f"When the bound policy's reasons contain `{marker}`" in step
+    assert "Request both the Claude and the Codex review on that PR" in step
+    assert "tell the user which one before the merge" in step
+    unattended = (REPOSITORY_ROOT / "claude-md/guidance/unattended-run.md").read_text()
+    assert "after a round that only Reviewer B ran both the Claude" in unattended
+    items = numbered_steps(unattended)
+    assert "after a round that only Reviewer B ran, both reviews are among them" in " ".join(
+        items[7].split()
+    )
+    assert "or the Claude or the Codex review that item 7 needs cannot be requested" in " ".join(
+        items[8].split()
+    )
+
+
+def test_reviewer_b_judges_prose_itself_when_reviewer_a_does_not_run():
+    role = text("references/reviewer-b.md")
+    assert "belongs to Reviewer A" in role
+    step = numbered_steps(text("SKILL.md"))[5]
+    rule = step[step.index("contain `single-mode-reviewer-b-only`, tell Reviewer B"):]
+    assert "in its dispatch prompt that Reviewer A does not run in this round" in rule
+    assert "B itself judges every prose question that its role reference leaves to Reviewer A" in rule
+    assert "never passes one over as Reviewer A's" in rule
+    assert "budget did not reach goes into its report as an `unverified` claim" in rule
+    assert "`BUDGET_EXHAUSTED:` reason" in rule
+
+
 def test_pass_places_pr_appendix_inside_impact_and_risks_field():
     step = numbered_steps(text("SKILL.md"))[8]
     assert "append non-empty `pr_appendix` to the PR body" not in step

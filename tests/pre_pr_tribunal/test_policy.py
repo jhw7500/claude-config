@@ -151,6 +151,14 @@ def _finding(identifier, reviewer, severity="HIGH"):
     }
 
 
+def _executed_finding(identifier, severity="HIGH"):
+    """A Reviewer B finding that cites the execution `_report` adds for B."""
+    return {
+        **_finding(identifier, "B", severity=severity),
+        "execution_ids": ["B-R1-E999"],
+    }
+
+
 def _seal_empty(repo, verdict):
     for key in verdict.policy.active_reviewers:
         submit_reviewer_report(
@@ -209,8 +217,6 @@ def test_only_documentation_paths_are_off(tmp_path):
     assert evaluate_gate(docs, BOUND_COMMAND).code is GateCode.PASS
 
     for index, path in enumerate((
-        "notes/guide.md",
-        "README.md",
         "skills/pre-pr-tribunal/SKILL.md",
         "commands/review.md",
         "config/security.yaml",
@@ -370,17 +376,158 @@ def test_root_build_configuration_cannot_be_classified_as_documentation(tmp_path
     assert decision.code is GateCode.REVIEW_INCOMPLETE
 
 
-def test_default_source_is_single_with_a_b_only(tmp_path):
+def test_default_source_is_single_with_reviewer_b_only(tmp_path):
     repo = _repo(tmp_path)
     verdict = begin_round(repo, base="master", runtime="codex", round_number=1, now=NOW)
     assert verdict.policy.mode is ReviewMode.SINGLE
-    assert verdict.policy.active_reviewers == ("A", "B")
+    assert verdict.policy.active_reviewers == ("B",)
+    assert "single-mode-reviewer-b-only" in verdict.policy.reasons
     assert verdict.policy.reviewers["A"].model != verdict.policy.reviewers["B"].model
-    assert verdict.reviewers["C"].status == "disabled"
-    with pytest.raises(SchemaError, match="^REVIEWER_DISABLED$"):
-        submit_reviewer_report(
-            repo, reviewer=Reviewer.C, raw=_report(verdict, "C"), now=NOW
-        )
+    for key, role in (("A", Reviewer.A), ("C", Reviewer.C)):
+        assert verdict.reviewers[key].status == "disabled"
+        with pytest.raises(SchemaError, match="^REVIEWER_DISABLED$"):
+            submit_reviewer_report(
+                repo, reviewer=role, raw=_report(verdict, key), now=NOW
+            )
+    submit_reviewer_report(
+        repo, reviewer=Reviewer.B, raw=_report(verdict, "B"), now=NOW
+    )
+    assert finalize_round(repo, now=NOW).gate.status is GateStatus.PASS
+    assert evaluate_gate(repo, BOUND_COMMAND).code is GateCode.PASS
+
+
+def test_raising_source_to_iterative_uses_every_configured_reviewer(tmp_path):
+    verdict = begin_round(
+        _repo(tmp_path), base="master", runtime="codex", round_number=1,
+        intensity_values=("100",), intensity_requester="maintainer",
+        intensity_reason="wider review", now=NOW,
+    )
+    assert verdict.policy.risk_floor == 50
+    assert verdict.policy.mode is ReviewMode.ITERATIVE
+    assert verdict.policy.active_reviewers == ("A", "B")
+    assert "single-mode-reviewer-b-only" not in verdict.policy.reasons
+
+
+B_OFF = "[reviewer.B]\nenabled = false\n"
+C_ON = "[reviewer.C]\nenabled = true\n"
+DECLARED = '[unexecutable]\n"drivers/**" = "NO_SDK"\n'
+B_ONLY = "single-mode-reviewer-b-only"
+FORCED_B = "unexecutable-requires-reviewer-b"
+
+
+@pytest.mark.parametrize(("config", "active", "first_reasons"), (
+    (B_OFF, ("A",), ()),
+    (B_OFF + C_ON, ("A", "C"), ()),
+    # A declaration adds B to the reviewers the configuration chose.
+    (DECLARED + B_OFF, ("A", "B"), (FORCED_B,)),
+    (DECLARED + B_OFF + C_ON, ("A", "B", "C"), (FORCED_B,)),
+    (DECLARED, ("B",), (FORCED_B, B_ONLY)),
+    (C_ON, ("B",), (B_ONLY,)),
+    ("[reviewer.A]\nenabled = false\n", ("B",), (B_ONLY,)),
+))
+def test_single_narrows_to_b_only_when_the_configuration_enables_b(
+    tmp_path, config, active, first_reasons
+):
+    repo = _repo(tmp_path, config=config)
+    _git(repo, "update-ref", "refs/remotes/origin/master", "HEAD")
+    _write(repo, "src/app.py", "changed again\n")
+    _git(repo, "commit", "-qam", "change source only")
+    policy = begin_round(
+        repo, base="master", runtime="codex", round_number=1, now=NOW
+    ).policy
+    assert policy.mode is ReviewMode.SINGLE
+    assert policy.active_reviewers == active
+    assert policy.reasons == (*first_reasons, "source:src/app.py")
+
+
+def _policy_for(tmp_path, *paths):
+    repo = _repo(tmp_path, path=paths[0])
+    for path in paths[1:]:
+        _write(repo, path, "feature\n")
+    if paths[1:]:
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-qm", "more paths")
+    return begin_round(
+        repo, base="master", runtime="codex", round_number=1, now=NOW
+    ).policy
+
+
+@pytest.mark.parametrize(("paths", "floor"), (
+    (("src/app.py", "docs/guide.md"), 50),
+    (("docs/guide.md", "README.md"), 50),
+    (("src/app.py", "README.md", "tests/test_app.py"), 50),
+    (("src/app.py", "hooks/check.py"), 100),
+    (("docs/guide.md", "requirements.txt"), 100),
+    (("src/app.py", "data.bin2"), 100),
+    (("docs/guide.md", "docs/CLAUDE.md"), 100),
+))
+def test_mixed_paths_take_the_highest_floor(tmp_path, paths, floor):
+    policy = _policy_for(tmp_path, *paths)
+    assert policy.risk_floor == floor
+    assert "mixed-risk-change" not in policy.reasons
+
+
+@pytest.mark.parametrize("path", (
+    "README.md", "CHANGELOG.md", "notes/guide.md", "pkg/guide.mdx", "pkg/guide.rst",
+))
+def test_prose_outside_docs_gets_one_light_round(tmp_path, path):
+    policy = _policy_for(tmp_path, path)
+    assert policy.risk_floor == 50
+    assert policy.active_reviewers == ("B",)
+    assert f"prose:{path}" in policy.reasons
+
+
+@pytest.mark.parametrize("path", (
+    "CLAUDE.md", "docs/CLAUDE.md", "pkg/AGENTS.md", "AGENTS.override.md",
+    "GEMINI.md", "bundle/SKILL.md", ".claude/agents/reviewer.md",
+    ".github/copilot-instructions.md", ".github/pull_request_template.md",
+    "tools/skills/review/guide.md", "tools/Prompts/system.md", "pkg/rules/style.md",
+    "pkg/hooks/notes.md", "claude-md/guidance/rule.md", "notes.txt", "payload/manifest.txt",
+    "codex-skills/handoff-resume/references/extra.md",
+))
+def test_instruction_and_unlisted_text_files_stay_at_100(tmp_path, path):
+    policy = _policy_for(tmp_path, path)
+    assert policy.risk_floor == 100
+    assert policy.active_reviewers == ("A", "B")
+
+
+@pytest.mark.parametrize("path", (
+    "docs/prompts/system.md", "docs/.claude/agents/x.md", "doc/skills/a/guide.md",
+))
+def test_instruction_directories_under_docs_stay_documentation(tmp_path, path):
+    policy = _policy_for(tmp_path, path)
+    assert policy.risk_floor == 0
+    design = Path(__file__).resolve().parents[2] / (
+        "docs/superpowers/specs/2026-09-17-pre-pr-tribunal-v2-design.md"
+    )
+    assert (
+        "outside `docs/` and `doc/`, prose under a hidden, `agents`, `commands`, "
+        "`hooks`, `prompts`, `rules`, or `skills` directory"
+    ) in design.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("path", (
+    "install.sh", "tools/install-hooks.py", "pkg/installer.py", "tools/uninstall.sh",
+    "tools/deploy_prod.sh", "pkg/deployment.yaml",
+    ".gitlab-ci.yml", ".circleci/config.yml", ".github/actions/deploy/action.yml",
+    "azure-pipelines.yml", "bitbucket-pipelines.yml",
+    "src/auth/login.py", "app/migrations/0001_drop.sql", "pkg/deploy/run.go",
+    "stack/infra/main.ts",
+))
+def test_installer_ci_auth_and_migration_sources_are_100_at_any_depth(tmp_path, path):
+    policy = _policy_for(tmp_path, path)
+    assert policy.risk_floor == 100
+    assert policy.active_reviewers == ("A", "B")
+
+
+@pytest.mark.parametrize("path", (
+    "src/InstallBanner.tsx", "src/deployed.py", "src/authors.py", "src/author/list.py",
+    "src/config/app.ts", "scripts/lib/secure-env-file.sh",
+))
+def test_similar_names_stay_ordinary_sources(tmp_path, path):
+    policy = _policy_for(tmp_path, path)
+    assert policy.risk_floor == 50
+    assert f"source:{path}" in policy.reasons
 
 
 def test_sensitive_and_binary_changes_are_iterative(tmp_path):
@@ -399,17 +546,7 @@ def test_sensitive_and_binary_changes_are_iterative(tmp_path):
     assert "binary-change" in binary_verdict.policy.reasons
 
 
-def test_mixed_risk_and_rename_fail_closed_to_iterative(tmp_path):
-    mixed = _repo(tmp_path / "mixed-case")
-    _write(mixed, "docs/guide.md", "feature docs\n")
-    _git(mixed, "add", ".")
-    _git(mixed, "commit", "-qm", "add docs")
-    mixed_verdict = begin_round(
-        mixed, base="master", runtime="codex", round_number=1, now=NOW
-    )
-    assert mixed_verdict.policy.risk_floor == 100
-    assert "mixed-risk-change" in mixed_verdict.policy.reasons
-
+def test_rename_fails_closed_to_iterative(tmp_path):
     renamed = _repo(tmp_path / "rename-case")
     _write(renamed, "src/app.py", "base\n")
     _git(renamed, "mv", "src/app.py", "src/renamed.py")
@@ -597,9 +734,6 @@ def test_unknown_model_stops_before_dispatch(tmp_path):
 def test_active_only_finalize_and_unverified_is_inconclusive(tmp_path, reason):
     repo = _repo(tmp_path)
     verdict = begin_round(repo, base="master", runtime="codex", round_number=1, now=NOW)
-    submit_reviewer_report(
-        repo, reviewer=Reviewer.A, raw=_report(verdict, "A"), now=NOW
-    )
     claim = {
         "id": "B-R1-C001",
         "statement": "The documented entry path runs.",
@@ -668,12 +802,6 @@ def test_refuted_claim_without_blocker_is_retryable_and_cannot_seal(tmp_path):
 def test_refuted_claim_with_blocker_produces_terminal_failure(tmp_path):
     repo = _repo(tmp_path)
     verdict = begin_round(repo, base="master", runtime="codex", round_number=1, now=NOW)
-    submit_reviewer_report(
-        repo,
-        reviewer=Reviewer.A,
-        raw=_report(verdict, "A"),
-        now=NOW,
-    )
     submit_reviewer_report(
         repo,
         reviewer=Reviewer.B,
@@ -792,9 +920,6 @@ def test_inconclusive_restart_cannot_lower_same_snapshot_intensity(tmp_path):
         intensity_reason="verify the documented flow",
         now=NOW,
     )
-    submit_reviewer_report(
-        repo, reviewer=Reviewer.A, raw=_report(verdict, "A"), now=NOW
-    )
     claim = {
         "id": "B-R1-C001",
         "statement": "The documented entry path runs.",
@@ -838,12 +963,9 @@ def test_single_failure_requires_changed_snapshot_for_round_one_retry(tmp_path):
     verdict = begin_round(repo, base="master", runtime="codex", round_number=1, now=NOW)
     submit_reviewer_report(
         repo,
-        reviewer=Reviewer.A,
-        raw=_report(verdict, "A", findings=(_finding("A-R1-001", "A"),)),
+        reviewer=Reviewer.B,
+        raw=_report(verdict, "B", findings=(_executed_finding("B-R1-001"),)),
         now=NOW,
-    )
-    submit_reviewer_report(
-        repo, reviewer=Reviewer.B, raw=_report(verdict, "B"), now=NOW
     )
     assert finalize_round(repo, now=NOW).gate.status is GateStatus.FAIL
     with pytest.raises(SchemaError, match="^ROUND_TRANSITION_INVALID$"):
@@ -874,10 +996,9 @@ def test_terminal_failure_requires_one_shot_re_review_grant(tmp_path):
     repo = _repo(tmp_path)
     first = begin_round(repo, base="master", runtime="codex", round_number=1, now=NOW)
     submit_reviewer_report(
-        repo, reviewer=Reviewer.A,
-        raw=_report(first, "A", findings=(_finding("A-R1-001", "A"),)), now=NOW,
+        repo, reviewer=Reviewer.B,
+        raw=_report(first, "B", findings=(_executed_finding("B-R1-001"),)), now=NOW,
     )
-    submit_reviewer_report(repo, reviewer=Reviewer.B, raw=_report(first, "B"), now=NOW)
     assert finalize_round(repo, now=NOW).gate.status is GateStatus.FAIL
     _write(repo, "src/app.py", "fixed\n")
     _git(repo, "commit", "-qam", "fix")
@@ -1126,12 +1247,9 @@ def test_failed_single_mode_cannot_restart_same_snapshot_at_iterative_intensity(
     verdict = begin_round(repo, base="master", runtime="codex", round_number=1, now=NOW)
     submit_reviewer_report(
         repo,
-        reviewer=Reviewer.A,
-        raw=_report(verdict, "A", findings=(_finding("A-R1-001", "A"),)),
+        reviewer=Reviewer.B,
+        raw=_report(verdict, "B", findings=(_executed_finding("B-R1-001"),)),
         now=NOW,
-    )
-    submit_reviewer_report(
-        repo, reviewer=Reviewer.B, raw=_report(verdict, "B"), now=NOW
     )
     assert finalize_round(repo, now=NOW).gate.status is GateStatus.FAIL
     with pytest.raises(SchemaError, match="^ROUND_TRANSITION_INVALID$"):
@@ -1186,20 +1304,17 @@ def test_failed_iterative_round_cannot_restart_at_higher_iterative_intensity(tmp
 def test_pr_appendix_contains_only_nonblocking_findings(tmp_path):
     repo = _repo(tmp_path)
     verdict = begin_round(repo, base="master", runtime="codex", round_number=1, now=NOW)
-    advisory = _finding("A-R1-001", "A", severity="MEDIUM")
+    advisory = _executed_finding("B-R1-001", severity="MEDIUM")
     escaped_advisory = {
-        **_finding("A-R1-002", "A", severity="LOW"),
+        **_executed_finding("B-R1-002", severity="LOW"),
         "title": "Unsafe [link](relative)",
         "path": "src/[app].py",
     }
     submit_reviewer_report(
         repo,
-        reviewer=Reviewer.A,
-        raw=_report(verdict, "A", findings=(advisory, escaped_advisory)),
+        reviewer=Reviewer.B,
+        raw=_report(verdict, "B", findings=(advisory, escaped_advisory)),
         now=NOW,
-    )
-    submit_reviewer_report(
-        repo, reviewer=Reviewer.B, raw=_report(verdict, "B"), now=NOW
     )
     final = finalize_round(repo, now=NOW)
     status = _status(final)
@@ -1215,19 +1330,16 @@ def test_pr_appendix_is_visibly_truncated_before_byte_limit(tmp_path):
     verdict = begin_round(repo, base="master", runtime="codex", round_number=1, now=NOW)
     findings = tuple(
         {
-            **_finding(f"A-R1-{index:03d}", "A", severity="MEDIUM"),
+            **_executed_finding(f"B-R1-{index:03d}", severity="MEDIUM"),
             "title": "x" * 8000,
         }
         for index in range(1, 6)
     )
     submit_reviewer_report(
         repo,
-        reviewer=Reviewer.A,
-        raw=_report(verdict, "A", findings=findings),
+        reviewer=Reviewer.B,
+        raw=_report(verdict, "B", findings=findings),
         now=NOW,
-    )
-    submit_reviewer_report(
-        repo, reviewer=Reviewer.B, raw=_report(verdict, "B"), now=NOW
     )
     final = finalize_round(repo, now=NOW)
     appendix = _status(final)["pr_appendix"]
@@ -1247,17 +1359,14 @@ def test_pr_appendix_uses_bold_label_instead_of_markdown_heading(
     repo = _repo(tmp_path)
     verdict = begin_round(repo, base="master", runtime="codex", round_number=1, now=NOW)
     findings = tuple(
-        {**_finding(f"A-R1-{index:03d}", "A", severity="MEDIUM"), "title": title}
+        {**_executed_finding(f"B-R1-{index:03d}", severity="MEDIUM"), "title": title}
         for index in range(1, 6)
     )
     submit_reviewer_report(
         repo,
-        reviewer=Reviewer.A,
-        raw=_report(verdict, "A", findings=findings),
+        reviewer=Reviewer.B,
+        raw=_report(verdict, "B", findings=findings),
         now=NOW,
-    )
-    submit_reviewer_report(
-        repo, reviewer=Reviewer.B, raw=_report(verdict, "B"), now=NOW
     )
     appendix = _status(finalize_round(repo, now=NOW))["pr_appendix"]
     lines = appendix.splitlines()
@@ -1271,17 +1380,14 @@ def test_pr_appendix_replaces_unicode_line_separators(tmp_path):
     repo = _repo(tmp_path)
     verdict = begin_round(repo, base="master", runtime="codex", round_number=1, now=NOW)
     advisory = {
-        **_finding("A-R1-001", "A", severity="LOW"),
+        **_executed_finding("B-R1-001", severity="LOW"),
         "title": "first second third",
     }
     submit_reviewer_report(
         repo,
-        reviewer=Reviewer.A,
-        raw=_report(verdict, "A", findings=(advisory,)),
+        reviewer=Reviewer.B,
+        raw=_report(verdict, "B", findings=(advisory,)),
         now=NOW,
-    )
-    submit_reviewer_report(
-        repo, reviewer=Reviewer.B, raw=_report(verdict, "B"), now=NOW
     )
     appendix = _status(finalize_round(repo, now=NOW))["pr_appendix"]
     assert " " not in appendix and " " not in appendix
@@ -1699,8 +1805,31 @@ def test_matching_human_grant_lowers_below_the_floor(tmp_path):
     policy = verdict.policy
     assert (policy.risk_floor, policy.effective_intensity) == (100, 50)
     assert policy.mode is ReviewMode.SINGLE
+    assert policy.active_reviewers == ("B",)
     assert (policy.request.source, policy.request.requester) == ("human_grant", "human-direct")
     assert parse_policy_binding(policy.to_json(), runtime="codex") == policy
+
+
+def test_pass_recorded_under_other_rules_is_stale_at_the_gate(tmp_path, monkeypatch):
+    """Preservation check: the gate resolves the policy again, so a PASS from
+    before a rule change needs a new round instead of slipping through."""
+    from pre_pr_tribunal import policy as policy_module
+
+    repo = _repo(tmp_path, path="README.md")
+    with monkeypatch.context() as earlier:
+        earlier.setattr(
+            policy_module, "_path_floor", lambda path: (50, f"earlier-rule:{path}")
+        )
+        verdict = begin_round(
+            repo, base="master", runtime="codex", round_number=1, now=NOW
+        )
+        for role in verdict.policy.active_reviewers:
+            submit_reviewer_report(
+                repo, reviewer=Reviewer(role), raw=_report(verdict, role), now=NOW
+            )
+        assert finalize_round(repo, now=NOW).gate.status is GateStatus.PASS
+        assert evaluate_gate(repo, BOUND_COMMAND).code is GateCode.PASS
+    assert evaluate_gate(repo, BOUND_COMMAND).code is GateCode.VERDICT_STALE
 
 
 def test_human_grant_to_zero_is_skipped_with_its_provenance(tmp_path):

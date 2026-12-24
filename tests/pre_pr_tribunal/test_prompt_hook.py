@@ -48,6 +48,8 @@ def test_natural_and_explicit_requests_get_distinct_one_round_guidance(runtime):
         assert "auto-run-grant" in message
         assert "최초 심사 포함 최대 3라운드" in message
         assert "숫자 100" in message
+        assert "고르라고 묻지 않고" in message
+        assert "강도 선택에서" not in message
 
 
 @pytest.mark.parametrize(

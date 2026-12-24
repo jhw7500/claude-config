@@ -85,6 +85,24 @@ _SOURCE_SUFFIXES = frozenset(
     }
 )
 _DOC_SUFFIXES = frozenset({".md", ".mdx", ".rst", ".txt"})
+# Outside docs/ a .txt file is often a manifest or a dependency list, so only
+# these suffixes count as prose there.
+_PROSE_SUFFIXES = frozenset({".md", ".mdx", ".rst"})
+# Prose an agent loads as instructions changes behavior, wherever it lies.
+_INSTRUCTION_BASENAMES = frozenset(
+    {
+        "agents.md",
+        "agents.override.md",
+        "claude.local.md",
+        "claude.md",
+        "copilot-instructions.md",
+        "gemini.md",
+        "skill.md",
+    }
+)
+_INSTRUCTION_DIRECTORIES = frozenset(
+    {"agents", "commands", "hooks", "prompts", "rules", "skills"}
+)
 _HIGH_PREFIXES = (
     ".codex/",
     ".config/",
@@ -92,6 +110,7 @@ _HIGH_PREFIXES = (
     ".omx/",
     "auth/",
     "claude-md/",
+    "codex-skills/",
     "commands/",
     "config/",
     "configs/",
@@ -110,6 +129,8 @@ _HIGH_PREFIXES = (
 _HIGH_BASENAMES = frozenset(
     {
         CONFIG_NAME,
+        "azure-pipelines.yml",
+        "bitbucket-pipelines.yml",
         "cargo.lock",
         "composer.lock",
         "dependabot.yaml",
@@ -127,6 +148,12 @@ _HIGH_BASENAMES = frozenset(
         "yarn.lock",
     }
 )
+# Installers and deploy scripts, auth, migrations and hidden CI configuration
+# need every configured reviewer at any depth, not only under the prefixes above.
+_SENSITIVE_SOURCE_DIRECTORIES = frozenset(
+    {"auth", "deploy", "deployment", "infra", "migrations"}
+)
+_SENSITIVE_SOURCE_NAME = re.compile(r"(?:(?:un)?install(?:er)?|deploy(?:ment)?)[._-]")
 _FAIL_CLOSED_REASON = re.compile(r"[A-Z][A-Z0-9_]{0,63}\Z")
 
 
@@ -158,7 +185,7 @@ def intensity_mode(value: int) -> model.ReviewMode:
     """Map the legacy 0..100 selector to its three actual review modes.
 
     Values within a band are compatibility scores, not a continuous review-
-    depth control; reviewer selection is configured independently.
+    depth control. `single` also narrows the configured reviewers to B.
     """
     if value == 0:
         return model.ReviewMode.OFF
@@ -537,10 +564,26 @@ def _path_floor(path: str) -> tuple[int, str]:
         return 100, f"dependency-or-deploy:{path}"
     if any(lower.startswith(prefix) for prefix in _HIGH_PREFIXES):
         return 100, f"sensitive-path:{path}"
+    if name in _INSTRUCTION_BASENAMES:
+        return 100, f"instruction-file:{path}"
     if lower.startswith(("docs/", "doc/")) and suffix in _DOC_SUFFIXES:
         return 0, f"documentation:{path}"
+    parts = lower.split("/")
     if suffix in _SOURCE_SUFFIXES:
+        if (
+            _SENSITIVE_SOURCE_NAME.match(name)
+            or any(part.startswith(".") for part in parts)
+            or not _SENSITIVE_SOURCE_DIRECTORIES.isdisjoint(parts[:-1])
+        ):
+            return 100, f"sensitive-source:{path}"
         return 50, f"source:{path}"
+    # The lists above cannot name every instruction file, so other prose still
+    # gets the one light round instead of skipping review.
+    if suffix in _PROSE_SUFFIXES and not any(
+        part.startswith(".") or part in _INSTRUCTION_DIRECTORIES
+        for part in parts[:-1]
+    ):
+        return 50, f"prose:{path}"
     return 100, f"unknown-path:{path}"
 
 
@@ -628,9 +671,6 @@ def resolve_policy(
                 reasons.append(f"config:{pattern}:{configured}")
     if not floors:
         raise model.SchemaError("POLICY_INVALID")
-    if len(set(floors)) > 1:
-        floors.append(100)
-        reasons.append("mixed-risk-change")
     special, binary = _unsafe_git_kinds(root, snapshot)
     if special:
         floors.append(100)
@@ -653,6 +693,15 @@ def resolve_policy(
         and not any(bool(value["enabled"]) for value in config.reviewers.values())
     ):
         raise model.SchemaError("CONFIG_INVALID")
+    # `single` is the light mode: Reviewer B runs the change, and the PR's own AI
+    # reviews read the diff. The committed value of B decides, like the check
+    # above: a configuration that disables B keeps its reviewers, and the override
+    # below then adds B to them instead of replacing them.
+    reviewer_b_only = mode is model.ReviewMode.SINGLE and bool(
+        config.reviewers["B"]["enabled"]
+    )
+    if reviewer_b_only:
+        reasons.insert(0, "single-mode-reviewer-b-only")
     # A declaration is enforced only through Reviewer B's sealed coverage, so a
     # config that declares one while disabling B would void it silently. `off`
     # dispatches no reviewer at all, so forcing there would record an override
@@ -667,7 +716,7 @@ def resolve_policy(
                 True
                 if request.fail_closed_reason is not None
                 or (key == "B" and requires_reviewer_b)
-                else bool(value["enabled"])
+                else bool(value["enabled"]) and (key == "B" or not reviewer_b_only)
             ),
             model=str(value["model"][runtime]),
         )

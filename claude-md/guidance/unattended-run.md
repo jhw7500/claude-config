@@ -40,8 +40,7 @@ question that offered it by name.
    it, the user's message is that request and approval, even though it came earlier. Every other
    condition of that rule stays: ownership and clean-worktree checks, the PR gate, evidence checks, and
    the scan for live rounds before an update.
-6. **Tribunal.** Report the `policy-preview` result instead of asking the intensity question. Keep the
-   computed floor and never lower it.
+6. **Tribunal.** Announce the `policy-preview` result. Keep the computed floor and never lower it.
    - Mode `iterative`, no round begun yet: this message is the explicit automatic choice of the
      `pre-pr-tribunal` skill's `references/auto-run.md`. Show its preview, then record `auto-run-grant`
      with the user's exact words as `--reason`; `--choice "100 자동"` is only the code the tool needs.
@@ -54,19 +53,22 @@ question that offered it by name.
      in a row, fix every remaining blocker at once inside the agreed scope without asking;
      splitting the change is a stop. After a PASS, leave non-blocking findings in the PR body and
      create the PR at the PASS HEAD.
-7. **PR.** Request the default PR reviews, then wait for them and for every CI run of the current head.
+7. **PR.** Request the default PR reviews, and after a round that only Reviewer B ran both the Claude
+   and the Codex review; then wait for them and for every CI run of the current head.
    Fix the findings worth fixing in one commit, including a CI failure this change caused, and request
    the reviews again. This one commit replaces the fix-round caps of other rules, also for security
    findings. Rerun a CI failure that this change did not cause once. Merge only when all of these
-   hold: every requested review of the head to be merged has finished; no severe finding (CRITICAL or
-   HIGH, P0 or P1, or must-fix) is open; and every CI run of that head has finished without failing,
-   whether or not the check is required.
+   hold: every requested review of the head to be merged has finished; after a round that only
+   Reviewer B ran, both reviews are among them; no severe finding (CRITICAL or HIGH, P0 or P1, or
+   must-fix) is open; and every CI run of that head has finished without failing, whether or not the
+   check is required.
 8. **Stop and ask** when one of these holds:
    - the agreed method, scope or acceptance criteria must change, or a choice has no recommendation;
    - the Tribunal ends INCONCLUSIVE, does not pass its third round, or stops on an execution, quota or
      integrity error;
    - a check that another rule requires fails, and following that rule does not clear it;
-   - a requested review of the head to be merged fails or does not arrive within its wait limit;
+   - a requested review of the head to be merged fails or does not arrive within its wait limit,
+     or the Claude or the Codex review that item 7 needs cannot be requested or was excluded;
    - a severe review finding or a CI failure remains after the fix commit or rerun of item 7;
    - the next step is one this mode never approves: an install or deployment the user did not name; a
      new issue or Project registration; a new dependency, permission, secret or remote endpoint; an
