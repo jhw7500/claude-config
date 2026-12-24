@@ -220,6 +220,22 @@ act of memory.
    If it fires, increment past all existing numbers and re-check (and log a
    meta-observation — it signals a parallel-session collision).
 
+   Then append the whole entry with one write. `$entry` is one temporary
+   file that holds a blank line, the header and the body:
+
+   ```bash
+   if grep -q "^### Observation ${PROPOSED}:" "$entry" &&
+      grep -q '^\*\*Status:\*\*' "$entry"; then
+     cat "$entry" >> log.md
+   else
+     echo "NOT APPENDED: header or Status line missing"
+   fi
+   ```
+
+   A group such as `{ printf header; cat body; } >> log.md` leaves a header
+   without a body when its second command fails, and the count in step 3
+   still reports 1.
+
 3. *Post-write verification:* after appending, count occurrences of the
    number; if >1, a parallel writer collided between check and write —
    renumber YOUR entry to max+1. Identify your entry from your own append
@@ -368,6 +384,13 @@ stay visible in the review queue. A validated bundle alone never earns
 and a read-back of the live skill confirm the intended change. Report staged
 and installed counts separately; retain pending bundles until installed or
 explicitly declined.
+
+**Before an installation, list every directory under `skill-updates/`**, not
+only the newest one or the ones a report names, and compare each draft in it
+with the live skill. In the message to the user, give one line per draft that
+is not live: its date, its number of observations, and whether it is installed
+now, replaced by a later draft (name it), or still waiting. A draft that later
+reports mention only in passing is otherwise forgotten.
 
 ## Archival on Write
 
