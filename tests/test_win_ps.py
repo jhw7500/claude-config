@@ -78,6 +78,18 @@ def test_script_on_stdin_is_sent_unchanged(fake, arguments):
     assert list(scratch.iterdir()) == []
 
 
+@pytest.mark.parametrize("arguments", [(), ("-",)])
+def test_stdin_continues_where_the_caller_stopped_reading(fake, arguments):
+    """경로 /dev/stdin으로 다시 열면 호출한 쪽이 이미 읽은 줄까지 PC로 간다."""
+    directory, env, _ = fake
+    script = directory / "script"
+    script.write_bytes(b"already read\nWrite-Output wanted\n")
+    with script.open("rb") as source:
+        os.lseek(source.fileno(), len(b"already read\n"), os.SEEK_SET)
+        subprocess.run([str(WIN_PS), *arguments], stdin=source, check=True, env=env, timeout=30)
+    assert (directory / "stdin").read_bytes() == b"Write-Output wanted\n"
+
+
 def test_script_file_is_sent_unchanged(fake):
     directory, env, _ = fake
     path = directory / "점검 스크립트.ps1"
@@ -258,7 +270,7 @@ def test_guidance_keeps_the_three_steps_and_the_measured_limits():
     rule = words("claude-md/guidance/windows-pc.md")
     assert "`~/.claude/guidance/windows-pc.md`" in core and "`~/.claude/scripts/win-ps`" in core
     assert "read files, devices and logs at once" in core
-    assert "Ask in the conversation before you install, change a setting, write or delete a file, end a program" in core
+    assert "Ask in the conversation before you install, change a setting, write or delete a file, restart, end a program" in core
     assert "unless the request already names that exact action and target" in core
     assert "Ask every single time before flashing a board image or writing an eFuse." in core
     assert "Both rules also hold in an unattended run" in core
@@ -272,6 +284,8 @@ def test_guidance_keeps_the_three_steps_and_the_measured_limits():
     assert "A request that leaves a choice open" in rule
     assert "Do not open a port just to test it" in rule
     assert "does not stop the program on the PC" in rule
+    assert "Ending it needs the question in the table, even if your own call started it" in rule
+    assert "without a question" not in rule
     assert "sandbox" in rule and "do not add a rule that always allows it" in rule
     limit = int(re.search(r"^MAX_BYTES=(\d+)$", WIN_PS.read_text(encoding="utf-8"), re.M)[1])
     assert f"up to {limit:,} bytes" in rule
@@ -309,6 +323,10 @@ def run_live(script):
         ("$n++; $i++; $s++; $b++; Write-Output \"$n $i $s $b\"", 0, "1 1 1 1\n"),
         ("Write-Host '호스트'; Write-Output 끝", 0, "호스트\n끝\n"),
         ("\ufeffWrite-Output bom", 0, "bom\n"),
+        ("Get-Item C:\\no-such; Write-Output x; continue; Write-Output y", 1, "x\n"),
+        ("1, 2 | ForEach-Object { Get-Item C:\\no-such; break }", 1, ""),
+        ("cmd /c exit 3; continue", 3, ""),
+        ("foreach ($k in 1, 2, 3) { if ($k -eq 2) { continue }; Write-Output $k }", 0, "1\n3\n"),
     ],
 )
 def test_live_output_and_exit_code(script, code, stdout):

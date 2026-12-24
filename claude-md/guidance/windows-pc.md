@@ -70,8 +70,8 @@ test it: opening it can reset some boards.
 ## After a stop
 
 Stopping `win-ps` on the server, also by a timeout, does not stop the program on the PC. Before you try
-again, check whether it is still running there. If it is, wait for it or tell the user. You may end it
-without a question only if one of your own `win-ps` calls in this session started it and it only reads.
+again, check whether it is still running there. If it is, wait for it or tell the user. Ending it needs
+the question in the table, even if your own call started it: the list does not show which call that was.
 
 ## Codex
 
