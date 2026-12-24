@@ -159,6 +159,17 @@ def test_intensity_is_announced_and_changed_only_on_the_users_request():
         assert "강도 질문" not in document
 
 
+def test_user_decides_whether_reviewer_b_may_run_an_external_read_only_test():
+    step = numbered_steps(text("SKILL.md"))[3]
+    rule = step[step.index("When only your own limit on the reviewers"):step.index("Also check every quantitative")]
+    assert "a committed test that reads an external device or service without changing anything there" in rule
+    assert "ask the user in the same message whether B may run exactly that test, and how many times in all" in rule
+    assert "wait for the answer before `begin`, in an unattended run too" in rule
+    assert "Do not ask for a test that changes something there: B's role forbids it" in rule
+    # The rule must not open what the role itself forbids.
+    assert "Run only bounded, safe, read-only commands selected by you" in text("references/reviewer-b.md")
+
+
 def test_automatic_run_starts_only_from_the_users_own_words():
     skill = text("SKILL.md")
     assert "Do not ask which way to run: the default is one round." in skill
