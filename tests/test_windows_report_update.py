@@ -39,7 +39,7 @@ function Get-Process($Id, $ErrorAction) {
 
 @pytest.mark.skipif(os.name != "posix" or not shutil.which("pwsh"), reason="requires POSIX and pwsh")
 @pytest.mark.parametrize("busy", [False, True])
-def test_update_with_persistent_stale_pid(tmp_path, busy):
+def test_update_with_persistent_stale_pid(tmp_path, reserved_port, busy):
     install = tmp_path / "ClaudeConfig" / "Report26"
     install.mkdir(parents=True)
     (install / "open.ps1").write_text("old")
@@ -51,25 +51,24 @@ def test_update_with_persistent_stale_pid(tmp_path, busy):
     fake_windows = tmp_path / r"Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
     fake_windows.write_text(
         "#!/usr/bin/env python3\nimport os, socket, time\n"
-        "s = socket.socket()\ns.bind(('127.0.0.1', int(os.environ['TEST_PORT'])))\ns.listen()\n"
+        "s = socket.socket()\ns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+        "s.bind(('127.0.0.1', int(os.environ['TEST_PORT'])))\ns.listen()\n"
         "print('Windows report link is ready: test receiver', flush=True)\ntime.sleep(0.5)\n"
     )
     fake_windows.chmod(0o700)
     harness = tmp_path / "run.ps1"
     harness.write_text(WINDOWS_STUBS + '& $args[0]', encoding="utf-8")
     with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
         if busy:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", reserved_port))
             listener.listen()
-        else:
-            listener.close()
         updater = stage / "update.ps1"
         shutil.copyfile(UPDATER, updater)
         result = subprocess.run(
             ["pwsh", "-NoProfile", "-File", str(harness), str(updater)],
             env=dict(os.environ, LOCALAPPDATA=str(tmp_path), SystemRoot=str(tmp_path / "Windows"),
-                     TEST_PORT=str(port)), capture_output=True, text=True, timeout=15,
+                     TEST_PORT=str(reserved_port)), capture_output=True, text=True, timeout=15,
         )
         if busy:
             assert listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == 1
@@ -85,7 +84,7 @@ def test_update_with_persistent_stale_pid(tmp_path, busy):
 
 @pytest.mark.skipif(os.name != "posix" or not shutil.which("pwsh"), reason="requires POSIX and pwsh")
 @pytest.mark.parametrize("timeout,had_config", [(True, True), (False, True), (False, False)])
-def test_failed_update_preserves_serving_receiver(tmp_path, timeout, had_config):
+def test_failed_update_preserves_serving_receiver(tmp_path, reserved_port, timeout, had_config):
     install = tmp_path / "ClaudeConfig" / "Report26"
     install.mkdir(parents=True)
     script = install / "open.ps1"
@@ -141,14 +140,11 @@ function Get-CimInstance($ClassName, $Filter) {
 try { & $args[0] }
 catch { Write-Output $_.Exception.Message; exit 1 }
 """)
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
     with (tmp_path / "update.log").open("w") as log:
         result = subprocess.run(
             ["pwsh", "-NoProfile", "-File", str(harness), str(updater)],
             env=dict(os.environ, LOCALAPPDATA=str(tmp_path), SystemRoot=str(tmp_path / "Windows"),
-                     TEST_PORT=str(port), SCRIPT=str(script), RECORD=str(record), EXE=str(exe),
+                     TEST_PORT=str(reserved_port), SCRIPT=str(script), RECORD=str(record), EXE=str(exe),
                      TIMEOUT_CASE="yes" if timeout else "no"),
             stdout=log, stderr=log, timeout=20,
         )
@@ -161,5 +157,5 @@ catch { Write-Output $_.Exception.Message; exit 1 }
         assert config.read_bytes() == b'{"previous":true}\r\n'
     else:
         assert not config.exists()
-    with socket.create_connection(("127.0.0.1", port), timeout=2) as client:
+    with socket.create_connection(("127.0.0.1", reserved_port), timeout=2) as client:
         assert client.recv(32) == b"old"
