@@ -140,6 +140,13 @@ def test_255_after_connecting_is_not_called_a_connection_failure(fake):
     assert "255" in result.stderr.decode()
 
 
+@pytest.mark.parametrize("code", [0, 7])
+def test_missing_mark_does_not_hide_that_the_script_ran(fake, code):
+    """ssh는 LocalCommand가 실패해도 원격 명령을 실행한다. 접속 실패일 때만 255로 끝난다."""
+    result = run(fake[1], script=b"1", FAKE_CONNECT=0, FAKE_EXIT=code)
+    assert (result.returncode, result.stderr) == (code, b"")
+
+
 def test_connection_mark_survives_a_percent_sign_in_tmpdir(fake):
     """ssh는 LocalCommand의 %를 토큰으로 읽는다."""
     directory, env, _ = fake
@@ -220,6 +227,28 @@ def test_full_install_twice_leaves_the_same_command_and_guidance(tmp_path):
     assert install() == first
 
 
+def test_guidance_probe_finds_other_sessions_and_not_itself(tmp_path):
+    guide = (REPO / "claude-md/guidance/windows-pc.md").read_text(encoding="utf-8")
+    probe = re.search(r"^pgrep .*$", guide, re.M)[0]
+    other = tmp_path / "ssh"
+    other.write_text("#!/bin/bash\nread -r _\n", encoding="utf-8")
+    other.chmod(0o755)
+    session = subprocess.Popen([str(other), "-T", "winpc", "powershell.exe"], stdin=subprocess.PIPE)
+    try:
+        name = Path(f"/proc/{session.pid}/comm")
+        deadline = time.monotonic() + 10
+        while name.read_text() != "ssh\n":
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        found = subprocess.run(
+            ["/bin/bash", "-c", f"{probe}\ntrue"], capture_output=True, check=False, text=True, timeout=30
+        ).stdout.splitlines()
+    finally:
+        session.communicate(timeout=10)
+    assert [line for line in found if line.split()[0] == str(session.pid)]
+    assert not [line for line in found if "pgrep" in line]
+
+
 def words(path):
     return " ".join((REPO / path).read_text(encoding="utf-8").split())
 
@@ -231,11 +260,14 @@ def test_guidance_keeps_the_three_steps_and_the_measured_limits():
     assert "read files, devices and logs at once" in core
     assert "Ask in the conversation before you install, change a setting, write or delete a file, end a program" in core
     assert "unless the request already names that exact action and target" in core
-    assert "Ask every single time before flashing a board image or writing an eFuse, also in an unattended run" in core
+    assert "Ask every single time before flashing a board image or writing an eFuse." in core
+    assert "Both rules also hold in an unattended run" in core
     assert "uses the COM port or `uuu`, stop and report" in core
     assert "Ignore this section on a host without `win-ps` or the SSH alias `winpc`" in core
 
+    assert "Ask first, also in an unattended run, unless the user's request already names that exact action" in rule
     assert "The request itself, an earlier yes or an unattended run does not count" in rule
+    assert "-EncodedCommand" in rule and "$_.ProcessId -ne $PID" in rule
     assert "nothing technical enforces this table" in rule
     assert "A request that leaves a choice open" in rule
     assert "Do not open a port just to test it" in rule

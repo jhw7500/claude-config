@@ -66,7 +66,8 @@ EOF
 encoded="$(printf '%s' "${bootstrap/@SIZE@/$bytes}" | iconv -f UTF-8 -t UTF-16LE | base64 -w 0)" || exit 1
 
 # ssh는 접속 실패와 원격 종료 코드 255를 같은 값으로 돌려준다. 접속된 뒤에만 실행되는
-# LocalCommand로 둘을 구분한다. ssh가 %를 토큰으로 읽으므로 두 번 쓴다.
+# LocalCommand로 둘을 구분한다. 다른 코드는 접속된 뒤에만 나오므로 표시를 보지 않는다.
+# ssh가 %를 토큰으로 읽으므로 두 번 쓴다.
 printf -v mark '%q' "$work/connected"
 ssh -T \
   -o BatchMode=yes -o ConnectTimeout=10 -o ControlPath=none \
@@ -86,10 +87,9 @@ trap 'stop 143' TERM
 wait "$ssh_pid"
 code=$?
 
-if [ ! -e "$work/connected" ]; then
+if [ "$code" -eq 255 ] && [ ! -e "$work/connected" ]; then
   echo "win-ps: ${HOST_ALIAS}에 접속하지 못했습니다. 스크립트는 실행하지 않았습니다." >&2
   echo "win-ps: ~/.ssh/config에 ${HOST_ALIAS} 별칭이 있는지, PC가 켜져 있는지 확인하세요." >&2
-  [ "$code" -ne 0 ] || code=255
 elif [ "$code" -eq 255 ]; then
   echo "win-ps: 종료 코드 255: 스크립트가 돌려준 값이거나 실행 중에 접속이 끊긴 것입니다." >&2
 fi

@@ -40,7 +40,7 @@ off.
 | Action on the PC or a connected board | Do |
 |---|---|
 | Read files, devices, processes, logs or settings | Run it at once |
-| Install, change a setting, write or delete a file, restart, end a program, or send anything to a serial port | Ask first, unless the user's request already names that exact action and target. One answer covers only what you described |
+| Install, change a setting, write or delete a file, restart, end a program, or send anything to a serial port | Ask first, also in an unattended run, unless the user's request already names that exact action and target. One answer covers only what you described |
 | Flash a board image or write an eFuse | Ask every single time, right before it, naming the board, the image or fuse value, and the port. The request itself, an earlier yes or an unattended run does not count |
 
 A request that leaves a choice open, such as which version to install or how, does not name the exact
@@ -51,16 +51,21 @@ action: read what you need, then ask. If you cannot tell which row applies, ask 
 Before you use a COM port or run `uuu`, look for others that use them:
 
 ```bash
-pgrep -af 'ssh .*winpc'   # other sessions on this server
+pgrep -ax ssh | grep winpc   # other sessions on this server
 ~/.claude/scripts/win-ps <<'PS'
-Get-CimInstance Win32_Process | Where-Object Name -match '^(uuu|ttermpro|putty|plink|MobaXterm|SecureCRT|adb|fastboot)' |
-  Format-List Name, ProcessId, CreationDate, CommandLine
+Get-CimInstance Win32_Process | Where-Object {
+  $_.Name -match '^(uuu|ttermpro|putty|plink|MobaXterm|SecureCRT|adb|fastboot)' -or
+  ($_.Name -eq 'powershell.exe' -and $_.CommandLine -match '-EncodedCommand' -and $_.ProcessId -ne $PID)
+} | Format-List Name, ProcessId, CreationDate, CommandLine
 PS
 ```
 
-If one is using the port or the board, or you cannot tell which port an open terminal program holds,
-stop and tell the user. Do not end that program. Do not open a port just to test it: opening it can
-reset some boards.
+A `powershell.exe` row is a `win-ps` script that is still running, perhaps left behind by a stopped
+call. The row does not show what the script uses.
+
+If one is using the port or the board, or you cannot tell which port an open terminal program or a
+running script holds, stop and tell the user. Do not end that program. Do not open a port just to
+test it: opening it can reset some boards.
 
 ## After a stop
 

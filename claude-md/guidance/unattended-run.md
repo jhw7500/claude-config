@@ -75,7 +75,9 @@ question that offered it by name.
      `intensity-grant` that lowers the floor, a `pr-override-grant` or an App review budget approval;
      `/jhw:unlock`; a Task takeover or force-end; abandoning a Tribunal round, an automatic-run
      successor or a pending-round migration; a force push, a `--force` removal, or deleting work that is
-     not merged;
+     not merged; on the user's Windows PC or a connected board, flashing an image or writing an eFuse,
+     even if the request names it, or any other change there that the user's request does not name
+     exactly (`~/.claude/guidance/windows-pc.md`);
    - another session writes to the same working copy. Waiting for another session's live review round
      to finish is not a stop. If old round records that only the user may exclude block the update of
      the main checkout, do every other step first and ask that one question at the end.

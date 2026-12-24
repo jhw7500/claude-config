@@ -128,6 +128,8 @@ def test_merge_needs_every_requested_review_of_the_merged_head():
         "abandoning a Tribunal round",
         "only the user may exclude",
         "a requested review of the head to be merged fails or does not arrive",
+        "flashing an image or writing an eFuse",
+        "any other change there that the user's request does not name exactly",
     ],
 )
 def test_rule_names_each_condition_that_stops_it(condition):
