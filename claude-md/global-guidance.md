@@ -32,7 +32,7 @@ This file (`~/.claude/global-guidance.md`) is imported from `~/.claude/CLAUDE.md
    - **우선순위**: (1) 이미 결정했거나 제외 작업(조회/Q&A·단순 문서/설정·subagent/서브에이전트)이면 Task 없이 진행한다. (2) backlog는 registered/unregistered 여부와 무관하게 GitHub Issue만 별도 승인 후 제안하고 Task/Claim을 선점하지 않는다. (3) 즉시 작업의 unknown은 등록 여부를 가정하지 않고 현재 변경을 중단해 분류 복구를 알린다. (4) registered(등록) 저장소의 즉시 작업은 기존 Issue 또는 반복·다중 세션 증거가 있으면 Formal Issue Task, 현재 세션에서 끝낼 제한 작업이면 Temporary Task, 조정 비용보다 작으면 Task 없이를 추천한다. (5) unregistered(미등록) 저장소의 즉시 작업은 반복·다중 세션 증거가 있을 때만 Project/Repository 등록을 별도 승인으로 먼저 제안하고, 그렇지 않으면 Task 없이 진행한다.
    - **적용 시점**: 이 세션에서 넛지나 아래 checker로 대상 저장소의 등록 상태를 이미 받았다면, 기존 Issue 작업의 구현을 승인받은 시점에 넛지가 첫 Edit에서 다시 걸리기를 기다리지 말고 브랜치 생성·첫 편집 전에 위 우선순위를 먼저 적용한다. 컨테이너(브랜치·worktree·Claim)를 첫 산출물보다 먼저 정해야 이관 비용이 생기지 않는다. 대상 저장소의 등록 상태를 아직 받지 못했으면 상태를 가정하지 말고, 첫 실질 변경 전에 대상 checkout에서 `/usr/bin/python3 $HOME/.local/share/claude-config/hooks/task-nudge-codex.py --manual-check --cwd "$PWD"`를 한 번 실행해 반환된 등록 상태로 위 우선순위를 적용한다. 첫 실질 변경에는 넛지가 보지 않는 도구(Bash·EnterWorktree 등)로 하는 브랜치·worktree 생성, 파일 변경, 커밋이 포함된다. 위 (1)처럼 이미 결정했거나 제외 작업·subagent이면 실행하지 않는다. 실행에 실패하거나 출력이 JSON이 아니면 unknown 결과로 보고 위 우선순위를 그대로 적용하며(즉시 작업이면 (3)), 복구한 뒤 다시 실행한다. 그 뒤에 넛지가 와도 이미 정한 선택을 다시 묻지 않는다.
    - **반복·다중 세션 증거**는 다음 셋만 인정한다: 사용자가 장기·반복·여러 세션 작업임을 명시함, 기존 GitHub Issue·승인된 계획·Handoff가 있음, 또는 여러 구현 단계와 검증이 필요한 아키텍처 작업. 파일 수나 저장소 안에 있다는 사실은 증거가 아니다.
-   - **승인 경계**: GitHub Issue 생성, Project/Repository 등록, Formal 또는 Temporary Task 시작은 각각 별도의 명시적 사용자 승인이 필요하며 앞 단계 승인은 다음 단계를 승인하지 않는다. 이미 Task를 시작했거나 사용자가 Task 없이를 선택한 세션에는 다시 묻지 않는다.
+   - **승인 경계**: GitHub Issue 생성, Project/Repository 등록, Formal 또는 Temporary Task 시작은 각각 별도의 명시적 사용자 승인이 필요하며 앞 단계 승인은 다음 단계를 승인하지 않는다. 예외는 사용자가 현재 작업을 승인 없이 진행하라고 명시한 경우뿐이며, 그 말이 승인하는 단계는 `~/.claude/guidance/unattended-run.md`가 정한다. 이미 Task를 시작했거나 사용자가 Task 없이를 선택한 세션에는 다시 묻지 않는다.
    - **승인된 lifecycle**: `/jhw:task` 규격을 유지하고 `"$HOME/.local/bin/jhw-control-host" preflight`가 성공한 뒤 신규 Formal/Temporary Task는 현재 checkout의 exact root와 `"$HOME/.local/bin/jhw-control-host" task start --resolve-from-checkout true`를 사용한다. 기존 Task 재개는 `"$HOME/.local/bin/jhw-control-host" task start --task <tsk-id>`를 사용하며, finish/switch는 `"$HOME/.local/bin/jhw-control-host" task finish`를 사용한다. preflight가 저장소 잠김을 보고하면 사용자 터미널에서 `"$HOME/.local/bin/jhw-control-host" unlock` 한 번만 실행한 뒤 preflight를 재시도한다.
    - **보안 경계**: Project/Repository ID를 추측하거나 portfolio pagination으로 조합하지 않는다. `PROJECT_REPOSITORY_NOT_FOUND`는 정확한 Project Record에 Repository를 등록한 뒤 재시도하고, `PROJECT_REPOSITORY_AMBIGUOUS`는 Repository 연관을 하나로 축소한 뒤 재시도한다. 어느 경우에도 Project를 임의 선택하거나 explicit mode로 자동 fallback하지 않는다. raw CLI 호출·설정 소싱·직접 자격증명 조회·daemon 교체는 금지한다.
 10. **Check for other writers right before writing** — before the first write to a working copy, record a baseline (HEAD, `git status --porcelain`, the top entry of `git reflog --date=iso`). Look again right before commit, Tribunal `begin` and push; if there are changes or reflog entries since the baseline that you did not make, or the baseline already had uncommitted changes that are not yours, stop and report. A previous session still alive in the same worktree is also a writer. "No other writer" is a premise to secure, not an observation. This check cannot detect another session editing the same files alongside you.
@@ -313,9 +313,15 @@ On receiving the `[HANDOFF-CHECKPOINT]` reminder, or on reaching a phase boundar
 
 ---
 
+## Unattended run on request — 승인 없는 진행 (전역)
+
+When the user says, at the start of a task or at any later step, to go on without asking (for example "승인 없이 알아서 머지까지"), read `~/.claude/guidance/unattended-run.md` at once and follow it for the current task. Core: carry on from the current step to the end point without step-by-step approval. Unless the user names another end point, that is the merge, Task finish, branch and worktree cleanup, and an up-to-date local checkout; install or deploy only when named. Stop only on the conditions in that file. `진행`, `권장으로` or a bare `끝까지` does not start it.
+
+---
+
 ## Shrink the tribunal review unit — tribunal 심사 단위 축소 (전역)
 
-When starting implementation in a repository gated by pre-pr-tribunal, or when running or re-running a Tribunal or responding to its verdict, read `~/.claude/guidance/tribunal-review-units.md` first. Core: split the review unit small. After FAIL or INCONCLUSIVE, report the result and stop; fix, commit or re-review only within the scope a new explicit user request allows. Collect non-blocking findings after a PASS and fix them at once. Do not cut cost by lowering the review intensity.
+When starting implementation in a repository gated by pre-pr-tribunal, or when running or re-running a Tribunal or responding to its verdict, read `~/.claude/guidance/tribunal-review-units.md` first. Core: split the review unit small. After FAIL or INCONCLUSIVE, report the result and stop; fix, commit or re-review only within the scope a new explicit user request or an unattended run allows. Collect non-blocking findings after a PASS and fix them at once. Do not cut cost by lowering the review intensity.
 
 ---
 

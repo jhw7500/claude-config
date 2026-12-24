@@ -20,6 +20,7 @@ CODEX_CORE_HEADINGS = [
     "## Verification: does it fail when reverted — 검증: 되돌리면 실패하는가 (전역)",
     "## Positive control before reporting a negative result — 음성 결과 보고 전 양성 대조 (전역)",
     "## HANDOFF checkpoint — HANDOFF 체크포인트 (전역)",
+    "## Unattended run on request — 승인 없는 진행 (전역)",
     "## Shrink the tribunal review unit — tribunal 심사 단위 축소 (전역)",
     "## Review and verification budget — 리뷰·검증 예산 (전역)",
 ]

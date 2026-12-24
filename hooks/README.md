@@ -52,7 +52,7 @@ fi
 |------|--------|------|
 | `carl-hook.py` | UserPromptSubmit | CARL 컨텍스트 브래킷, 도메인 규칙, 결정 기록을 주입 (외부 도구 유지) |
 | `notion-continuous-exec-hook.py` | UserPromptSubmit (배선 해제됨) | Notion 저장/불러오기 스킬 승인 응답 감지 시 "연속 실행" reminder 주입 |
-| `general-continuation-hook.py` | UserPromptSubmit | "한번에/끝까지/연속으로" 등 사용자의 연속 실행 의도 감지 시 reminder 주입 |
+| `general-continuation-hook.py` | UserPromptSubmit | "한번에/끝까지/연속으로" 등 사용자의 연속 실행 의도 감지 시 reminder 주입. "승인 없이 알아서 머지까지"처럼 승인 없는 진행을 말하면 대신 `claude-md/guidance/unattended-run.md`를 읽으라고 안내 |
 | `bg-task-progress-hook.py` | PreToolUse + PostToolUse (배선 해제됨) | Agent / Bash `run_in_background=true` 시작·완료 알림 강제 + statusLine 카운터 관리 |
 | `control-char-guard-hook.py` | PostToolUse | Edit/Write/MultiEdit/NotebookEdit 로 **기록한 내용**에 raw 제어문자(C0/DEL)가 섞이면 위치와 함께 경고 |
 | `verification-command-hygiene-hook.py` | PreToolUse: `Bash` | 실제 `|| echo` fallback에 결론 연결 표지(`→`/`뿐`)가 있으면 중립 출력으로 바꾸도록 경고 |
@@ -98,7 +98,8 @@ fi
 relayed grant는 에이전트가 사용자의 답을 기록했다는 증명이지 인간 존재의 암호학적 인증은 아니다.
 강도 선택에서 사용자가 별도로 **100 자동**을 선택하면, 새 실행의 시작 스냅샷·저장소/작업 경로·
 브랜치·base·runtime·policy·reviewer와 최대 3라운드에 결합된 `auto-run-grant`를 기록한다.
-숫자 `100`이나 일반적인 "진행" 답변은 이 동의를 만들지 않는다. `auto-run-preview` → 동의 기록 →
+숫자 `100`이나 일반적인 "진행" 답변은 이 동의를 만들지 않는다. 사용자가 현재 작업을 승인 없이
+진행하라고 명시하면 그 말이 동의이며, 범위와 중단 조건은 `claude-md/guidance/unattended-run.md`가 정한다. `auto-run-preview` → 동의 기록 →
 `begin --auto-run <id> --expected-head <sha>` 경로에서만 승인 범위의 FAIL 후속 라운드를 자동 진행한다.
 수정 커밋은 `--fix-commit <sha>`로 전부 선언하고 각 전환의 이전 verdict·새 HEAD/diff·결정을 검증한다.
 `auto-run-status`는 라운드 이력과 종료 사유를 보존하고, `auto-run-stop`은 계속 실행할 권한을 철회한다.

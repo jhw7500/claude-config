@@ -69,6 +69,23 @@ TRIGGER_PATTERNS = [
 ]
 
 
+# 승인 없이 진행하라는 말. 규칙과 조건은 claude-md/guidance/unattended-run.md가 정하고, 여기서는 읽으라고만 한다.
+UNATTENDED_PATTERN = re.compile(
+    r'(?:승인\s*(?:요청\s*)?없이|(?:묻지|물어보지)\s*(?:말고|않고)|(?<!재)확인\s*없이).{0,30}?(?:[까꺼]지|진행|계속|이어)'
+    r'|알아서.{0,30}?[까꺼]지',
+    re.DOTALL,
+)
+REFUSAL_PATTERN = re.compile(r'(?<!묻)(?<!물어보)지\s*(?:는\s*)?(?:마|말)|안\s*[돼되]|금지')
+
+
+UNATTENDED_REMINDER = """<system-reminder>
+[UNATTENDED-RUN] 승인 없이 진행하라는 말로 보인다. 이 훅은 승인을 만들지 않는다.
+
+지금 `~/.claude/guidance/unattended-run.md`를 읽는다. 사용자의 말이 그 파일 1번 조건에 맞으면 현재 작업을 끝 지점까지 단계별 승인 없이 이어간다.
+규칙을 묻거나 설명하는 말이면 적용하지 않는다.
+</system-reminder>"""
+
+
 REMINDER = """<system-reminder>
 [CONTINUOUS-EXEC] "중단 없이 연속 실행" 의도 감지됨.
 
@@ -117,6 +134,11 @@ def main() -> int:
 
     # 길이 상한: 지나치게 긴 메시지는 의도 모호하므로 제외
     if len(text) > 400:
+        return 0
+
+    if UNATTENDED_PATTERN.search(text) and not REFUSAL_PATTERN.search(text):
+        sys.stdout.write(UNATTENDED_REMINDER)
+        sys.stdout.flush()
         return 0
 
     for pat in TRIGGER_PATTERNS:
