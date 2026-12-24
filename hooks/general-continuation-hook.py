@@ -69,20 +69,27 @@ TRIGGER_PATTERNS = [
 ]
 
 
-# 승인 없이 진행하라는 말. 규칙과 조건은 claude-md/guidance/unattended-run.md가 정하고, 여기서는 읽으라고만 한다.
+# 승인 없이 진행하는 일에 관한 말. 규칙과 조건은 claude-md/guidance/unattended-run.md가 정하고, 여기서는 읽으라고만 한다.
 UNATTENDED_PATTERN = re.compile(
-    r'(?:승인\s*(?:요청\s*)?없이|(?:묻지|물어보지)\s*(?:말고|않고)|(?<!재)확인\s*없이).{0,30}?(?:[까꺼]지|진행|계속|이어)'
-    r'|알아서.{0,30}?[까꺼]지',
+    r'(?:승인\s*(?:요청\s*)?없이|(?:묻지|물어보지)\s*(?:말고|않고)|(?<!재)확인\s*없이)(?=.{0,30}?(?:[까꺼]지|진행|계속|이어))'
+    r'|알아서(?=.{0,30}?[까꺼]지)',
     re.DOTALL,
 )
-REFUSAL_PATTERN = re.compile(r'(?<!묻)(?<!물어보)지\s*(?:는\s*)?(?:마|말)|안\s*[돼되]|금지')
+# 거절 표현은 다 적을 수 없다. 위 말 뒤의 같은 절에 있는 분명한 것만 거르고, 나머지는 안내문의 조건에 맡긴다.
+CLAUSE_END = re.compile(r'[.!?,\n]|하되')
+REFUSAL_PATTERN = re.compile(r'하지\s*(?:는\s*)?(?:마|말)|(?<![까꺼])지\s*않|안\s*(?:돼|됩|됨|된|되(?!면))|금지|꺼\s*줘|그만|멈춰')
+
+
+def mentions_unattended_run(text: str) -> bool:
+    match = UNATTENDED_PATTERN.search(text)
+    return bool(match) and not REFUSAL_PATTERN.search(CLAUSE_END.split(text[match.end():], maxsplit=1)[0])
 
 
 UNATTENDED_REMINDER = """<system-reminder>
-[UNATTENDED-RUN] 승인 없이 진행하라는 말로 보인다. 이 훅은 승인을 만들지 않는다.
+[UNATTENDED-RUN] 승인 없이 진행하는 일에 관한 말이 있다. 이 훅은 승인을 만들지 않는다. 요청인지 거절인지는 사용자의 말을 직접 읽고 판단한다.
 
-지금 `~/.claude/guidance/unattended-run.md`를 읽는다. 사용자의 말이 그 파일 1번 조건에 맞으면 현재 작업을 끝 지점까지 단계별 승인 없이 이어간다.
-규칙을 묻거나 설명하는 말이면 적용하지 않는다.
+- 현재 작업을 승인 없이 이어가라는 요청이면 지금 `~/.claude/guidance/unattended-run.md`를 읽고, 1번 조건에 맞을 때만 끝 지점까지 이어간다.
+- 거절, 끄거나 멈추라는 말, 질문, 설명이면 시작하지 않는다. 이미 그렇게 진행 중이면 끄거나 멈추라는 말을 바로 따른다.
 </system-reminder>"""
 
 
@@ -136,7 +143,7 @@ def main() -> int:
     if len(text) > 400:
         return 0
 
-    if UNATTENDED_PATTERN.search(text) and not REFUSAL_PATTERN.search(text):
+    if mentions_unattended_run(text):
         sys.stdout.write(UNATTENDED_REMINDER)
         sys.stdout.flush()
         return 0

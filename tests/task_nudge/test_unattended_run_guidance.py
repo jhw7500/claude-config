@@ -91,6 +91,25 @@ def test_earlier_message_counts_where_another_rule_wants_a_new_approval():
     assert "mark that line as ended" in start
 
 
+def test_saved_line_counts_only_in_the_session_that_wrote_it():
+    start = rule_items()[4]
+    assert "`CLAUDE_CODE_SESSION_ID`" in start and "`CODEX_THREAD_ID`" in start
+    assert "only while that ID equals the current session's" in start
+    assert "except the line of item 4" in rule_items()[1]
+
+
+def test_waiting_question_is_settled_only_for_steps_the_mode_approves():
+    start = rule_items()[4]
+    assert "a step that items 5 to 7 cover" in start
+    assert "A question about anything in item 8 still needs its own answer" in start
+
+
+def test_merge_needs_every_requested_review_of_the_merged_head():
+    pr = rule_items()[7]
+    assert "every requested review of the head to be merged has finished" in pr[pr.index("Merge only when") :]
+    assert "Temporary Task" in rule_items()[5]
+
+
 @pytest.mark.parametrize(
     "condition",
     [
@@ -108,6 +127,7 @@ def test_earlier_message_counts_where_another_rule_wants_a_new_approval():
         "a check that another rule requires fails",
         "abandoning a Tribunal round",
         "only the user may exclude",
+        "a requested review of the head to be merged fails or does not arrive",
     ],
 )
 def test_rule_names_each_condition_that_stops_it(condition):
@@ -164,12 +184,25 @@ def test_skill_treats_the_message_as_the_request_it_asks_for():
         "알아서 머지까지",
         "알아서 PR까지 해",
         "승인 없이 진행해",
+        "승인 없이 알아서 머지까지 마무리해줘",
+        "알아서 머지까지 마무리해",
+        "묻지 말고 끝까지 마무리해",
+        "승인 없이 머지 마치고 정리까지 해",
+        "묻지 않고 머지까지 해",
+        "승인 없이 머지까지 않고 싶은 건 빼고 해",
+        "승인 없이 머지까지 진행해. 설치는 하지 마",
+        "승인 없이 머지까지 진행하되 설치는 하지 마",
+        "멈추지 말고 승인 없이 알아서 머지까지 해",
+        "걱정하지 말고 승인 없이 머지까지 진행해",
+        "중간에 멈추지 말고 알아서 머지까지 해",
+        "승인 없이 머지까지 진행하고 안 되면 알려줘",
     ],
 )
 def test_continuation_hook_points_to_the_rule(prompt):
     output = continuation(prompt)
     assert "[UNATTENDED-RUN]" in output and RULE in output
     assert "승인을 만들지 않는다" in output
+    assert "거절" in output and "질문" in output and "시작하지 않는다" in output
     assert "[CONTINUOUS-EXEC]" not in output
 
 
@@ -181,6 +214,12 @@ def test_continuation_hook_points_to_the_rule(prompt):
         "알아서 머지까지 하지는 마",
         "묻지 말고 머지까지 하지는 말아줘",
         "승인 없이 머지하면 안 돼",
+        "승인 없이 진행하면 안 됩니다",
+        "승인 없이 머지까지 진행하면 안 된다",
+        "승인 없이 머지까지 진행하면 안됨",
+        "승인 없이 진행하지 않도록 해",
+        "승인 없이 머지까지 하지 않도록 해",
+        "승인 없이 진행하는 모드는 꺼줘",
         "알아서 해",
         "진행",
         "권장으로",
