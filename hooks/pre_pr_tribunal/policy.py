@@ -110,6 +110,7 @@ _HIGH_PREFIXES = (
     ".omx/",
     "auth/",
     "claude-md/",
+    "codex-skills/",
     "commands/",
     "config/",
     "configs/",
@@ -128,6 +129,8 @@ _HIGH_PREFIXES = (
 _HIGH_BASENAMES = frozenset(
     {
         CONFIG_NAME,
+        "azure-pipelines.yml",
+        "bitbucket-pipelines.yml",
         "cargo.lock",
         "composer.lock",
         "dependabot.yaml",
@@ -145,6 +148,12 @@ _HIGH_BASENAMES = frozenset(
         "yarn.lock",
     }
 )
+# Installers and deploy scripts, auth, migrations and hidden CI configuration
+# need every configured reviewer at any depth, not only under the prefixes above.
+_SENSITIVE_SOURCE_DIRECTORIES = frozenset(
+    {"auth", "deploy", "deployment", "infra", "migrations"}
+)
+_SENSITIVE_SOURCE_NAME = re.compile(r"(?:(?:un)?install(?:er)?|deploy(?:ment)?)[._-]")
 _FAIL_CLOSED_REASON = re.compile(r"[A-Z][A-Z0-9_]{0,63}\Z")
 
 
@@ -559,13 +568,20 @@ def _path_floor(path: str) -> tuple[int, str]:
         return 100, f"instruction-file:{path}"
     if lower.startswith(("docs/", "doc/")) and suffix in _DOC_SUFFIXES:
         return 0, f"documentation:{path}"
+    parts = lower.split("/")
     if suffix in _SOURCE_SUFFIXES:
+        if (
+            _SENSITIVE_SOURCE_NAME.match(name)
+            or any(part.startswith(".") for part in parts)
+            or not _SENSITIVE_SOURCE_DIRECTORIES.isdisjoint(parts[:-1])
+        ):
+            return 100, f"sensitive-source:{path}"
         return 50, f"source:{path}"
     # The lists above cannot name every instruction file, so other prose still
     # gets the one light round instead of skipping review.
     if suffix in _PROSE_SUFFIXES and not any(
         part.startswith(".") or part in _INSTRUCTION_DIRECTORIES
-        for part in lower.split("/")[:-1]
+        for part in parts[:-1]
     ):
         return 50, f"prose:{path}"
     return 100, f"unknown-path:{path}"

@@ -53,7 +53,7 @@ Built-in classification cannot be lowered by repository configuration.
 | ---: | --- | --- |
 | 0 | off | content edits to `.md`, `.mdx`, `.rst`, or `.txt` files under `docs/` or `doc/` only |
 | 50 | single | ordinary recognized source or test changes; other `.md`, `.mdx`, or `.rst` prose such as a repository-root `README.md` |
-| 100 | iterative | tribunal/config/hooks/workflows/deploy/auth/data/dependency changes; installed instruction prose under `claude-md/`, `skills/`, or `commands/`; instruction files such as `CLAUDE.md`, `AGENTS.md`, or `SKILL.md` anywhere; outside `docs/` and `doc/`, prose under a hidden, `agents`, `commands`, `hooks`, `prompts`, `rules`, or `skills` directory; rename/copy/type/unknown status; binary, symlink, submodule, or unknown paths |
+| 100 | iterative | tribunal/config/hooks/workflows/deploy/auth/data/dependency changes under the listed root prefixes; at any depth, sources in an `auth`, `deploy`, `deployment`, `infra`, or `migrations` directory, sources named `install`, `uninstall`, `installer`, `deploy`, or `deployment`, and hidden sources such as `.gitlab-ci.yml`; installed instruction prose under `claude-md/`, `skills/`, `codex-skills/`, or `commands/`; instruction files such as `CLAUDE.md`, `AGENTS.md`, or `SKILL.md` anywhere; outside `docs/` and `doc/`, prose under a hidden, `agents`, `commands`, `hooks`, `prompts`, `rules`, or `skills` directory; rename/copy/type/unknown status; binary, symlink, submodule, or unknown paths |
 
 Every changed path is classified, including both sides of a rename. The final
 floor is the maximum, also when the paths have different floors (#362; before
@@ -66,12 +66,18 @@ before the documentation rule, so `docs/requirements-guide.md` and
 `docs/CLAUDE.md` are 100. Prose outside `docs/` or `doc/` is 50, not 0: the
 instruction-file names cannot all be listed, so an unlisted one still gets one
 round instead of skipping review. A `.txt` file there stays an unknown path.
-Prose under `claude-md/`, `skills/`, and `commands/` is deliberately classified
-as configuration, not documentation.
+Prose under `claude-md/`, `skills/`, `codex-skills/`, and `commands/` is
+deliberately classified as configuration, not documentation.
 `install.sh` installs those files into `~/.claude/`, where they become the
 instructions every agent session runs under, so a wording change there is a
 behavior change (#160, option 2). A rename or copy is 100 even between two
 documentation paths.
+
+Names cannot reveal every sensitive source. Code that handles secrets under an
+ordinary name, such as `scripts/lib/secure-env-file.sh`, or CI configuration
+under another name stays at 50: Reviewer B alone reads it before the PR, and the
+required Claude and Codex PR reviews read it after. A repository that needs more
+for such paths raises them with a committed `[policy]` pattern.
 
 A change whose built-in floor looks too high for its content is not lowered by
 reclassification or by repository configuration. A human-requested lowering

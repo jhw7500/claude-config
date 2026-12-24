@@ -46,10 +46,11 @@ quota/실행 실패, 미해결 pending·무결성 오류, 상한 소진, 범위 
 5. **floor는 내릴 수 없고, "문서"의 범위는 생각보다 훨씬 좁다.** 빌트인 risk floor는 저장소
    설정으로 **올릴 수만** 있다. floor 0은 `docs/`·`doc/` 아래 문서 확장자뿐이다. 그 밖의
    `.md`·`.mdx`·`.rst`는 `README.md`를 포함해 50이고, 지침 파일(`CLAUDE.md`·`AGENTS.md`·`SKILL.md` 등)과
-   민감 접두사(`hooks/`·`skills/`·`claude-md/` 등) 아래는 100이다. 여러 등급의 경로가 섞이면 가장 높은
-   값을 쓴다. `single`은 Reviewer B만, `iterative`는 설정된 리뷰어 전부를 쓰며, 실제로 몇 명이 도는지는
-   `begin` 출력의 `active_reviewers`를 본다. **예측하지 말고
-   설치본으로 직접 실행해 확인한다.**
+   민감 접두사(`hooks/`·`skills/`·`claude-md/` 등) 아래는 100이다. 설치·배포 스크립트, `auth`·`migrations`
+   같은 폴더의 소스, `.github/` 같은 숨김 경로의 소스도 위치와 관계없이 100이다. 여러 등급의 경로가
+   섞이면 가장 높은 값을 쓴다. `single`은 Reviewer B만, `iterative`는 설정된 리뷰어 전부를 쓰며,
+   실제로 몇 명이 도는지는 `begin` 출력의 `active_reviewers`를 본다. **예측하지 말고 설치본으로 직접
+   실행해 확인한다.**
 
    **숫자 intensity는 호환용 모드 선택자다**(`0=off`, `1..66=single`, `67..100=iterative`).
    `risk_floor`·`effective_intensity`·`mode`를 별개로 읽고, 사용자에게는 점수 하향이 아니라

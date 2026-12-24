@@ -148,6 +148,9 @@ def test_intensity_is_announced_and_changed_only_on_the_users_request():
     assert "Unless the user approved a lowering for this round" in step
     assert "always run `intensity-grant --base \"$BASE\" --runtime \"$RUNTIME\" --revoke` right before that `begin`" in step
     assert "When it prints `\"revoked\":true`, tell the user" in step
+    restart = text("SKILL.md")
+    restart = restart[restart.index("When one is there before a new round 1"):]
+    assert restart.index("`intensity-grant` revocation") < restart.index("run `re-review-preview`")
     guidance = (REPOSITORY_ROOT / "claude-md/guidance/tribunal-review-units.md").read_text()
     assert "고르라고 묻지 않고" in guidance
     for document in (text("SKILL.md"), text("references/auto-run.md"), guidance):
@@ -192,6 +195,8 @@ def test_reviewer_b_judges_prose_itself_when_reviewer_a_does_not_run():
     assert "in its dispatch prompt that Reviewer A does not run in this round" in rule
     assert "B itself judges every prose question that its role reference leaves to Reviewer A" in rule
     assert "never passes one over as Reviewer A's" in rule
+    assert "budget did not reach goes into its report as an `unverified` claim" in rule
+    assert "`BUDGET_EXHAUSTED:` reason" in rule
 
 
 def test_pass_places_pr_appendix_inside_impact_and_risks_field():

@@ -483,6 +483,7 @@ def test_prose_outside_docs_gets_one_light_round(tmp_path, path):
     ".github/copilot-instructions.md", ".github/pull_request_template.md",
     "tools/skills/review/guide.md", "tools/Prompts/system.md", "pkg/rules/style.md",
     "pkg/hooks/notes.md", "claude-md/guidance/rule.md", "notes.txt", "payload/manifest.txt",
+    "codex-skills/handoff-resume/references/extra.md",
 ))
 def test_instruction_and_unlisted_text_files_stay_at_100(tmp_path, path):
     policy = _policy_for(tmp_path, path)
@@ -503,6 +504,30 @@ def test_instruction_directories_under_docs_stay_documentation(tmp_path, path):
         "outside `docs/` and `doc/`, prose under a hidden, `agents`, `commands`, "
         "`hooks`, `prompts`, `rules`, or `skills` directory"
     ) in design.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("path", (
+    "install.sh", "tools/install-hooks.py", "pkg/installer.py", "tools/uninstall.sh",
+    "tools/deploy_prod.sh", "pkg/deployment.yaml",
+    ".gitlab-ci.yml", ".circleci/config.yml", ".github/actions/deploy/action.yml",
+    "azure-pipelines.yml", "bitbucket-pipelines.yml",
+    "src/auth/login.py", "app/migrations/0001_drop.sql", "pkg/deploy/run.go",
+    "stack/infra/main.ts",
+))
+def test_installer_ci_auth_and_migration_sources_are_100_at_any_depth(tmp_path, path):
+    policy = _policy_for(tmp_path, path)
+    assert policy.risk_floor == 100
+    assert policy.active_reviewers == ("A", "B")
+
+
+@pytest.mark.parametrize("path", (
+    "src/InstallBanner.tsx", "src/deployed.py", "src/authors.py", "src/author/list.py",
+    "src/config/app.ts", "scripts/lib/secure-env-file.sh",
+))
+def test_similar_names_stay_ordinary_sources(tmp_path, path):
+    policy = _policy_for(tmp_path, path)
+    assert policy.risk_floor == 50
+    assert f"source:{path}" in policy.reasons
 
 
 def test_sensitive_and_binary_changes_are_iterative(tmp_path):
