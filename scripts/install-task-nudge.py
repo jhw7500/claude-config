@@ -269,7 +269,7 @@ def agents_policy_block() -> str:
         "기존 GitHub Issue·승인된 계획·Handoff, 여러 구현 단계와 검증이 필요한 아키텍처 작업. "
         "파일 수나 저장소 안에 있다는 사실은 증거가 아니다.\n"
         "GitHub Issue 생성, Project/Repository 등록, Formal 또는 Temporary Task 시작은 각각 별도의 명시적 사용자 승인 후에만 한다. "
-        "앞 단계 승인은 다음 단계를 승인하지 않는다.\n"
+        "앞 단계 승인은 다음 단계를 승인하지 않는다. 사용자가 승인 없이 진행하라고 명시한 작업은 ~/.claude/guidance/unattended-run.md를 따른다.\n"
     )
 
 
