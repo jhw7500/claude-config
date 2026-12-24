@@ -3017,35 +3017,36 @@ def test_captured_descendant_migrating_session_receives_exact_pidfd_term(
     descendant_ready = tmp_path / "migrated-descendant-ready"
     descendant_migrated = tmp_path / "descendant-migrated"
     descendant_exact_term = tmp_path / "descendant-exact-term"
+    # The descendant inherits a blocked SIGTERM from the leader, so a second one that
+    # arrives early stays pending until the descendant waits for it.
     descendant_code = (
-        "import os,pathlib,signal,sys,time\n"
+        "import os,pathlib,signal,sys\n"
         "pid=pathlib.Path(sys.argv[1])\n"
         "ready=pathlib.Path(sys.argv[2])\n"
         "migrated=pathlib.Path(sys.argv[3])\n"
         "exact_term=pathlib.Path(sys.argv[4])\n"
-        "term_count=0\n"
-        "def on_term(*_):\n"
-        "  global term_count\n"
-        "  term_count += 1\n"
-        "  if term_count == 1:\n"
-        "    os.setsid()\n"
-        "    migrated.write_text('migrated')\n"
-        "    return\n"
-        "  exact_term.write_text('exact-term')\n"
-        "  raise SystemExit(0)\n"
-        "signal.signal(signal.SIGTERM,on_term)\n"
         "pid.write_text(str(os.getpid()))\n"
         "ready.write_text('ready')\n"
-        "time.sleep(30)\n"
+        "if signal.sigtimedwait({signal.SIGTERM},30) is None: sys.exit(1)\n"
+        "os.setsid()\n"
+        "migrated.write_text('migrated')\n"
+        "if signal.sigtimedwait({signal.SIGTERM},30) is None: sys.exit(1)\n"
+        "exact_term.write_text('exact-term')\n"
     )
+    # Two pending SIGTERMs merge into one. The supervisor sends the exact one at the
+    # latest once the leader is gone, so the leader stays until the first was taken.
     leader_code = (
-        "import pathlib,subprocess,sys,time;"
+        "import pathlib,signal,subprocess,sys,time;"
+        "signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGTERM});"
         "subprocess.Popen([sys.executable,'-c',sys.argv[1],*sys.argv[2:6]],"
         "close_fds=True);"
         "deadline=time.monotonic()+4;ready=pathlib.Path(sys.argv[3]);"
         "\nwhile not ready.exists():\n"
         "  assert time.monotonic()<deadline\n  time.sleep(0.01)\n"
-        "time.sleep(30)"
+        "signal.sigtimedwait({signal.SIGTERM},30)\n"
+        "deadline=time.monotonic()+4;migrated=pathlib.Path(sys.argv[4])\n"
+        "while not migrated.exists():\n"
+        "  assert time.monotonic()<deadline\n  time.sleep(0.01)\n"
     )
     children = _capture_real_popen(monkeypatch)
     descendant_handles: list[tuple[model.ProcessIdentity, int]] = []
