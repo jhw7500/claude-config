@@ -395,7 +395,10 @@ Compare each draft with the live skill. In the message to the user, name the
 folders you found and give one line per draft that is not live: its date, its
 number of observations, and whether it is installed now, replaced by a later
 draft (name it), declined (with the date), or still waiting. A draft that later
-reports mention only in passing is otherwise forgotten.
+reports mention only in passing is otherwise forgotten. When the report of a
+draft does not say how agents without the new text answered, run that check
+(`references/weekly-review.md`, Step 5) before you copy the draft, and let the
+user decide with the counts which of its rules to install.
 
 ## Archival on Write
 
@@ -485,7 +488,9 @@ producing wrong output the user should know about. Otherwise: log, don't
 act.
 
 When acting: small, clearly-additive, low-risk changes (a new rule, a
-clarification, a factual fix) may be applied directly. Substantial changes
+clarification, a factual fix) may be applied directly; the need check of the
+review (Step 5) covers rules from a review and staged drafts, not a single rule
+added under (2) or (3). Substantial changes
 (restructuring, new capabilities, changed methodology) and all new-skill
 creation: load `references/skill-authoring.md` first and follow its editing
 and staging rules. If an observation reveals a principle that applies to
