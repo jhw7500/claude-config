@@ -110,8 +110,9 @@ blocking defect means one of the four kinds that enter the fix loop above.
   applies only to blocking defects and to the task's core change: confirm the
   core change is detected (it fails on the old behaviour), and do not revert
   each safeguard in turn. A test that pins a guard the task touches (see
-  "Adds to GREEN — minimal code" above) is part of the core change. Its other
-  items still apply.
+  "Adds to GREEN — minimal code" in
+  [test-driven-development.md](test-driven-development.md)) is part of the core
+  change. Its other items still apply.
 - Trigger ② of "생성·수정 전 주변 열거" (enumerate a demonstrated defect's
   class before fixing it) applies only to blocking defects; do not seal off a
   whole defect class for a non-blocking finding. Trigger ① is unaffected.

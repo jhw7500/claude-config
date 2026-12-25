@@ -160,7 +160,8 @@ factor. Combinations you did not run stay unverified.
 condition the hypothesis requires and test it deterministically instead of
 waiting on a probabilistic reproduction (a kill loop that hits one time in
 ten). A deterministic trigger is cheaper, and its negative result means
-something. This is the debugging side of the TDD rule above that probabilistic
+something. This is the debugging side of the rule in
+[test-driven-development.md](test-driven-development.md) that probabilistic
 preconditions must be forced, not hoped for.
 
 **An isolated copy is trusted only after it reproduces the base.** A failure in

@@ -22,7 +22,7 @@ For whoever changes these rules. Applying them never needs this file.
 `references/brainstorming.md` was mapped onto plugin v7.1.0 on 2026-12-25
 (claude-config issue #377). In the other nine files, a heading that names a base
 section uses a plugin v7.0.x name; every section name that those headings put in
-quotation marks was still in v7.1.0 on that date. Where v7.0.0 and v7.0.1 differ, both are given.
+quotation marks was still in v7.1.0 on that date.
 
 ## Provenance
 

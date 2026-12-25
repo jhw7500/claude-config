@@ -43,3 +43,21 @@ def test_the_rule_files_are_exactly_the_named_skills():
 def test_the_loaded_page_holds_no_rules():
     # Break: a rule added to SKILL.md is read with every skill again, the cost the split removed.
     assert re.findall(r"(?m)^(?:## superpowers:|### ).*$", skill_text()) == []
+
+
+def test_the_page_names_the_files_that_apply_without_their_skill():
+    # Break: readers leave a file unread when they did not load its skill, unless the page names it.
+    page = " ".join(skill_text().split())
+    assert "Before you claim that work is complete, fixed or passing, read the verification-before-completion file" in page
+    assert "before you dispatch any agent, the dispatching-parallel-agents file" in page
+
+
+def test_a_rule_quoted_as_above_or_below_is_in_the_same_file():
+    # Break: a rule moved to another file leaves its readers a pointer to text they never see.
+    pointers = 0
+    for path in sorted((SKILL_DIR / "references").glob("*.md")):
+        text = " ".join(path.read_text(encoding="utf-8").split())
+        for name in re.findall(r'"([^"]+)" (?:above|below)\b', text):
+            pointers += 1
+            assert text.count(name) > 1, (path.name, name)
+    assert pointers

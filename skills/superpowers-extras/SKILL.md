@@ -14,8 +14,9 @@ The plugin skills remain the base; read them first, then apply what follows.
 This page holds no rules. They are in one file per skill, in this skill's
 directory. For every skill below that you have loaded, read its file to the end
 before you act on that skill's rules. Before you claim that work is complete,
-fixed or passing, read the verification-before-completion file too, even if you
-did not load that skill. Leave the other files unread.
+fixed or passing, read the verification-before-completion file too, and before
+you dispatch any agent, the dispatching-parallel-agents file, even if you did
+not load those skills. Leave the other files unread.
 
 | Skill | Its later corrections |
 |---|---|

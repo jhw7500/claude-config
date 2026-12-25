@@ -6,8 +6,8 @@
   naming the tool, its pinned version and where its effective rules were read
   (inherited presets and default ignore lists included). Put the exact rules
   and test vectors in the owning task as a test step, so the copied rules are
-  checked against them (see brainstorming's "Replacing a tool means matching
-  what it actually does" above).
+  checked against them (see "Replacing a tool means matching what it actually
+  does" in [brainstorming.md](brainstorming.md)).
 
 ### Adds to Self-Review — "3. Type consistency"
 
