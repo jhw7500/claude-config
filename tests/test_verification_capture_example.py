@@ -9,7 +9,10 @@ import subprocess
 import pytest
 
 
-SKILL = Path(__file__).parents[1] / "skills/superpowers-extras/SKILL.md"
+SKILL = (
+    Path(__file__).parents[1]
+    / "skills/superpowers-extras/references/verification-before-completion.md"
+)
 
 
 @pytest.fixture
