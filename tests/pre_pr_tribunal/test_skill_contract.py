@@ -26,6 +26,7 @@ REFERENCES = (
     "references/reviewer-c.md",
     "references/report-schema.md",
 )
+PR_GATE = "references/pr-gate.md"
 REPORT_KEYS = {
     "schema",
     "reviewer",
@@ -1339,9 +1340,49 @@ def test_reviewer_b_states_honesty_rules_for_unverified_reasons():
 
 def test_cd_prefix_documents_remaining_runtime_shell_trust():
     gate_source = (REPOSITORY_ROOT / "hooks" / "pre_pr_tribunal" / "gate.py").read_text(encoding="utf-8")
-    for body in (text("SKILL.md"), gate_source):
+    for body in (text(PR_GATE), gate_source):
         flat = " ".join(body.replace("#", " ").replace("`", "").split())
         assert "Remaining trust: the cd form is safe only when the runtime shell's cd is the builtin" in flat
         assert "type -t cd" in flat
         assert "non-exported cd" in flat
         assert "cd alias" in flat
+
+
+def test_skill_keeps_the_pr_command_and_says_when_to_read_the_refused_forms():
+    step = numbered_steps(text("SKILL.md"))[2]
+    assert "exactly one unquoted command-local assignment `PATH=/usr/bin:/bin`" in step
+    assert "executable `/usr/bin/gh`, and arguments `pr create --base <base>`" in step
+    assert "including the comparison of a published PR body, as a script file from the start" in step
+    assert "never inside a script" in step
+    # The moment to read comes before the file, so that an agent meets it when it is there.
+    link = f"[{PR_GATE}]({PR_GATE})"
+    assert step.count(link) == 1
+    sentence = next(part for part in step.split(". ") if link in part)
+    before, _ = sentence.split(link)
+    assert "another worktree" in before
+    assert "refused" in before
+    assert "completely" in sentence
+
+
+def test_refused_forms_stand_only_in_the_pr_gate_reference():
+    skill, gate_reference = text("SKILL.md"), text(PR_GATE)
+    for reason in (
+        "PARSE_ERROR",
+        "UNSAFE_PR_CONTEXT",
+        "UNMODELED_EXPANSION",
+        "UNKNOWN_LAUNCHER",
+        "DYNAMIC_SHELL_SCRIPT",
+    ):
+        assert f"`{reason}`" in gate_reference, reason
+        assert reason not in skill, reason
+    for rule in (
+        "The gate prevents mistakes and does not stop a command that hides what it runs",
+        "so never write one",
+        "exactly one `cd <abs> && `",
+        "The gate then evaluates `<abs>`",
+    ):
+        assert rule in gate_reference, rule
+        assert rule not in skill, rule
+    override = skill.split("### Terminal non-pass user override", 1)[1].split("\n## ", 1)[0]
+    assert "prefix described in step 2" not in override
+    assert f"prefix described in [{PR_GATE}]({PR_GATE})" in override
