@@ -35,6 +35,7 @@ NOT_IN_CODEX_CORE = [
     "## Reflect BG completion notifications — BG 완료 알림 자동 반영 (수동 호출 규칙)",
     "## Activate the Task Observer skill — Task Observer 스킬 활성화 (전역)",
     "## Delegate exploration — 탐색 위임 (컨텍스트 보존, 전역)",
+    "## Model and effort choice — 모델·작업 강도 선택 (전역)",
 ]
 
 

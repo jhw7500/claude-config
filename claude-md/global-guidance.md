@@ -303,6 +303,26 @@ On the same turn that receives a `<task-notification>` for a Bash `run_in_backgr
 
 ---
 
+## Model and effort choice — 모델·작업 강도 선택 (전역)
+
+Before the first step of a new task, compare the request with the two rows. On no match, start the work and do not mention model or effort. On a match, run `printenv EFFORT_CHOICE CLAUDE_EFFORT` and follow the mode it prints:
+
+- no mode, or `fixed`: start the work. Neither ask nor mention model or effort.
+- `ask`: offer the choice once with `AskUserQuestion`, in the same call as any other question you need.
+- `auto`: on the first row take `깊게` without asking and say so in one line. On the second row go on in this session and name the first option in one line.
+
+| Request | First option, marked `(권장)` | Other option |
+|---|---|---|
+| A fault with no known cause or reproduction, a race, or a design across repositories | `깊게`: `xhigh` effort for this task | `그대로`: the current level |
+| Days of unattended work, or directing several agents | Fable in a new session (`claude --model fable`; it may use paid credits) | continue in this session |
+
+- First row, in every mode: run `printenv CLAUDE_EFFORT` before you ask and before each time you invoke `deep-effort`. At `xhigh` or `max` do neither: the skill would not raise the level, and would lower `max`.
+- After `깊게`, invoke the `deep-effort` skill, and again on each later turn of the same task: its level ends with the turn.
+- Start the subagents of the task with the chosen model and effort; a skill or guidance file that sets an agent's model or effort keeps it.
+- When the user already named a model or effort, or already answered for this task, follow that without asking. Subagents and a started unattended run do not ask.
+
+---
+
 <!-- claude-config:codex-core-3:START -->
 ## HANDOFF checkpoint — HANDOFF 체크포인트 (전역)
 
