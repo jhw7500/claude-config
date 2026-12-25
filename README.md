@@ -9,6 +9,7 @@
 | `skills/plugin-toggle/` | 플러그인 on/off 스킬. `enabledPlugins` 토글 + **`/reload-plugins`로 재시작 없이 즉시 적용** |
 | `skills/gstack-toggle/` | gstack 사용자 스킬(~47개) on/off 토글(디렉토리 이동 방식). 미설치 호스트선 no-op이라 안전 |
 | `skills/artifact-publish/` | `artifact-outbox.py`로 내보낸 문서를 대화형 Claude Code 세션에서 claude.ai Artifact로 발행·재확인하고 outbox 항목에 기록하는 스킬 |
+| `skills/deep-effort/` | 부른 요청이 끝날 때까지 작업 강도를 `xhigh`로 올리는 Claude Code 스킬. 전역 지침의 모델·작업 강도 선택에서 "깊게"를 고르면 Claude가 부름 |
 | `slack-bridge/` | Slack 비공개 채널 ↔ Claude Code 세션 헤드리스 브릿지. `setup-slack-bridge.sh`로 systemd `--user` 서비스 설치. 상세는 `slack-bridge/README.md` |
 | `shell/plug.sh` | `plug on\|off <key>` 셸 함수 (bkit/docs/pw/pyright/compound) |
 | `scripts/` | 개인 hook/toggle과 **jhw-control-host.py** secure launcher: stop-text-required.py, timestamp-hook.py, bg-hud-complete.py, context-bar.sh, apex-toggle.sh, setup-mcp.sh, artifact-outbox.py |
