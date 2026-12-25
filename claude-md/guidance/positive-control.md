@@ -13,4 +13,4 @@
 
 **Not applicable**: immediately checkable results of a single command; the user asserted the absence and only asked for execution.
 
-The canonical version of the same contract is `skills/superpowers-extras/SKILL.md`. If the two disagree, follow that file.
+The canonical version of the same contract is `skills/superpowers-extras/references/verification-before-completion.md`. If the two disagree, follow that file.

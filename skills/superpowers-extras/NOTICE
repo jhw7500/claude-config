@@ -23,5 +23,5 @@ License:
     TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
     SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-SKILL.md in this directory carries only the deltas — rules added or amended
-on top of the plugin's skills. It does not reproduce the base skills.
+The files in this directory carry only the deltas — rules added or amended on
+top of the plugin's skills. They do not reproduce the base skills.
