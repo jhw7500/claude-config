@@ -32,7 +32,8 @@ if step.get("daemon"):
     child = subprocess.Popen(["sleep", "60"], start_new_session=True, close_fds=False)
     (base / "daemon").write_text(str(child.pid))
 if step.get("block"):
-    while not (base / "release").exists():
+    limit = time.monotonic() + 120  # a test run that is killed releases nothing
+    while not (base / "release").exists() and time.monotonic() < limit:
         time.sleep(0.02)
 print(step.get("text", ""), flush=True)
 if step.get("signal"):
@@ -118,7 +119,9 @@ class Review:
 
 @pytest.fixture
 def review(tmp_path):
-    return Review(tmp_path)
+    made = Review(tmp_path)
+    yield made
+    made.release()  # a test that failed must not leave its blocked review waiting
 
 
 def past():

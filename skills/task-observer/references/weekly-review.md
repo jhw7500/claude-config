@@ -189,23 +189,32 @@ item that asks for a new rule (a factual fix needs no such check):
 
 1. Write a situation that calls for the behaviour without naming the rule, and
    the line that an answer must contain to pass. Fix both before you read any
-   answer. Do not put two situations side by side when one gives away the other,
-   and add one for a rule that the skill already has, as a control: when agents
-   miss it, the situations are at fault, so rewrite them and ask again.
+   answer. One pass line names one behaviour. When either of two behaviours is
+   enough, write a line for each, count each, and call an answer a miss only
+   when it passes neither. Do not put two situations side by side when one gives
+   away the other, and add one for a rule that the skill already has, as a
+   control: when agents miss it, the situations are at fault, so rewrite them
+   and ask again.
 2. Give the situations to three fresh agents that read only the current skill,
-   its reference files included. Draft a rule when at least two of them miss it.
+   its reference files included. When an answer can be read as a pass and as a
+   miss, give it to one more agent with the pass line and without your score. If
+   the two scores differ, the line is at fault: rewrite it, drop its counts and
+   ask fresh agents. If they differ a second time, report the count as unsettled
+   and keep the entry OPEN. Draft a rule when at least two of the three miss it.
    When one misses it, ask three more and draft it when at least two of the six
    miss it. Leave the others out: list them in the report with their count ("3/3
    pass without the rule") as proposed declines, and keep their entries OPEN
    until the user decides. When no agent missed any situation of the set, nothing
    shows that the set can catch a miss: write "detection ability unconfirmed"
-   beside its counts. A later review reuses a count unless the skill has changed
-   there. An approval that the user gave before the count was known does
-   not settle this: show the count and ask.
-3. After drafting, give the same situations to three fresh agents that read the
-   edited skill. Reword or leave out a rule that two of them still miss. Ask one
-   more for contradictions among the new rules and with every other file of the
-   skill.
+   beside its counts. A later review reuses a count unless it is unsettled or
+   the skill has changed there. An approval that the user gave before the count
+   was known does not settle this: show the count and ask.
+3. After drafting, ask one fresh agent for contradictions among the new rules
+   and with every other file of the skill, and settle what it finds: a fix after
+   the next runs would change the text that they measured. Then give the same
+   situations to three fresh agents that read the edited skill. When two of them
+   still miss a rule, reword it and do this step once more for it; leave it out
+   when two miss it again.
 
 Record the situations, the pass lines and the counts in the review report, not
 in a file of their own. A situation points at its rule, so a pass shows that
