@@ -206,9 +206,9 @@ item that asks for a new rule (a factual fix needs no such check):
    pass without the rule") as proposed declines, and keep their entries OPEN
    until the user decides. When no agent missed any situation of the set, nothing
    shows that the set can catch a miss: write "detection ability unconfirmed"
-   beside its counts. A later review reuses a count unless the skill has changed
-   there. An approval that the user gave before the count was known does
-   not settle this: show the count and ask.
+   beside its counts. A later review reuses a count unless it is unsettled or
+   the skill has changed there. An approval that the user gave before the count
+   was known does not settle this: show the count and ask.
 3. After drafting, ask one fresh agent for contradictions among the new rules
    and with every other file of the skill, and settle what it finds: a fix after
    the next runs would change the text that they measured. Then give the same
