@@ -51,6 +51,10 @@ def install_fake_claude(test_home: Path, capture: Path) -> None:
         f"#!{sys.executable}\nimport json, os, sys\n"
         "with open(os.environ['REVIEW_TEST_CAPTURE'], 'w') as stream:\n"
         "    json.dump(sys.argv[1:], stream)\n"
+        "output = sys.argv[sys.argv.index('-p') + 1].split('이번 산출물 경로: ', 1)[1].splitlines()[0]\n"
+        "os.makedirs(output)\n"
+        "with open(os.path.join(output, 'REVIEW.md'), 'w') as stream:\n"
+        "    stream.write('model report')\n"
     )
     executable.chmod(0o755)
 
@@ -296,7 +300,7 @@ def test_launcher_withholds_bundle_without_substantive_model_report(
         env=dict(os.environ, HOME=str(test_home)), capture_output=True, text=True,
     )
 
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 1  # exit 0 without a report is not a finished review
     public = repo / "skill-observations/skill-updates"
     assert list(public.rglob("*.skill")) == []
     [report] = list(public.rglob("REVIEW.md"))
@@ -451,6 +455,7 @@ def test_launcher_refuses_staged_review_symlink_without_outside_write(tmp_path):
         env=env, capture_output=True, text=True,
     )
 
+    assert result.returncode == 1
     assert outside.read_text() == "do not change"
     assert list((repo / "skill-observations/skill-updates").rglob("*.skill")) == []
 

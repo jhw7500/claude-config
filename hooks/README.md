@@ -25,8 +25,9 @@ fi
 - `scripts/hook-selfcheck.py` 가 이 파일의 mtime 을 관측 창과 대조해 발화 증거로 읽는다.
   마커가 찍혔으면 마커가 우선이고, 없으면 하트비트를 본다.
 
-현재 적용: `precompact-handoff.sh`. 마커를 낼 수 없거나(사용자 노출 텍스트에만
-출력하는 경우) 조건부 출력 빈도가 낮은 훅에 우선 적용한다.
+현재 적용: `precompact-handoff.sh`, `scripts/skill-review-status.py`(SessionStart).
+마커를 낼 수 없거나(사용자 노출 텍스트에만 출력하는 경우) 조건부 출력 빈도가 낮은 훅에
+우선 적용한다.
 
 
 ## 관측 문자열 선언 (HOOK-OBSERVABLE)

@@ -102,6 +102,10 @@ def test_launcher_passes_all_sources_and_preserves_cli_exit(
         "with open(os.environ['REVIEW_TEST_CAPTURE'], 'w') as stream:\n"
         "    json.dump(sys.argv[1:], stream)\n"
         "sys.stdout.write(os.environ['REVIEW_TEST_OUTPUT'])\n"
+        "output = sys.argv[sys.argv.index('-p') + 1].split('이번 산출물 경로: ', 1)[1].splitlines()[0]\n"
+        "os.makedirs(output, exist_ok=True)\n"
+        "with open(os.path.join(output, 'REVIEW.md'), 'w') as stream:\n"
+        "    stream.write('model report')\n"
         "sys.exit(int(os.environ['REVIEW_TEST_EXIT']))\n"
     )
     cli.chmod(0o755)

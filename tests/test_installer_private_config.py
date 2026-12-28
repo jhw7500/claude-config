@@ -149,8 +149,9 @@ def test_fresh_install_creates_private_settings_with_all_non_notion_hooks(home: 
                 "pre_pr_tribunal/prompt_hook.py claude",
             ),
             ("PreCompact", "$HOME/.claude/hooks/precompact-handoff.sh"),
+            ("SessionStart", "python3 $HOME/.claude/scripts/skill-review-status.py notice"),
         }
-    assert len(wired) == 14
+    assert len(wired) == 15
     assert set(wired) == expected
 
     hygiene_groups = [
@@ -161,6 +162,11 @@ def test_fresh_install_creates_private_settings_with_all_non_notion_hooks(home: 
     ]
     assert len(hygiene_groups) == 1
     assert hygiene_groups[0]["matcher"] == "Bash"
+
+    # A notice about a missed review belongs to a session the user opens, not to /clear or compaction.
+    assert [group["matcher"] for group in data["hooks"]["SessionStart"]] == ["startup|resume"]
+    assert (home / ".claude" / "scripts" / "skill-review-status.py").resolve() == (
+        REPO / "scripts" / "skill-review-status.py")
 
 
 def test_identical_rerun_adds_no_backup(home: Path) -> None:
