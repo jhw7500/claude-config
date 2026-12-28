@@ -667,6 +667,12 @@ instruction to remove something as a class, not a word, and put reworded forms
 into the search: zero hits for a forbidden word says only that the word is
 gone.
 
+**An item you removed can live on in text that does not name it.** A stated
+count ("six servers"), a numbered order or a summary of the list it was in can
+stay wrong after every mention of the name is gone. Look for such statements in
+every document that describes the list, read each against the list as it now
+stands, and correct it before you report the item as removed.
+
 ### Adds to Key Patterns — changing a dependency pin
 
 **"Bump the version" is a string change only if the interface did not move.**

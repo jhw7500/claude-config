@@ -206,6 +206,28 @@ brief. Determine type early: open-source → strip and generalise; internal →
 include specifics freely; uncertain → default open-source and let the user
 add internal detail afterwards.
 
+## Testing under the user's settings
+
+This is for testing whether a skill opens, or a rule takes effect, in real
+sessions. The need check in `references/weekly-review.md` asks whether agents
+know a behaviour, and does not need it.
+
+Before the first run, read the model, the effort level, the installed skills
+and any other setting the rule depends on from the user's sessions, and use the
+same values in the runs that settle the question. A result from other settings
+does not carry over: a rule that raises the effort level can pass every trial
+at a lower level and do nothing for a user who already works at the higher one.
+
+When you test whether a request opens a skill, let each run finish, or stop it
+only once the skill's text has been read: a cap on steps turns "opened later"
+into "never opened". A run without a cap may do the real work, so choose
+requests that are safe to carry out. When runs miss the skill, rule out
+different settings and a cap before you change its description.
+
+A staged new skill is not installed, and a staged update is installed only in
+its old form. Install the draft, in place of any old form, in a test setup that
+the user's sessions do not read, or report that it was not tested.
+
 ## Principle Propagation
 
 When an observation's Principle applies to skills in general, log it with
