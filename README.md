@@ -413,8 +413,8 @@ regular file, mode `0600`, hard-link 1개인지 검증하고 data-only assignmen
 기존 파일에 MCP 항목이 남아 있으면 제거하고 credential store/host-control 환경으로 옮겨야 하며,
 Slack 이외의 변수 이름은 setup 단계에서 거부됩니다.
 
-공개 5개(brave/pdf/sequentialthinking/filesystem/repowire) + 사내 4개(cts-email/cts-ta/jhw-notion/ssh-mcp).
-notion(OAuth)·repowire-channel은 수동 확인이 필요합니다.
+공개 4개(brave/pdf/sequentialthinking/filesystem) + 사내 4개(cts-email/cts-ta/jhw-notion/ssh-mcp).
+notion(OAuth)은 수동 확인이 필요합니다.
 credential 노출 대응은 [MCP credential 운영 절차](docs/security/mcp-credential-incident-response.md)를 따릅니다.
 
 ## 동기화하지 않는 것 (중요)
@@ -429,7 +429,7 @@ plan 사용 한도 소비와 응답 stall을 줄이기 위한 설정입니다.
 
 ## Slack 브릿지
 
-폰/Slack에서 기존 Claude Code 세션을 이어서 작업. (repowire와 무관 — 독립 서비스)
+폰/Slack에서 기존 Claude Code 세션을 이어서 작업. (독립 서비스)
 
 1. `manifest/slack-app.yaml` 로 Slack 앱 생성 → 토큰 3개 + 내 user ID 확보
 2. `secrets.local.env` 에 `SLACK_BOT_TOKEN/SLACK_APP_TOKEN/SLACK_CHANNEL_ID/SLACK_ALLOWED_USER_ID`

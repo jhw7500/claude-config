@@ -3,7 +3,6 @@
   "pdf-reader-mcp": {"scope":"user","command":"npx","args":["@sylphx/pdf-reader-mcp"]},
   "sequentialthinking": {"scope":"user","command":"npx","args":["-y","@modelcontextprotocol/server-sequential-thinking"]},
   "filesystem": {"scope":"user","command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","${FILESYSTEM_MCP_ROOT}"]},
-  "repowire": {"scope":"user","command":"repowire","args":["mcp"]},
   "cts-email": {"scope":"user","internal":true,"command":"npx","args":["-y","github:jhw7500/cts-email-mcp-server"],"env":{"EMAIL_USER":"${EMAIL_USER}","EMAIL_PASSWORD":"${EMAIL_PASSWORD}","TLS_REJECT_UNAUTHORIZED":"${TLS_REJECT_UNAUTHORIZED}"}},
   "cts-ta": {"scope":"user","internal":true,"command":"npx","args":["-y","github:jhw7500/cts-ta-mcp-server"],"env":{"HIWORKS_USER":"${HIWORKS_USER}","HIWORKS_PASSWORD":"${HIWORKS_PASSWORD}"}},
   "jhw-notion": {"scope":"user","internal":true,"command":"node","args":["${JHW_NOTION_DIST}/index.js"],"env":{"NOTION_API_KEY":"${NOTION_API_KEY}"}},
