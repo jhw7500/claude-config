@@ -113,7 +113,7 @@ fi
 # 3) 개인 스크립트 심볼릭 링크
 private_dir ~/.claude/scripts
 SCRIPT_LINKS=0
-for f in stop-text-required.py timestamp-hook.py bg-hud-complete.py hook-selfcheck.py delegation-ratio.py codex-delegation-ratio.py context-bar.sh apex-toggle.sh weekly-skill-review.sh weekly-skill-review-settings.json artifact-outbox.py windows-file-link.py win-ps; do
+for f in stop-text-required.py timestamp-hook.py bg-hud-complete.py hook-selfcheck.py delegation-ratio.py codex-delegation-ratio.py context-bar.sh apex-toggle.sh weekly-skill-review.sh weekly-skill-review-settings.json skill-review-status.py artifact-outbox.py windows-file-link.py win-ps; do
   [ -f "$REPO_DIR/scripts/$f" ] || continue
   link_safely "$REPO_DIR/scripts/$f" ~/.claude/scripts/"$f" && SCRIPT_LINKS=$((SCRIPT_LINKS + 1))
 done
@@ -319,6 +319,7 @@ nr = "python3 %s/notion-recall-trigger-hook.py" % H
 hc = "python3 %s/handoff-checkpoint-hook.py" % H
 cg = "python3 %s/control-char-guard-hook.py" % H
 ph = "%s/precompact-handoff.sh" % H
+rs = "python3 %s/skill-review-status.py notice" % S
 CG_MATCH = "Edit|Write|MultiEdit|NotebookEdit"
 PA_MATCH = ("mcp__jhw-notion__jhw_(record|note|delete|start|close|report_export)|"
             "mcp__notion__notion-(create-pages|update-page|create-database|update-data-source|"
@@ -368,6 +369,7 @@ if ensure("PreToolUse", vh, "Bash"): added.append("Pre<-verification-command-hyg
 if ensure("UserPromptSubmit", hc): added.append("UPS<-handoff-checkpoint")
 if ensure("PostToolUse", cg, CG_MATCH): added.append("Post<-ctrl-char-guard")
 if ensure("PreCompact", ph, "*"): added.append("PreCompact<-handoff-gate")
+if ensure("SessionStart", rs, "startup|resume"): added.append("SessionStart<-skill-review-status")
 # 흡수 — notion 환경만
 if notion:
     if ensure("PostToolUse", pa, PA_MATCH): added.append("Post<-post-action")

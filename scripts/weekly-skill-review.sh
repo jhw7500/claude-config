@@ -4,13 +4,20 @@
 # 관찰 원본은 읽기 전용으로 검토한다. .claude 아래 쓰기 제한을 우회하거나
 # 다른 세션이 쓰는 로그를 이동하지 않는다. 심링크 별칭은 실체 경로로 중복 제거한다.
 # 결과는 skill-updates/ 에 staged 로만 남는다 — 사용자가 설치하기 전까지 live 아님.
+#
+# 끊기거나 한도에 닿은 검토는 retry 가 때가 됐을 때 다시 돌린다(첫 실행을 합쳐 3회까지). 끝내 실패하면
+# 세션 시작 훅이 알린다(skill-review-status.py). cron 은 호스트마다 사용자가 두 줄을 등록한다:
+#   30 9 * * 1   $HOME/.claude/scripts/weekly-skill-review.sh <관찰 워크스페이스>
+#   30 11 * * *  $HOME/.claude/scripts/weekly-skill-review.sh retry <관찰 워크스페이스>
 set -u
 export LC_ALL=C.UTF-8
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 
 # 워크스페이스는 인자로 받는다. 이 저장소는 공개돼 있어 개인 경로를 파일에 두지 않는다
 # (관찰 로그 자체도 gitignore 대상). cron 항목이 경로를 지정한다.
-WS="${1:?usage: weekly-skill-review.sh <observation-workspace-dir>}"
+MODE=run
+if [ "${1:-}" = retry ]; then MODE=retry; shift; fi
+WS="${1:?usage: weekly-skill-review.sh [retry] <observation-workspace-dir>}"
 
 # 나머지 경로는 이 스크립트 위치에서 계산한다(심링크로 설치되므로 readlink 필요).
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
@@ -18,6 +25,22 @@ REPO_DIR="$(dirname "$SCRIPT_DIR")"
 SKILLS="$REPO_DIR/skills"
 LOG="$HOME/.claude/logs/weekly-skill-review.log"
 mkdir -p "$(dirname "$LOG")"
+
+# 검토는 한 번에 하나만 돈다.
+exec 9>>"$HOME/.claude/logs/weekly-skill-review.lock"
+flock -n 9 || { echo "$(date -Is) 다른 검토가 실행 중이라 시작하지 않음($MODE)" >> "$LOG"; exit 75; }
+
+STATUS="$SCRIPT_DIR/skill-review-status.py"
+OUTPUT_START=''
+NO_REPORT=''
+if ! python3 "$STATUS" begin "$MODE" >> "$LOG" 2>&1 && [ "$MODE" = retry ]; then
+    exit 0  # 다시 시도할 것이 없거나 아직 때가 아니다
+fi
+trap 'python3 "$STATUS" end "$?" "$LOG" "$OUTPUT_START" "$NO_REPORT" >> "$LOG" 2>&1' EXIT
+# 신호로 끝나도 종료 코드가 남아야 끊긴 실행으로 기록된다.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 [ -d "$WS" ] || { echo "$(date -Is) 워크스페이스 없음: $WS" >> "$LOG"; exit 1; }
 
@@ -149,14 +172,21 @@ ${LIVE_SKILLS}
 - 설치 대기 번들은 나이와 개수에 관계없이 보존한다. 설치/폐기 확인된 오래된 번들만
   keep-two 정리 후보로 보고하며 이 실행에서는 삭제하지 않는다."
 
+OUTPUT_START="$(stat -c %s "$LOG" 2>/dev/null || echo 0)"
 {
     echo "===== weekly-skill-review $(date -Is) ====="
-    claude -p "$PROMPT" \
-        "${ADD_DIRS[@]}" \
-        --permission-mode acceptEdits \
-        --settings "$SCRIPT_DIR/weekly-skill-review-settings.json" \
-        "${LIVE_READ_ARGS[@]}" \
-        < /dev/null 2>&1
+    # 이 스크립트만 죽어도 Claude를 기다리는 서브셸이 잠금을 쥐고 있어 검토가 겹치지 않는다.
+    # Claude에는 잠금을 넘기지 않는다. Claude가 띄운 상주 프로세스가 물려받으면 다음 검토가 모두 막힌다.
+    # exit 를 빼면 bash 가 서브셸을 Claude로 바꿔 실행해 잠금을 쥔 프로세스가 없어진다.
+    (
+        claude -p "$PROMPT" \
+            "${ADD_DIRS[@]}" \
+            --permission-mode acceptEdits \
+            --settings "$SCRIPT_DIR/weekly-skill-review-settings.json" \
+            "${LIVE_READ_ARGS[@]}" \
+            < /dev/null 2>&1 9>&-
+        exit "$?"
+    )
     REVIEW_EXIT=$?
     printf '\n===== end model output =====\n'
     python3 "$SCRIPT_DIR/skill-review-baselines.py" --retain-evidence \
@@ -172,6 +202,13 @@ ${LIVE_SKILLS}
             python3 "$SCRIPT_DIR/skill-review-baselines.py" --publish "$SNAPSHOT_ROOT/comparison.json"
             REVIEW_EXIT=$?
         fi
+    fi
+    # 공개본의 REVIEW.md 는 모델 보고서가 없어도 만들어지므로 모델이 쓴 파일을 본다. 링크는 게시 단계도 받지 않는다.
+    if [ "$REVIEW_EXIT" -eq 0 ] &&
+       { [ -L "$OUTPUT/REVIEW.md" ] || ! grep -q '[^[:space:]]' "$OUTPUT/REVIEW.md" 2>/dev/null; }; then
+        echo "모델 보고서가 없어 실패로 처리"
+        NO_REPORT=no-report
+        REVIEW_EXIT=1
     fi
     echo "exit=$REVIEW_EXIT"
     echo
