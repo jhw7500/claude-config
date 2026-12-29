@@ -30,7 +30,7 @@ jobs:
       id-token: write
       issues: read
       pull-requests: write
-    uses: jhw7500/automation/.github/workflows/claude-code-review.yml@e152f99883bcb3465184d7a1fb8cfe5d0bf2f6e6
+    uses: jhw7500/automation/.github/workflows/claude-code-review.yml@a22718521eef63094a93f6173ad5b531dc923877
     with:
       pr_number: ${{ github.event.pull_request.number || inputs.pr_number }}
       force_review: ${{ github.event_name == 'workflow_dispatch' && inputs.force_review }}
