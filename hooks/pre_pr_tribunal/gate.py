@@ -383,10 +383,12 @@ _GH_NAME = re.compile(
     r"(?:(?<![a-z0-9_])|[\\$-][a-z0-9_]*?)g(?:\\\n|[\"'\\])*h(?![a-z0-9_])"
 )
 # `create` or `new` counts right after the word `pr`, or after an option, a
-# variable or a redirection that follows it. With another word in between, as in
-# `pr-body.md new`, the text shows no PR creation (issue #391).
+# redirection, an expansion or a brace word that comes next, because bash still
+# runs `pr create` there. All but the option may touch `pr`. With another word in
+# between, as in `pr-body.md new`, the text shows no PR creation (issue #391).
 _PR_CREATION_NAME = re.compile(
-    r"\bpr\s+(?:(?:[-$]|\d*[<>]).{0,200}?\s)?(?:create|new)\b"
+    r"\bpr(?:\s+|(?:\s*(?:&?[<>]|[$`{])|\s+(?:-|\d+[<>])).{0,200}?\b)"
+    r"(?:create|new)\b"
 )
 
 

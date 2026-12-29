@@ -1388,6 +1388,18 @@ def test_documented_push_sets_the_upstream_of_the_branch(tmp_path, already_pushe
     )
 
 
+def test_documented_push_waits_for_the_verdict_and_the_owner_check():
+    # Step 2 runs before the review, so it must send the push to step 8 (#391).
+    step = numbered_steps(text("SKILL.md"))[2]
+    paragraph = next(part for part in step.split("\n") if "`git push -u " in part)
+    before, after = paragraph.split("`git push -u ")
+    sentences = before.split(". ")
+    assert any("only in step 8" in part and "approval" in part for part in sentences)
+    assert any("assert-owner" in part for part in sentences)
+    assert any("`git rev-parse HEAD`" in part and "bound HEAD" in part for part in sentences)
+    assert "under the same conditions" in after
+
+
 def test_skill_keeps_the_pr_command_and_says_when_to_read_the_refused_forms():
     step = numbered_steps(text("SKILL.md"))[2]
     assert "exactly one unquoted command-local assignment `PATH=/usr/bin:/bin`" in step
