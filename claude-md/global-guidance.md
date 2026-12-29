@@ -45,6 +45,8 @@ This file (`~/.claude/global-guidance.md`) is imported from `~/.claude/CLAUDE.md
 
 When an answer hands over a file to open (a deliverable, draft or report), put two links on one line from the first answer, without waiting for a request: the title as the usual clickable absolute-path link for the terminal, then a separate Windows link. A path in code formatting is not a link. Source locations cited in an explanation (`file:line`) need no Windows link.
 
+In Claude Code, also send the file itself with the `SendUserFile` tool in the same turn, whatever its type, because neither link opens in the phone app, where a sent `.md` file did. Load the tool first when it is listed as deferred, and send a file again only after it has changed. If the tool reports that a file was not delivered, say so beside the links. Skip this when the session has no such tool. Never send a file that holds credentials or whose contents you have not checked for them: give the links and say that it was not sent.
+
 Get the Windows link from the installed helper, `python3 ~/.claude/scripts/windows-file-link.py`, which checks the host mapping in `~/.config/claude-config/windows-file-links.json`. If it rejects the file, offer only the terminal link. A write or permission error is not a rejection: rerun it with the needed approval, or report the failure beside the terminal link.
 
 | File | Claude Code | Codex CLI |
