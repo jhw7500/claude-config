@@ -301,7 +301,9 @@ def test_guidance_never_assembles_credentials_raw_control_or_internal_values(gui
         assert all(pattern.search(text) is None for pattern in _FORBIDDEN_GUIDANCE_PATTERNS)
 
     claude_guidance = guidance_surfaces["claude-global"]
-    assert '"$HOME/.local/bin/jhw-control-host" preflight' in claude_guidance
+    # The launcher runs preflight itself before task start, so a separate one only repeats it.
+    assert '"$HOME/.local/bin/jhw-control-host" preflight' not in claude_guidance
+    assert "별도 `preflight`를 먼저 실행하지 않는다" in claude_guidance
     assert 'jhw-control-host" portfolio status' not in claude_guidance
 
 

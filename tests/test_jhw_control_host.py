@@ -4753,7 +4753,7 @@ def test_global_task_guidance_uses_only_installed_host_launcher() -> None:
     start = guidance.index("9. **Task 등록 권유")
     task_rule = guidance[start : guidance.index("\n---", start)]
 
-    assert '"$HOME/.local/bin/jhw-control-host" preflight' in task_rule
+    assert '"$HOME/.local/bin/jhw-control-host" preflight' not in task_rule
     assert '"$HOME/.local/bin/jhw-control-host" task start' in task_rule
     assert '--resolve-from-checkout true' in task_rule
     assert '"$HOME/.local/bin/jhw-control-host" task finish' in task_rule
