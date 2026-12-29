@@ -83,7 +83,9 @@ above).
    on the stable project path first — state written to an ephemeral
    checkout is lost at teardown.
 2. Scan unresolved observations (including OPEN and STAGED) and active principles; hold them in awareness,
-   don't surface unprompted.
+   don't surface unprompted. Then, before you draft anything, search the log for the kind of work the request
+   asks for (its words in both languages, such as "보고서" and "report") and read each matching unresolved entry in
+   full. An entry for a "New skill candidate" has no skill file that would bring its lesson back later.
 3. Read `skill-observations/last-review-date.txt`. The value carries the
    date of the last writable single-source review. A successful source-specific
    receipt in the configured scheduler's REVIEW.md can provide a newer review

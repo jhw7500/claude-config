@@ -89,7 +89,10 @@ def deny_output(
     if code is GateCode.COMMAND_AMBIGUOUS:
         guidance = (
             "PR 생성 명령 형태가 허용된 canonical 형식과 다릅니다. "
-            "shell context와 target 옵션을 수정하세요."
+            "shell context와 target 옵션을 수정하세요. "
+            "PR을 만들려던 명령이 아니라면 gh라는 글자가 든 부분을 나머지와 나눠 실행하세요. "
+            "gh 출력은 파일로 받은 뒤 다음 명령에서 읽고, "
+            "gh 명령의 변수와 *, ?는 큰따옴표로 감싸세요."
         )
     elif code in {
         GateCode.ROUND_LIMIT_EXHAUSTED,

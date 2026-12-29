@@ -1869,6 +1869,17 @@ def test_deny_output_does_not_reflect_unbounded_reason():
     assert "[PRE-PR-TRIBUNAL:COMMAND_AMBIGUOUS]" in reason
 
 
+def test_ambiguous_denial_tells_a_command_that_makes_no_pr_what_to_do():
+    ambiguous, other = (
+        hook_common.deny_output(code)["hookSpecificOutput"]["permissionDecisionReason"]
+        for code in (GateCode.COMMAND_AMBIGUOUS, GateCode.TRIBUNAL_REQUIRED)
+    )
+
+    assert "PR을 만들려던 명령이 아니라면" in ambiguous
+    assert "큰따옴표" in ambiguous and "파일로 받은 뒤" in ambiguous
+    assert "PR을 만들려던 명령이 아니라면" not in other
+
+
 @pytest.mark.parametrize(
     "body",
     (
