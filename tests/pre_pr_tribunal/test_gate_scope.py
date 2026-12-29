@@ -1,4 +1,4 @@
-"""Issues #312 and #365: the gate judges only a command whose text names a PR creation.
+"""Issues #312, #365 and #391: the gate judges only a command whose text names a PR creation.
 
 ``test_command_without_*`` and ``test_code_the_text_does_not_show_*`` fail on
 code that judges every command. ``test_command_that_names_*`` is a preservation
@@ -31,6 +31,12 @@ from tests.pre_pr_tribunal.test_shell_scan import _TASK_TEMPORARY_START_BLOCK
         'L=/x/a.sh; bash -n "$L" through',
         "for t in $GH_TOKEN; do echo $t; done",
         "grep -c high $(ls)",
+        # `pr` and `new` in one command, but not as a PR creation (#391).
+        'for f in a b; do bash "$f" pr-body.md new; done',
+        "for n in 1 2; do echo $n PR and new head; done",
+        "for f in $(ls); do pr=$f; echo new $pr; done",
+        "for s in a b; do echo $s expr create; done",
+        "for s in a b; do echo $s PR newer; done",
         pytest.param(_TASK_TEMPORARY_START_BLOCK, id="task-temporary-start-block"),
     ),
 )
@@ -54,6 +60,7 @@ def test_command_without_a_pr_creation_name_passes(tmp_path: Path, command: str)
         'S=/tmp/run.sh; bash "$S"',
         '"$g" pr "$x"',
         "g$'\\x68' p$'\\x72' c$'\\x72'eate --base master",
+        "$a$b {pr,create} --base master",
     ),
 )
 def test_code_the_text_does_not_show_is_out_of_scope(tmp_path: Path, command: str):
@@ -83,6 +90,18 @@ def test_code_the_text_does_not_show_is_out_of_scope(tmp_path: Path, command: st
         pytest.param("$a$b pr new --base master", id="pr-new"),
         pytest.param("$a$b pr --base master create", id="pr-option-create"),
         pytest.param(f"$a$b pr --title {'x' * 180} create", id="pr-far-create"),
+        pytest.param("$a$b pr --title 'a b c' create", id="pr-option-words-create"),
+        pytest.param('$a$b pr "$o" create', id="pr-variable-create"),
+        pytest.param("$a$b pr 2>&1 create", id="pr-redirection-create"),
+        # Bash drops or expands what stands between, so each still runs `pr create`.
+        pytest.param("$a$b pr &>/x/log create", id="pr-both-streams-create"),
+        pytest.param("$a$b pr {fd}>/x/log create", id="pr-named-descriptor-create"),
+        pytest.param("$a$b pr>/x/log create", id="pr-attached-redirection-create"),
+        pytest.param("$a$b pr&>>/x/log create", id="pr-attached-both-streams-create"),
+        pytest.param("$a$b pr `:` create", id="pr-backtick-create"),
+        pytest.param("$a$b pr $'create' --base master", id="pr-ansi-c-create"),
+        pytest.param("$a$b pr ${u:-create} --base master", id="pr-default-value-create"),
+        pytest.param("$a$b pr${IFS}create --base master", id="pr-attached-variable-create"),
         pytest.param("$a$b p\"r\" cre'a'te", id="pr-create-quoted"),
         pytest.param("$a$b \\pr cr\\eate", id="pr-create-escaped"),
         pytest.param("$a$b pr \\\n  create --base master", id="pr-create-two-lines"),

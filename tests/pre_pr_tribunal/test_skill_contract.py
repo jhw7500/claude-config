@@ -1348,6 +1348,58 @@ def test_cd_prefix_documents_remaining_runtime_shell_trust():
         assert "cd alias" in flat
 
 
+@pytest.mark.parametrize("already_pushed", (False, True))
+def test_documented_push_sets_the_upstream_of_the_branch(tmp_path, already_pushed):
+    # `gh pr create` needs that setting in a repository with two remotes (#391).
+    commands = re.findall(r"`(git push [^`]*)`", text("SKILL.md"))
+    assert len(commands) == 1, commands
+    repository = tmp_path / "repository"
+    environment = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+    }
+
+    def run(*arguments):
+        return subprocess.run(
+            arguments, cwd=repository, env=environment, check=True,
+            capture_output=True, text=True,
+        ).stdout.strip()
+
+    repository.mkdir()
+    run("git", "init", "-q", "-b", "task/x")
+    for remote in ("origin", "upstream"):
+        run("git", "init", "-q", "--bare", str(tmp_path / remote))
+        run("git", "remote", "add", remote, str(tmp_path / remote))
+    run(
+        "git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+        "commit", "-q", "--allow-empty", "-m", "x",
+    )
+    if already_pushed:
+        run("git", "push", "-q", "origin", "HEAD:refs/heads/task/x")
+
+    run("bash", "-c", f"head_ref=$(git symbolic-ref --quiet HEAD) && {commands[0]}")
+
+    assert run("git", "config", "branch.task/x.remote") == "origin"
+    assert run("git", "config", "branch.task/x.merge") == "refs/heads/task/x"
+    assert run("git", "rev-parse", "refs/remotes/origin/task/x") == run(
+        "git", "rev-parse", "HEAD"
+    )
+
+
+def test_documented_push_waits_for_the_verdict_and_the_owner_check():
+    # Step 2 runs before the review, so it must send the push to step 8 (#391).
+    step = numbered_steps(text("SKILL.md"))[2]
+    paragraph = next(part for part in step.split("\n") if "`git push -u " in part)
+    before, after = paragraph.split("`git push -u ")
+    sentences = before.split(". ")
+    assert any("only in step 8" in part and "approval" in part for part in sentences)
+    assert any("assert-owner" in part for part in sentences)
+    assert any("`git rev-parse HEAD`" in part and "bound HEAD" in part for part in sentences)
+    assert "under the same conditions" in after
+
+
 def test_skill_keeps_the_pr_command_and_says_when_to_read_the_refused_forms():
     step = numbered_steps(text("SKILL.md"))[2]
     assert "exactly one unquoted command-local assignment `PATH=/usr/bin:/bin`" in step

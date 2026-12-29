@@ -382,7 +382,14 @@ def _split_cd_prefix(command: str) -> tuple[str, str] | None:
 _GH_NAME = re.compile(
     r"(?:(?<![a-z0-9_])|[\\$-][a-z0-9_]*?)g(?:\\\n|[\"'\\])*h(?![a-z0-9_])"
 )
-_PR_CREATION_NAME = re.compile(r"\bpr\b.{0,200}?\b(?:create|new)\b")
+# `create` or `new` counts right after the word `pr`, or after an option, a
+# redirection, an expansion or a brace word that comes next, because bash still
+# runs `pr create` there. All but the option may touch `pr`. With another word in
+# between, as in `pr-body.md new`, the text shows no PR creation (issue #391).
+_PR_CREATION_NAME = re.compile(
+    r"\bpr(?:\s+|(?:\s*(?:&?[<>]|[$`{])|\s+(?:-|\d+[<>])).{0,200}?\b)"
+    r"(?:create|new)\b"
+)
 
 
 def _names_pr_creation(command: str) -> bool:
