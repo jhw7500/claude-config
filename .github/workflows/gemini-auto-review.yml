@@ -29,7 +29,7 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
-    uses: jhw7500/automation/.github/workflows/gemini-auto-review.yml@37c06408abf87b7e913510f4b8a8140768d66b1c
+    uses: jhw7500/automation/.github/workflows/gemini-auto-review.yml@e152f99883bcb3465184d7a1fb8cfe5d0bf2f6e6
     with:
       pr_number: ${{ github.event.pull_request.number || inputs.pr_number }}
       force_review: ${{ github.event_name == 'workflow_dispatch' && inputs.force_review }}
