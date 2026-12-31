@@ -138,7 +138,7 @@ The preview refuses a restart that would set aside a known result:
   its metadata. Do not delete, edit or complete those files. A valid report for that role is still
   accepted; submit it, then preview again. If that role cannot produce one, stop and ask the user.
 
-To finish the stopped round, follow the pending-round recovery contract at the same HEAD: collect the
+To finish the stopped round, follow the pending-round recovery contract in `references/recovery.md` at the same HEAD: collect the
 missing reports, submit them and finalize. This consumes no additional round and records the real
 result. An INCONCLUSIVE result can be reviewed again at the same HEAD once the missing evidence
 exists and the user approves a new `re-review-grant`; any other non-pass result follows the default

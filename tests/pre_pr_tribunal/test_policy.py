@@ -1969,7 +1969,7 @@ def test_intensity_grant_cli_records_only_after_typed_confirmation(
 
 def test_relayed_grant_instruction_explains_each_mode_before_choice():
     skill = (
-        Path(__file__).resolve().parents[2] / "skills/pre-pr-tribunal/SKILL.md"
+        Path(__file__).resolve().parents[2] / "skills/pre-pr-tribunal/references/round.md"
     ).read_text(encoding="utf-8")
     question_instruction = skill.split("4. Generate one projection", 1)[0]
     assert "Before presenting any lower-mode choice" in question_instruction
@@ -2089,7 +2089,7 @@ def test_revoke_without_a_grant_is_a_no_op_and_rejects_value_flags(
 
 def test_review_fix_commit_instruction_uses_change_evidence_format():
     skill = (
-        Path(__file__).resolve().parents[2] / "skills/pre-pr-tribunal/SKILL.md"
+        Path(__file__).resolve().parents[2] / "skills/pre-pr-tribunal/references/round.md"
     ).read_text(encoding="utf-8")
     assert "Create one `review-fix round N` commit" not in skill
     assert "use the Change Evidence commit format with a conventional `type(scope):` title" in skill

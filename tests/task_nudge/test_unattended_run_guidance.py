@@ -156,7 +156,7 @@ def test_both_runtimes_receive_the_pointer_and_the_exception(core, installer):
 
 def test_skill_treats_the_message_as_the_request_it_asks_for():
     skill = read(SKILL / "SKILL.md")
-    section = skill[skill.index("## Unattended run") : skill.index("## Required sequence")]
+    section = skill[skill.index("## Unattended run") : skill.index("## Progress and cancellation boundary")]
     assert RULE in section
     assert "is the new explicit user request and approval" in section
     assert "the stop after a PASS in step 8" in section

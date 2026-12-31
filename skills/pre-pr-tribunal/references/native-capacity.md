@@ -43,7 +43,7 @@ when no wave or dispatch rejection occurred.
 Step 1 applies only to an explicit native capacity/agent-thread-limit rejection
 that proves the request accepted no handle. A transport timeout or ambiguous
 acceptance is an integrity stop, not evidence of capacity failure. Mere absence
-of a handle is insufficient. Other setup failures retain the skill's stop path.
+of a handle is insufficient. Other setup failures retain the stop path of `references/round.md`.
 
 1. Pause further dispatch. Track each role as never requested, rejected without a
    handle, running, terminal/unsealed, or sealed, alongside its exact created view
@@ -53,7 +53,8 @@ of a handle is insufficient. Other setup failures retain the skill's stop path.
    `record-failure --reviewer X --reason DISPATCH_FAILED`.
    Never record failure for an unrequested peer.
 2. Drain started reviewers independently, accepting exact valid responses through
-   the skill's private-file, submit-receipt digest, and stored-validation checks.
+   the private-file, submit-receipt digest, and stored-validation checks of
+   `references/round.md`.
    Valid HIGH/CRITICAL reports seal and remain reusable. While automatic attempts
    remain, a format error retains its handle/view for bounded same-handle format
    retry; do not close that handle to free capacity during this retry path.
@@ -62,8 +63,8 @@ of a handle is insufficient. Other setup failures retain the skill's stop path.
 3. Wait in calls of at most 60 seconds with progress updates, using a cumulative
    capacity-recovery wait budget of 600 seconds per invocation. A wait-interface
    timeout does not establish terminal failure. At budget exhaustion, suspend
-   non-pass, retain live handles/views and evidence, and use the skill's incomplete
-   telemetry-close path. Do not cancel, duplicate, or clean a live reviewer.
+   non-pass, retain live handles/views and evidence, and use the incomplete
+   telemetry-close path of `references/round.md`. Do not cancel, duplicate, or clean a live reviewer.
    Unknown liveness remains an integrity stop.
 4. For a sealed role, preserve the complete private response and authenticated
    receipt before supported release of its terminal handle. Also release owned
@@ -116,8 +117,8 @@ Capacity recovery does not downgrade an integrity stop.
 
 ## Explicit resume of a retained format-retry handle
 
-Apply the skill's pending-round status, snapshot/contract, ownership, and context
-checks first. Retained tracking includes the role, exact handle and registered
+Apply the pending-round status, snapshot/contract, ownership, and context
+checks of `references/recovery.md` first. Retained tracking includes the role, exact handle and registered
 view, bound snapshot, failure evidence, and prior release/cleanup attempts.
 Preserve these mappings across invocations; do not reset them during setup.
 
@@ -137,7 +138,7 @@ Preserve these mappings across invocations; do not reset them during setup.
   required for this supported continuation. Explicit resume starts a new
   per-invocation budget: this follow-up is request 1 of at most 3; persisted
   attempt history remains cumulative. This is not an automatic fourth request
-  in the exhausted invocation. Apply every step 6 exact-byte acceptance check.
+  in the exhausted invocation. Apply every exact-byte acceptance check of step 6 in `references/round.md`.
 - A confirmed released or no-longer-callable terminal handle instead takes the
   ordinary fresh pending-only recovery path, subject to fresh capacity. Preserve
   evidence and prior cleanup/release-attempt tracking; do not repeat those
