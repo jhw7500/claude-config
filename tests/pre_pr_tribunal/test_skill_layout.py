@@ -60,6 +60,9 @@ def test_the_reading_table_sends_each_moment_to_all_of_its_files():
         moments = [moment for moment in rows if moment.startswith(start)]
         assert len(moments) == 1, start
         assert rows[moments[0]] == files, start
+    # An unattended run in `iterative` mode records the same grant, so it needs the same file.
+    automatic = next(moment for moment in rows if moment.startswith("Run or stop the automatic mode"))
+    assert "100 자동" in automatic and "an unattended run" in automatic and "`auto-run-grant`" in automatic
     skill = flat("SKILL.md")
     assert "read its files completely before the first action it names" in skill
     assert "after a compaction read the files of your row again before you go on, even in the middle of a step" in skill
@@ -90,6 +93,10 @@ def test_the_reading_table_sends_each_moment_to_all_of_its_files():
         "never delete or reset `.review` on your own",
         "If `.review/auto-runs.json` exists, do not move the directory either",
         "unknown liveness of a reviewer is an integrity stop",
+        # The merge comes after the round, when the text of the round file may be gone.
+        "when only Reviewer B ran (the bound policy's reasons contain `single-mode-reviewer-b-only`), request both the "
+        "Claude and the Codex review on that PR, and if either is missing on the head to be merged, tell the user which "
+        "one before the merge.",
         "One user request authorizes at most one decision round",
         "After any finalized FAIL or INCONCLUSIVE, report and stop.",
         "A user stop/cancel request halts new dispatch, fixes, tests, and round starts.",
