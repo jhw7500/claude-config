@@ -27,6 +27,9 @@ REFERENCES = (
     "references/report-schema.md",
 )
 PR_GATE = "references/pr-gate.md"
+ROUND = "references/round.md"
+# The controller's procedure, in reading order: the page that every session holds, then the files of a round.
+CONTROLLER = ("SKILL.md", ROUND, "references/recovery.md", "references/evidence-reuse.md")
 REPORT_KEYS = {
     "schema",
     "reviewer",
@@ -58,6 +61,10 @@ def text(name: str) -> str:
     return (ROOT / name).read_text(encoding="utf-8")
 
 
+def controller() -> str:
+    return "\n".join(text(name) for name in CONTROLLER)
+
+
 def json_example(markdown: str, label: str):
     pattern = rf"<!-- {re.escape(label)} -->\s*```json\s*(.*?)\s*```"
     match = re.search(pattern, markdown, re.DOTALL)
@@ -78,11 +85,11 @@ def test_one_shared_skill_has_valid_front_matter_and_explicit_references():
     assert not (ROOT.parent / "pre-pr-tribunal-claude").exists()
     assert not (ROOT.parent / "pre-pr-tribunal-codex").exists()
     for reference in REFERENCES:
-        assert reference in skill
+        assert reference in controller()
 
 
 def test_skill_encodes_the_exact_ordered_ten_step_state_machine():
-    skill = text("SKILL.md")
+    skill = controller()
     steps = numbered_steps(skill)
     assert list(steps) == list(range(1, 11))
     assert all(reference in steps[1] for reference in REFERENCES)
@@ -110,11 +117,12 @@ def test_skill_encodes_the_exact_ordered_ten_step_state_machine():
 
 
 def test_one_request_stops_after_one_round_and_requires_a_new_request_for_followup():
-    skill = text("SKILL.md")
+    skill = controller()
+    page = text("SKILL.md")  # These hold when no file of the procedure is open.
     steps = numbered_steps(skill)
-    assert "One user request authorizes at most one decision round" in skill
-    assert 'A natural-language request such as "심사해줘"' in skill
-    assert "An explicit `$pre-pr-tribunal` invocation" in skill
+    assert "One user request authorizes at most one decision round" in page
+    assert 'A natural-language request such as "심사해줘"' in page
+    assert "An explicit `$pre-pr-tribunal` invocation" in page
     assert "active reviewer count and names" in steps[3]
     assert "estimated elapsed-time/cost range" in steps[3]
     assert "one-round invocation maximum" in steps[3]
@@ -129,8 +137,8 @@ def test_one_request_stops_after_one_round_and_requires_a_new_request_for_follow
     assert "Only after a new explicit user request to re-review" in steps[10]
     assert "at most one complete A/B/C round" in steps[10]
     assert "A general \"keep going\" instruction from before the FAIL" in steps[10]
-    assert "at least every 60 seconds" in skill
-    assert "A user stop/cancel request halts new dispatch" in skill
+    assert "at least every 60 seconds" in page
+    assert "A user stop/cancel request halts new dispatch" in page
     assert 're-review-preview --base "$BASE" --runtime "$RUNTIME" --round "$ROUND"' in skill
     assert "--verdict-sha256 \"<shown verdict_sha256>\"" in skill
     assert "--binding-sha256 \"<shown binding_sha256>\"" in skill
@@ -139,7 +147,7 @@ def test_one_request_stops_after_one_round_and_requires_a_new_request_for_follow
 
 
 def test_intensity_is_announced_and_changed_only_on_the_users_request():
-    step = numbered_steps(text("SKILL.md"))[3]
+    step = numbered_steps(controller())[3]
     assert "the changed paths decide the intensity" in step
     assert "do not ask the user to choose it" in step
     assert "without waiting for an answer about the intensity" in step
@@ -149,19 +157,19 @@ def test_intensity_is_announced_and_changed_only_on_the_users_request():
     assert "Unless the user approved a lowering for this round" in step
     assert "always run `intensity-grant --base \"$BASE\" --runtime \"$RUNTIME\" --revoke` right before that `begin`" in step
     assert "When it prints `\"revoked\":true`, tell the user" in step
-    restart = text("SKILL.md")
+    restart = controller()
     restart = restart[restart.index("When one is there before a new round 1"):]
     assert restart.index("`intensity-grant` revocation") < restart.index("run `re-review-preview`")
     guidance = (REPOSITORY_ROOT / "claude-md/guidance/tribunal-review-units.md").read_text()
     assert "고르라고 묻지 않고" in guidance
-    for document in (text("SKILL.md"), text("references/auto-run.md"), guidance):
+    for document in (controller(), text("references/auto-run.md"), guidance):
         assert "100 유지" not in document
         assert "intensity question" not in document
         assert "강도 질문" not in document
 
 
 def test_user_decides_whether_reviewer_b_may_run_an_external_read_only_test():
-    step = numbered_steps(text("SKILL.md"))[3]
+    step = numbered_steps(controller())[3]
     rule = step[step.index("When only your own limit on the reviewers"):step.index("Also check every quantitative")]
     assert "a committed test that reads an external device or service without changing anything there" in rule
     assert "ask the user in the same message whether B may run exactly that test, and how many times in all" in rule
@@ -184,7 +192,7 @@ def test_reviewer_b_only_round_requires_both_pr_reviews():
 
     marker = "single-mode-reviewer-b-only"
     assert marker in Path(policy.__file__).read_text(encoding="utf-8")
-    step = numbered_steps(text("SKILL.md"))[8]
+    step = numbered_steps(controller())[8]
     assert f"When the bound policy's reasons contain `{marker}`" in step
     assert "Request both the Claude and the Codex review on that PR" in step
     assert "tell the user which one before the merge" in step
@@ -202,7 +210,7 @@ def test_reviewer_b_only_round_requires_both_pr_reviews():
 def test_reviewer_b_judges_prose_itself_when_reviewer_a_does_not_run():
     role = text("references/reviewer-b.md")
     assert "belongs to Reviewer A" in role
-    step = numbered_steps(text("SKILL.md"))[5]
+    step = numbered_steps(controller())[5]
     rule = step[step.index("contain `single-mode-reviewer-b-only`, tell Reviewer B"):]
     assert "in its dispatch prompt that Reviewer A does not run in this round" in rule
     assert "B itself judges every prose question that its role reference leaves to Reviewer A" in rule
@@ -212,7 +220,7 @@ def test_reviewer_b_judges_prose_itself_when_reviewer_a_does_not_run():
 
 
 def test_pass_places_pr_appendix_inside_impact_and_risks_field():
-    step = numbered_steps(text("SKILL.md"))[8]
+    step = numbered_steps(controller())[8]
     assert "append non-empty `pr_appendix` to the PR body" not in step
     assert step.index(
         "If `finalize` passes, report the bound HEAD and diff SHA-256"
@@ -226,7 +234,7 @@ def test_pass_places_pr_appendix_inside_impact_and_risks_field():
 
 
 def test_pass_recommends_pushing_and_bounds_re_review_of_advisory_fixes():
-    step = numbered_steps(text("SKILL.md"))[8]
+    step = numbered_steps(controller())[8]
     assert "recommend pushing with any `pr_appendix` findings left as advisories in the PR body" in step
     assert "only as one fix of every collected advisory and PR review finding" in step
     assert "how many PASS lifecycles this branch has already run and their review time" in step
@@ -251,7 +259,7 @@ def test_global_guidance_bounds_the_post_pass_re_review_the_same_way():
 
 
 def test_skill_limits_terminal_user_override_to_exact_one_shot_contract():
-    skill = text("SKILL.md")
+    skill = controller()
     assert "ROUND_LIMIT_EXHAUSTED" in skill
     assert "VERIFICATION_INCOMPLETE" in skill
     assert 'pr-override-preview --runtime "$RUNTIME"' in skill
@@ -269,7 +277,7 @@ def test_skill_limits_terminal_user_override_to_exact_one_shot_contract():
 
 
 def test_runtime_dispatch_is_native_parallel_and_does_not_invent_omx_authority():
-    skill = text("SKILL.md")
+    skill = controller()
     assert "Claude" in skill and "Agent" in skill
     assert "Codex" in skill and "collaboration.spawn_agent" in skill
     assert "foreground" in skill
@@ -280,7 +288,7 @@ def test_runtime_dispatch_is_native_parallel_and_does_not_invent_omx_authority()
 
 
 def test_later_round_context_is_originating_reviewer_only():
-    skill = text("SKILL.md")
+    skill = controller()
     isolation = re.search(
         r"<!-- isolation-contract -->(.*?)<!-- isolation-contract-end -->",
         skill,
@@ -298,7 +306,7 @@ def test_later_round_context_is_originating_reviewer_only():
 
 
 def test_skill_requires_detached_per_reviewer_views_and_bounded_failure_cleanup():
-    skill = text("SKILL.md")
+    skill = controller()
     steps = numbered_steps(skill)
     view_contract = re.search(
         r"<!-- reviewer-view-contract -->(.*?)<!-- reviewer-view-contract-end -->",
@@ -326,7 +334,7 @@ def test_skill_requires_detached_per_reviewer_views_and_bounded_failure_cleanup(
 
 
 def test_partial_view_or_dispatch_failure_tracks_and_cleans_only_acquired_resources():
-    steps = numbered_steps(text("SKILL.md"))
+    steps = numbered_steps(controller())
     creation = steps[5]
     cleanup = steps[6]
     assert "CREATED_VIEWS" in creation
@@ -422,7 +430,7 @@ def stat_mode(path: Path) -> int:
 
 
 def test_skill_enforces_fix_rebuttal_boundaries_and_three_round_stop():
-    skill = text("SKILL.md")
+    skill = controller()
     for token in (
         "Reviewer A",
         "Reviewer B",
@@ -460,7 +468,7 @@ def test_each_reviewer_prompt_is_read_only_self_contained_and_exactly_bounded():
 
 
 def test_skill_submits_and_seals_each_terminal_report_before_finalize():
-    steps = numbered_steps(text("SKILL.md"))
+    steps = numbered_steps(controller())
     for token in (
         "submit-report --reviewer X",
         "validate-report --reviewer",
@@ -485,7 +493,7 @@ def test_skill_submits_and_seals_each_terminal_report_before_finalize():
 
 def test_skill_takes_claude_reviewer_bytes_from_the_transcript_not_the_notification():
     """A completion notification escapes text for display, so its bytes never match the reply."""
-    step = numbered_steps(text("SKILL.md"))[6]
+    step = numbered_steps(controller())[6]
     command = f"{CLI} reviewer-response --runtime claude"
     assert command in step
     assert step.index("controller-private file") < step.index(command)
@@ -501,7 +509,7 @@ def test_skill_takes_claude_reviewer_bytes_from_the_transcript_not_the_notificat
 
 def test_skill_takes_codex_reviewer_bytes_from_the_controller_rollout():
     """A Codex controller would have to retype the answer; its own rollout holds the bytes it received."""
-    steps = numbered_steps(text("SKILL.md"))
+    steps = numbered_steps(controller())
     step = steps[6]
     command = f"{CLI} reviewer-response --runtime codex"
     assert command in step
@@ -523,7 +531,7 @@ def test_skill_takes_codex_reviewer_bytes_from_the_controller_rollout():
 
 def test_skill_recovery_takes_reviewer_bytes_with_reviewer_response():
     """Recovery seals the same bytes as step 6, so it must not fall back to the notification or retyping."""
-    recovery = text("SKILL.md").split("## Pending-round report recovery", 1)[1].split("\n## ", 1)[0]
+    recovery = controller().split("## Pending-round report recovery", 1)[1].split("\n## ", 1)[0]
     bullet = next(line for line in recovery.splitlines() if line.startswith("- Apply the step 6 retry policy"))
     assert "`reviewer-response --runtime claude`" in bullet
     assert "`reviewer-response --runtime codex`" in bullet
@@ -533,7 +541,7 @@ def test_skill_recovery_takes_reviewer_bytes_with_reviewer_response():
 
 def test_skill_binds_reviewer_b_executions_to_helper_captures():
     """A fresh B execution counts only when the installed helper recorded it, on either runtime."""
-    skill = text("SKILL.md")
+    skill = controller()
     steps = numbered_steps(skill)
     assert (
         "On either runtime, before dispatching Reviewer B, create its capture store with `mktemp -d` outside "
@@ -549,7 +557,9 @@ def test_skill_binds_reviewer_b_executions_to_helper_captures():
     ):
         assert f"`{code}`" in step
     assert "Never pass it for another role." in step
-    assert "do not move the installed runtime while a round is pending in any repository on either runtime" in step
+    pending = "o not move the installed runtime while a round is pending in any repository on either runtime"
+    assert pending in step
+    assert pending.replace("runtime while", "runtime or skill while") in text("SKILL.md")
     assert "`CAPTURE_SHA256_PLACEHOLDER`, and `EXECUTION_UNATTESTED`" in skill
     recovery = skill.split("## Pending-round report recovery", 1)[1].split("\n## ", 1)[0]
     assert "with step 6's `--captures` for reviewer B" in recovery
@@ -573,7 +583,7 @@ def test_skill_binds_reviewer_b_executions_to_helper_captures():
 
 def test_claude_reviewer_b_always_runs_at_high_effort():
     """The rule stands in the Claude part of the dispatch step and covers every way B is started."""
-    dispatch = numbered_steps(text("SKILL.md"))[5]
+    dispatch = numbered_steps(controller())[5]
     claude = dispatch.split("On Claude use native `Agent` calls.", 1)[1].split("On Codex use native", 1)[0]
     assert 'Pass `effort: "high"` in every `Agent` call that starts Reviewer B' in claude
     assert "including a fresh replacement and a pending-round resume" in claude
@@ -583,7 +593,7 @@ def test_claude_reviewer_b_always_runs_at_high_effort():
 
 def test_codex_reviewer_b_runs_the_capture_helper_like_a_claude_one():
     """No Codex exception remains, B gets no role that competes with the helper, and B reads its line whole."""
-    skill = text("SKILL.md")
+    skill = controller()
     for retired in (
         "Codex reviewers do not run the helper yet", "pending Claude round", "On Claude, for reviewer B",
         "Claude reviewer B", "resumed Claude B", "On Claude, before dispatching Reviewer B",
@@ -611,7 +621,7 @@ def test_codex_reviewer_b_runs_the_capture_helper_like_a_claude_one():
 
 def test_skill_bounds_the_capture_environment_and_keeps_tracked_capture_stores():
     """The capture boundary names the helper's environment; each B store is tracked and kept."""
-    skill = text("SKILL.md")
+    skill = controller()
     steps = numbered_steps(skill)
     assert "record its exact path with B's view in `CREATED_VIEWS`" in steps[5]
     assert "Keep every capture store, owner-only, until the system cleans its temporary directory" in steps[5]
@@ -667,7 +677,7 @@ def test_reviewer_b_quotes_the_end_of_a_long_output_from_the_helper():
 
 
 def test_skill_records_every_required_telemetry_stage_without_making_it_a_gate():
-    skill = text("SKILL.md")
+    skill = controller()
     for stage in (
         "snapshot_preflight",
         "view_create",
@@ -684,7 +694,7 @@ def test_skill_records_every_required_telemetry_stage_without_making_it_a_gate()
 
 
 def test_skill_gives_the_report_store_span_to_the_submit_report_runtime():
-    skill = text("SKILL.md")
+    skill = controller()
     steps = numbered_steps(skill)
     submit = "submit-report --reviewer X --run-id \"$RUN_ID\" --attempt \"$ATTEMPT\""
     assert submit in steps[6]
@@ -699,7 +709,7 @@ def test_skill_gives_the_report_store_span_to_the_submit_report_runtime():
 
 
 def test_skill_failure_order_preserves_peer_privacy_and_cleanup():
-    steps = numbered_steps(text("SKILL.md"))
+    steps = numbered_steps(controller())
     failure = steps[6]
     assert "peer output/status" in failure
     assert "already-started peer" in failure
@@ -743,7 +753,7 @@ def test_approved_design_and_plan_use_the_same_decoded_text_contract():
 
 
 def pending_recovery_contract() -> str:
-    skill = text("SKILL.md")
+    skill = controller()
     recovery = re.search(
         r"<!-- pending-recovery-contract -->(.*?)"
         r"<!-- pending-recovery-contract-end -->",
@@ -782,7 +792,7 @@ def test_pending_recovery_submits_exactly_as_step_six_does():
     body = pending_recovery_contract()
     submit = 'submit-report --reviewer X --run-id "$RUN_ID" --attempt "$ATTEMPT"'
     assert submit in body
-    assert submit in numbered_steps(text("SKILL.md"))[6]
+    assert submit in numbered_steps(controller())[6]
     assert re.search(r"submit-report --reviewer X(?! --run-id)", body) is None
 
 
@@ -797,7 +807,7 @@ def test_hooks_readme_agrees_that_submit_report_owns_the_store_span():
 def test_every_controller_spec_agrees_on_the_submit_report_invocation():
     """Four normative specs name this command; a flagless one silently records no span."""
     flags = '--run-id "$RUN_ID" --attempt "$ATTEMPT"'
-    skill = text("SKILL.md")
+    skill = controller()
     schema = text("references/report-schema.md")
     readme = " ".join((REPOSITORY_ROOT / "hooks" / "README.md").read_text(encoding="utf-8").split())
     assert f"submit-report --reviewer X {flags}" in numbered_steps(skill)[6]
@@ -855,7 +865,7 @@ def test_pending_recovery_documents_exact_migration_route_by_schema():
 
 
 def test_operational_failure_policy_does_not_weaken_the_gate():
-    skill = text("SKILL.md")
+    skill = controller()
     for token in (
         "format-only retry",
         "same reviewer handle",
@@ -877,7 +887,7 @@ def test_operational_failure_policy_does_not_weaken_the_gate():
 
 
 def test_observation_and_terminal_cleanup_failures_are_warnings_only():
-    skill = text("SKILL.md")
+    skill = controller()
     for token in (
         "telemetry failure is an observation warning",
         "terminal cleanup refusal does not change the verdict",
@@ -996,7 +1006,7 @@ def test_report_reference_documents_internal_v5_lifecycle_identity():
 
 
 def test_docs_separate_retryable_formats_operations_integrity_and_warnings():
-    for body in (text("SKILL.md"), text("references/report-schema.md")):
+    for body in (text(ROUND), text("references/report-schema.md")):
         format_start = body.index("Format failures")
         operation_start = body.index("Operational failures")
         warning_start = body.index("Observation warnings")
@@ -1049,7 +1059,7 @@ def telemetry_lifecycle_commands():
     match = re.search(
         r"<!-- telemetry-lifecycle-commands -->(.*?)"
         r"<!-- telemetry-lifecycle-commands-end -->",
-        text("SKILL.md"), re.DOTALL,
+        controller(), re.DOTALL,
     )
     assert match is not None, "missing executable telemetry lifecycle contract"
     commands = {}
@@ -1351,7 +1361,7 @@ def test_cd_prefix_documents_remaining_runtime_shell_trust():
 @pytest.mark.parametrize("already_pushed", (False, True))
 def test_documented_push_sets_the_upstream_of_the_branch(tmp_path, already_pushed):
     # `gh pr create` needs that setting in a repository with two remotes (#391).
-    commands = re.findall(r"`(git push [^`]*)`", text("SKILL.md"))
+    commands = re.findall(r"`(git push [^`]*)`", controller())
     assert len(commands) == 1, commands
     repository = tmp_path / "repository"
     environment = {
@@ -1390,7 +1400,7 @@ def test_documented_push_sets_the_upstream_of_the_branch(tmp_path, already_pushe
 
 def test_documented_push_waits_for_the_verdict_and_the_owner_check():
     # Step 2 runs before the review, so it must send the push to step 8 (#391).
-    step = numbered_steps(text("SKILL.md"))[2]
+    step = numbered_steps(controller())[2]
     paragraph = next(part for part in step.split("\n") if "`git push -u " in part)
     before, after = paragraph.split("`git push -u ")
     sentences = before.split(". ")
@@ -1401,13 +1411,13 @@ def test_documented_push_waits_for_the_verdict_and_the_owner_check():
 
 
 def test_skill_keeps_the_pr_command_and_says_when_to_read_the_refused_forms():
-    step = numbered_steps(text("SKILL.md"))[2]
+    step = numbered_steps(controller())[2]
     assert "exactly one unquoted command-local assignment `PATH=/usr/bin:/bin`" in step
     assert "executable `/usr/bin/gh`, and arguments `pr create --base <base>`" in step
     assert "including the comparison of a published PR body, as a script file from the start" in step
     assert "never inside a script" in step
     # The moment to read comes before the file, so that an agent meets it when it is there.
-    link = f"[{PR_GATE}]({PR_GATE})"
+    link = f"[{PR_GATE}]({Path(PR_GATE).name})"
     assert step.count(link) == 1
     sentence = next(part for part in step.split(". ") if link in part)
     before, _ = sentence.split(link)
@@ -1417,7 +1427,7 @@ def test_skill_keeps_the_pr_command_and_says_when_to_read_the_refused_forms():
 
 
 def test_refused_forms_stand_only_in_the_pr_gate_reference():
-    skill, gate_reference = text("SKILL.md"), text(PR_GATE)
+    skill, gate_reference = controller(), text(PR_GATE)
     for reason in (
         "PARSE_ERROR",
         "UNSAFE_PR_CONTEXT",
@@ -1437,4 +1447,4 @@ def test_refused_forms_stand_only_in_the_pr_gate_reference():
         assert rule not in skill, rule
     override = skill.split("### Terminal non-pass user override", 1)[1].split("\n## ", 1)[0]
     assert "prefix described in step 2" not in override
-    assert f"prefix described in [{PR_GATE}]({PR_GATE})" in override
+    assert f"prefix described in [{PR_GATE}]({Path(PR_GATE).name})" in override

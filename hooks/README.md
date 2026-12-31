@@ -307,8 +307,8 @@ failure exit, finish observed spans, recover any remaining running spans with `t
 `telemetry-close` with the primary outcome after the required peer wait and non-force cleanup. Close each round
 before beginning another. On resumed interruption, recover the known running run before a new `recovery_retry`
 attempt. A previously closed or unavailable run remains an observation gap during pending report recovery;
-never reopen it or call `begin` solely for telemetry. The canonical Skill's telemetry lifecycle tables define the
-executable event/command order for both runtimes.
+never reopen it or call `begin` solely for telemetry. The telemetry lifecycle tables in the canonical Skill's
+`references/round.md` define the executable event/command order for both runtimes.
 
 Telemetry failure is an observation gap only. Telemetry is never a gate input and does not change report validity,
 gate status, or the finalize decision.
