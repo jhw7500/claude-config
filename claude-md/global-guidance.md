@@ -338,6 +338,17 @@ Before the first step of a new task, compare the request with the two rows. On n
 
 ---
 
+## Offer the merge in the first question — 첫 질문에 병합까지 내놓기 (전역)
+
+When you ask whether or how far to go with a change that reaches its default branch through a PR, make `병합까지 (권장)` the first option and a stop before the merge the second. Do not wait for the user to ask for it, and do not announce a separate question about the merge.
+
+- In the question, name the steps that the first option covers (the Task start if there is one, commits, one review round, push, PR, merge, Task finish, cleanup) and say when you will stop and ask.
+- The answer approves the steps it names. Do them without another question, and report lower findings after the merge. This is not an unattended run.
+- Stop and ask when the review does not pass, when there is a severe finding (CRITICAL or HIGH, P0 or P1, must-fix) or a CI failure, or when the scope has to change. Installing, deploying and changing a board or the user's PC are not part of this option: ask about them separately.
+- Put the stop before the merge first only when the user has to look at or try something before the merge, and name that thing in the question.
+
+---
+
 <!-- claude-config:codex-core-3:START -->
 ## HANDOFF checkpoint — HANDOFF 체크포인트 (전역)
 
