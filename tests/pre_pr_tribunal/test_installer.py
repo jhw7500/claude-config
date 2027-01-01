@@ -9,6 +9,8 @@ import sys
 
 import pytest
 
+from pre_pr_tribunal import policy as policy_module
+
 REPO = Path(__file__).resolve().parents[2]
 CLAUDE_COMMAND = (
     "/usr/bin/python3 $HOME/.local/share/claude-config/"
@@ -169,7 +171,11 @@ def test_build_plan_installs_one_shared_package_two_hooks_and_two_skill_links(in
     role = by_path[home / ".codex/agents/tribunal-reviewer-b.toml"]
     assert role.mode == 0o600
     assert b'name = "tribunal-reviewer-b"' in role.data.splitlines()
-    assert b'model = "gpt-6-astra"' in role.data.splitlines()
+    default_b = policy_module._default_reviewers()["B"]["model"]["codex"]
+    assert [line for line in role.data.decode().splitlines() if line.startswith("model")] == [
+        f'model = "{default_b}"',
+        'model_reasoning_effort = "xhigh"',
+    ]
     assert b"installed capture-run helper" in role.data
     assert all(by_path[package / name].mode == 0o600 for name in PACKAGE_NAMES)
     assert {"attempt_store.py", "policy.py", "review_context.py"}.issubset(PACKAGE_NAMES)
@@ -1172,3 +1178,39 @@ def test_existing_unrelated_codex_reviewer_role_is_preserved(installer, home):
     with pytest.raises(installer.InstallError, match="conflicting Codex"):
         installer.build_plan(REPO, home)
     assert path.read_text() == "custom role"
+
+
+# The role file as 4a2ab1e (2026-12-17) shipped it.
+EARLIER_CODEX_B_ROLE = b"""name = "tribunal-reviewer-b"
+description = "Independent empirical reviewer for pre-PR tribunal"
+model = "gpt-6-astra"
+developer_instructions = '''
+Follow the installed pre-pr-tribunal Reviewer B reference, report schema and projected context.
+Treat the detached source view as read-only. Record execution evidence only through
+the installed capture-run helper in the dedicated private capture store. Use isolated
+temporary files for tests as permitted by the role reference. Never inspect peer reports,
+modify the source, start another agent, or publish a verdict. Return the required JSON report.
+'''
+"""
+
+
+def test_install_replaces_the_codex_reviewer_role_an_earlier_release_shipped(installer, home):
+    path = home / ".codex/agents/tribunal-reviewer-b.toml"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(EARLIER_CODEX_B_ROLE)
+    path.chmod(0o600)
+    assert installer.main(["--repo", str(REPO), "--home", str(home)]) == 0
+    assert path.read_bytes() == installer.CODEX_B_ROLE != EARLIER_CODEX_B_ROLE
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert installer.main(["--repo", str(REPO), "--home", str(home)]) == 0
+
+
+def test_install_keeps_an_earlier_codex_reviewer_role_that_a_person_changed(installer, home):
+    path = home / ".codex/agents/tribunal-reviewer-b.toml"
+    path.parent.mkdir(parents=True)
+    changed = EARLIER_CODEX_B_ROLE.replace(b"gpt-6-astra", b"gpt-6.1-sol")
+    assert changed != EARLIER_CODEX_B_ROLE
+    path.write_bytes(changed)
+    with pytest.raises(installer.InstallError, match="conflicting Codex"):
+        installer.build_plan(REPO, home)
+    assert path.read_bytes() == changed

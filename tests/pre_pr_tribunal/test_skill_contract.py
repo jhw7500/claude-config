@@ -591,6 +591,18 @@ def test_claude_reviewer_b_always_runs_at_high_effort():
     assert "Leave `effort` out for Reviewers A and C" in claude
 
 
+def test_codex_reviewers_a_and_b_always_run_at_xhigh_effort():
+    """The rule stands in the Codex part of the dispatch step; the named role carries the same effort itself."""
+    codex = numbered_steps(controller())[5].split("On Codex use native `collaboration.spawn_agent` calls", 1)[1]
+    assert 'Pass `reasoning_effort="xhigh"` in every `spawn_agent` call that starts Reviewer A or B' in codex
+    assert "including a fresh replacement and a pending-round resume" in codex
+    assert "unless the user names another effort for this round" in codex
+    assert "Leave `reasoning_effort` out for Reviewer C" in codex
+    assert "omit the model and `reasoning_effort` overrides so the role supplies the verified policy model and `xhigh`" in codex
+    assert "and that its file sets `model_reasoning_effort = \"xhigh\"`. In that case" in codex
+    assert "B keeps the role's `xhigh` even when the user names another effort for this round, so say that to the user before begin" in codex
+
+
 def test_codex_reviewer_b_runs_the_capture_helper_like_a_claude_one():
     """No Codex exception remains, B gets no role that competes with the helper, and B reads its line whole."""
     skill = controller()

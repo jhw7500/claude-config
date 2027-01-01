@@ -474,11 +474,11 @@ def _default_reviewers() -> dict[str, dict[str, object]]:
     return {
         "A": {
             "enabled": True,
-            "model": {"claude": "opus", "codex": "gpt-6.2-sol"},
+            "model": {"claude": "opus", "codex": "gpt-6.3-astra"},
         },
         "B": {
             "enabled": True,
-            "model": {"claude": "sonnet", "codex": "gpt-6-astra"},
+            "model": {"claude": "sonnet", "codex": "gpt-6.2-sol"},
         },
         "C": {"enabled": False, "model": {"claude": "inherit", "codex": "inherit"}},
     }
