@@ -6,6 +6,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 import argparse
+import hashlib
 import os
 import re
 import stat
@@ -83,7 +84,8 @@ PACKAGE_NAMES = (
 )
 CODEX_B_ROLE = b"""name = "tribunal-reviewer-b"
 description = "Independent empirical reviewer for pre-PR tribunal"
-model = "gpt-6-astra"
+model = "gpt-6.2-sol"
+model_reasoning_effort = "xhigh"
 developer_instructions = '''
 Follow the installed pre-pr-tribunal Reviewer B reference, report schema and projected context.
 Treat the detached source view as read-only. Record execution evidence only through
@@ -92,6 +94,11 @@ temporary files for tests as permitted by the role reference. Never inspect peer
 modify the source, start another agent, or publish a verdict. Return the required JSON report.
 '''
 """
+# SHA-256 of each role file an earlier release shipped (4a2ab1e). An install
+# replaces these; any other content is a person's own file and stops it.
+EARLIER_CODEX_B_ROLES = frozenset(
+    {"97503a56b259a86bfd50af08743e02e81dbfed9daa66b8ac4ca3d930dcf93917"}
+)
 CLAUDE_MATCHER = "Bash"
 CLAUDE_COMMAND = (
     "/usr/bin/python3 $HOME/.local/share/claude-config/"
@@ -271,7 +278,11 @@ def plan_package_and_configs(
     ]
     role_path = home / ".codex/agents/tribunal-reviewer-b.toml"
     role_snapshot = inspect_target(PlannedWrite(role_path, CODEX_B_ROLE, 0o600, False))
-    if role_snapshot.exists and role_snapshot.data != CODEX_B_ROLE:
+    if (
+        role_snapshot.exists
+        and role_snapshot.data != CODEX_B_ROLE
+        and hashlib.sha256(role_snapshot.data).hexdigest() not in EARLIER_CODEX_B_ROLES
+    ):
         raise InstallError("conflicting Codex tribunal reviewer B role")
     plans.append(PlannedWrite(role_path, CODEX_B_ROLE, 0o600, False, precondition=role_snapshot))
     plans.extend(

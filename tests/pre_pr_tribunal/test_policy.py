@@ -749,7 +749,7 @@ def test_codex_defaults_name_models_that_still_run(tmp_path):
     )
     assert {
         key: reviewer.model for key, reviewer in verdict.policy.reviewers.items()
-    } == {"A": "gpt-6.2-sol", "B": "gpt-6-astra", "C": "inherit"}
+    } == {"A": "gpt-6.3-astra", "B": "gpt-6.2-sol", "C": "inherit"}
 
 
 def test_every_default_model_can_also_be_configured():
@@ -781,6 +781,17 @@ def test_stored_review_with_a_retired_codex_model_is_still_read(tmp_path, name):
     assert parse_policy_binding(payload, runtime="codex").reviewers["A"].model == name
     with pytest.raises(SchemaError, match="^POLICY_INVALID$"):
         parse_policy_binding(payload, runtime="claude")
+
+
+def test_stored_review_with_the_earlier_codex_defaults_is_still_read(tmp_path):
+    verdict = begin_round(
+        _repo(tmp_path), base="master", runtime="codex", round_number=1, now=NOW
+    )
+    payload = verdict.policy.to_json()
+    payload["reviewers"]["A"]["model"] = "gpt-6.2-sol"
+    payload["reviewers"]["B"]["model"] = "gpt-6-astra"
+    stored = parse_policy_binding(payload, runtime="codex").reviewers
+    assert (stored["A"].model, stored["B"].model) == ("gpt-6.2-sol", "gpt-6-astra")
 
 
 @pytest.mark.parametrize("reason", (
