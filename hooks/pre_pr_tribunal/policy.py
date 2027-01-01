@@ -39,13 +39,23 @@ _RUNTIME_MODELS = {
     "codex": frozenset(
         {
             "inherit",
-            "gpt-5.5",
-            "gpt-5.6-sol",
-            "gpt-5.6-terra",
             "gpt-5.6-luna",
             "gpt-6-astra",
+            "gpt-6-luna",
+            "gpt-6-sol",
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.3-astra",
         }
     ),
+}
+# Codex on a ChatGPT account refuses these models. No configuration may choose
+# one, but a stored review that ran with one stays readable.
+_RETIRED_MODELS = {
+    "claude": frozenset(),
+    "codex": frozenset({"gpt-5.5", "gpt-5.6-sol", "gpt-5.6-terra"}),
 }
 _MODE_INTENSITY = {
     model.ReviewMode.OFF: 0,
@@ -464,7 +474,7 @@ def _default_reviewers() -> dict[str, dict[str, object]]:
     return {
         "A": {
             "enabled": True,
-            "model": {"claude": "opus", "codex": "gpt-5.6-sol"},
+            "model": {"claude": "opus", "codex": "gpt-6.2-sol"},
         },
         "B": {
             "enabled": True,
@@ -830,7 +840,8 @@ def parse_policy_binding(value: object, *, runtime: str) -> model.PolicyBinding:
             not isinstance(enabled, bool)
             or not isinstance(selected_model, str)
             or runtime not in _RUNTIME_MODELS
-            or selected_model not in _RUNTIME_MODELS[runtime]
+            or selected_model
+            not in _RUNTIME_MODELS[runtime] | _RETIRED_MODELS[runtime]
         ):
             raise model.SchemaError("POLICY_INVALID")
         reviewers[key] = model.ReviewerPolicy(enabled, selected_model)

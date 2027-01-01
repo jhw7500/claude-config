@@ -20,7 +20,7 @@ from pre_pr_tribunal.policy import (
     parse_intensity_request,
     parse_policy_binding,
 )
-from pre_pr_tribunal import round_grant
+from pre_pr_tribunal import policy as policy_module, round_grant
 from pre_pr_tribunal.verdict_store import (
     begin_round,
     finalize_round,
@@ -709,13 +709,13 @@ model = { claude = "sonnet", codex = "gpt-6-astra" }
 enabled = false
 [reviewer.C]
 enabled = true
-model = { codex = "gpt-5.6-sol" }
+model = { codex = "gpt-6.2-sol" }
 """.lstrip()
     repo = _repo(tmp_path, config=config)
     verdict = begin_round(repo, base="master", runtime="codex", round_number=1, now=NOW)
     assert verdict.policy.active_reviewers == ("A", "C")
     assert verdict.policy.reviewers["A"].model == "gpt-6-astra"
-    assert verdict.policy.reviewers["C"].model == "gpt-5.6-sol"
+    assert verdict.policy.reviewers["C"].model == "gpt-6.2-sol"
 
 
 def test_unknown_model_stops_before_dispatch(tmp_path):
@@ -725,6 +725,62 @@ def test_unknown_model_stops_before_dispatch(tmp_path):
     )
     with pytest.raises(SchemaError, match="^MODEL_UNKNOWN$"):
         begin_round(repo, base="master", runtime="codex", round_number=1, now=NOW)
+
+
+# Codex CLI 0.180.0 on a ChatGPT account answered with these on 2027-01-01 (#401).
+WORKING_CODEX_MODELS = (
+    "gpt-6.3-astra",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
+    "gpt-6.1-sol",
+    "gpt-6-astra",
+    "gpt-6-sol",
+    "gpt-6-luna",
+    "gpt-5.6-luna",
+)
+# The same CLI refused these: "model is not supported when using Codex with a ChatGPT account".
+RETIRED_CODEX_MODELS = ("gpt-5.5", "gpt-5.6-sol", "gpt-5.6-terra")
+
+
+def test_codex_defaults_name_models_that_still_run(tmp_path):
+    verdict = begin_round(
+        _repo(tmp_path), base="master", runtime="codex", round_number=1, now=NOW
+    )
+    assert {
+        key: reviewer.model for key, reviewer in verdict.policy.reviewers.items()
+    } == {"A": "gpt-6.2-sol", "B": "gpt-6-astra", "C": "inherit"}
+
+
+def test_every_default_model_can_also_be_configured():
+    for reviewer in policy_module._default_reviewers().values():
+        for runtime, name in reviewer["model"].items():
+            assert name in policy_module._RUNTIME_MODELS[runtime]
+
+
+@pytest.mark.parametrize("name", ("inherit", *WORKING_CODEX_MODELS))
+def test_config_accepts_codex_models_that_still_run(tmp_path, name):
+    repo = _repo(tmp_path, config=f'[reviewer.A]\nmodel = {{ codex = "{name}" }}\n')
+    verdict = begin_round(repo, base="master", runtime="codex", round_number=1, now=NOW)
+    assert verdict.policy.reviewers["A"].model == name
+
+
+@pytest.mark.parametrize("name", RETIRED_CODEX_MODELS)
+def test_retired_codex_model_stops_before_dispatch(tmp_path, name):
+    repo = _repo(tmp_path, config=f'[reviewer.A]\nmodel = {{ codex = "{name}" }}\n')
+    with pytest.raises(SchemaError, match="^MODEL_UNKNOWN$"):
+        begin_round(repo, base="master", runtime="codex", round_number=1, now=NOW)
+
+
+@pytest.mark.parametrize("name", RETIRED_CODEX_MODELS)
+def test_stored_review_with_a_retired_codex_model_is_still_read(tmp_path, name):
+    repo = _repo(tmp_path)
+    verdict = begin_round(repo, base="master", runtime="codex", round_number=1, now=NOW)
+    payload = verdict.policy.to_json()
+    payload["reviewers"]["A"]["model"] = name
+    assert parse_policy_binding(payload, runtime="codex").reviewers["A"].model == name
+    with pytest.raises(SchemaError, match="^POLICY_INVALID$"):
+        parse_policy_binding(payload, runtime="claude")
 
 
 @pytest.mark.parametrize("reason", (
