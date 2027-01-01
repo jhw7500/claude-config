@@ -300,10 +300,10 @@ On the same turn that receives a `<task-notification>` for a Bash `run_in_backgr
 
 After a compaction, a skill comes back as the text this conversation loaded earlier, and a later Skill call for it returns that same text (`(Reload of …`, `(Re-invocation of …`), even when the installed file has changed since. So before you continue a skill's work after a compaction, read its installed file from disk and follow that text:
 
-- a skill: `SKILL.md` in the folder named in its `Base directory for this skill:` line, and those of its files that the task needs;
-- a `/jhw:*` command: `~/.claude/commands/jhw/<name>.md`.
+- a skill: `SKILL.md` in the folder named in its `Base directory for this skill:` line, and those of its files that the task needs. When that folder is under `~/.claude/plugins/cache/`, its version may be an old one: use the plugin's current folder, the `installPath` in `~/.claude/plugins/installed_plugins.json`;
+- a command: `~/.claude/commands/<name>.md`, with `:` in the name as `/` (`/jhw:task` is `jhw/task.md`).
 
-This read takes the place of the Skill call that a system reminder may ask for.
+This read takes the place of the Skill call that a system reminder may ask for. Call the skill as well only when its frontmatter sets `effort`, `model`, `context` or `agent`, because only the call applies them. When there is no installed file, go on with the text that came back.
 
 ---
 
