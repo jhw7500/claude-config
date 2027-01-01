@@ -296,6 +296,17 @@ On the same turn that receives a `<task-notification>` for a Bash `run_in_backgr
 
 ---
 
+## Read a skill again after a compaction — 압축 뒤 스킬 다시 읽기 (전역)
+
+After a compaction, a skill comes back as the text this conversation loaded earlier, and a later Skill call for it returns that same text (`(Reload of …`, `(Re-invocation of …`), even when the installed file has changed since. So before you continue a skill's work after a compaction, read its installed file from disk and follow that text:
+
+- a skill: `SKILL.md` in the folder named in its `Base directory for this skill:` line, and those of its files that the task needs;
+- a `/jhw:*` command: `~/.claude/commands/jhw/<name>.md`.
+
+This read takes the place of the Skill call that a system reminder may ask for.
+
+---
+
 ## Delegate exploration — 탐색 위임 (컨텍스트 보존, 전역)
 
 **Trigger**: the moment an investigation, exploration or log analysis is **expected to take more than 3** Bash/lookup calls.
