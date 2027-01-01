@@ -30,9 +30,24 @@ def test_question_names_what_the_answer_approves():
     assert "The answer approves the steps it names. Do them without another question" in text
 
 
+def test_a_named_task_start_meets_rule_nine_and_registrations_do_not():
+    # Working rule 9 asks for an explicit approval of each: the issue, the registration and the Task start.
+    text = section()
+    assert "A Task start named there has the explicit approval that working rule 9 requires" in text
+    assert "a new issue and a Project registration still need their own" in text
+
+
+def test_merge_waits_for_every_review_and_ci_run():
+    text = section()
+    assert "Merge only after every requested review and every CI run of the head to be merged has finished." in text
+    # The rule for findings after a Tribunal PASS fixes them at once; this option keeps it.
+    assert "Handle lower findings as after any PASS, without a question: fix those worth fixing in one commit" in text
+    assert "and report them after the merge" in text
+
+
 def test_severe_results_still_stop_before_the_merge():
     text = section()
-    assert "Stop and ask when the review does not pass" in text
+    assert "Stop and ask when a review does not pass, fails or does not arrive" in text
     assert "a severe finding (CRITICAL or HIGH, P0 or P1, must-fix) or a CI failure" in text
     assert "or when the scope has to change" in text
     # An unattended run may review again by itself, this option may not.
