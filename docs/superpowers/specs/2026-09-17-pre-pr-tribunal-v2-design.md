@@ -244,7 +244,7 @@ model = { claude = "inherit", codex = "inherit" }
 
 Absent config defaults to A/B enabled, C disabled, no repository floor raises,
 and distinct A/B models (`opus`/`sonnet` on Claude,
-`gpt-5.6-sol`/`gpt-6-astra` on Codex) so role labels are not the only source of
+`gpt-6.2-sol`/`gpt-6-astra` on Codex) so role labels are not the only source of
 review diversity. At least one reviewer must be enabled for a non-off mode.
 Model names come from a bounded runtime allowlist; unknown names stop before
 dispatch rather than silently falling back.
