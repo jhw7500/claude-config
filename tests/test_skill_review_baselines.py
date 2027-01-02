@@ -3,11 +3,13 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
 import runpy
+import zipfile
 
 import pytest
 
@@ -519,6 +521,40 @@ def test_publish_revalidates_live_when_copying_a_bundle(tmp_path, monkeypatch):
         candidates[1]["device"], candidates[1]["inode"])
     assert result["audit_directory"] == str(snapshot.parent / "publication-audit")
     assert result["retained_candidates"] == [str(retained)]
+
+
+def test_publish_leaves_tool_state_out_of_an_unpacked_skill(tmp_path):
+    api, _, snapshot, stage, target = publication_api_fixture(tmp_path)
+    (stage / "REVIEW.md").write_text("model report")
+    for name in ("SKILL.md", ".omc/state/session.json",
+                 "references/.omx/state/session.json", ".omc-notes/note.md"):
+        path = stage / "example" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("staged\n")
+
+    result = api["publish"](snapshot)
+
+    assert result["status"] == "published"
+    assert {path.relative_to(target).as_posix() for path in target.rglob("*") if path.is_file()} == {
+        "REVIEW.md", "example/SKILL.md", "example/.omc-notes/note.md"}
+
+
+def test_bundle_command_in_the_prompt_leaves_tool_state_out(tmp_path):
+    marker = "zip -r x.skill <dir> "
+    line, = (line for line in (SCRIPTS / "weekly-skill-review.sh").read_text().splitlines()
+             if marker in line)
+    for name in ("SKILL.md", ".omc/state/session.json",
+                 "references/.omx/state/session.json", ".omc-notes/note.md"):
+        path = tmp_path / "example" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("staged\n")
+
+    command = shlex.split(line[line.index(marker):].replace("<dir>", "example"))
+    subprocess.run(command, cwd=tmp_path, check=True, capture_output=True)
+
+    with zipfile.ZipFile(tmp_path / "x.skill") as bundle:
+        names = {name for name in bundle.namelist() if not name.endswith("/")}
+    assert names == {"example/SKILL.md", "example/.omc-notes/note.md"}
 
 
 def test_publish_records_partial_candidate_before_copy_failure(tmp_path, monkeypatch):

@@ -460,10 +460,10 @@ def publish(snapshot_path: Path):
         parts = Path(name).parts
         allowed = (len(parts) == 1 and name in {alias + suffix for alias in eligible for suffix in (".skill", ".diff")}) or (
             len(parts) > 1 and parts[0] in eligible and parts[0] != "REVIEW.md")
-        if allowed:
-            selected[name] = value
-        else:
+        if not allowed:
             withheld.add(parts[0])
+        elif not excluded(Path(name)):
+            selected[name] = value
 
     def candidate(reason):
         output = Path(tempfile.mkdtemp(prefix="publication-", dir=stage.parent))

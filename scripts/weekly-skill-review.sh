@@ -164,7 +164,7 @@ ${LIVE_SKILLS}
 - 끝나면 소스별 검토/건너뜀 상태와 STAGED·설치·미해결 수를 REVIEW.md에 기록한다.
 - 미해결 관찰이 없더라도 검토한 출처와 시각을 REVIEW.md에 기록한다.
 - 멀티파일 스킬은 .skill 번들로 묶는다. rm 은 허용되지 않으므로 빌드 산출물은 삭제하지 말고
-  zip 의 제외 패턴으로 뺀다: zip -r x.skill <dir> -x '*__pycache__*' '*.pyc' '*.DS_Store'
+  zip 의 제외 패턴으로 뺀다: zip -r x.skill <dir> -x '*__pycache__*' '*.pyc' '*.DS_Store' '*/.omc/*' '*/.omx/*'
 - 스테이징 후 원본의 실행 비트를 잃지 않도록 chmod 로 복원한다(chmod 는 허용됨).
 - 도구 제약(2026-09-01 실측): Bash 로 ls/find/diff/stat 는 allow 규칙을 넣어도 거부된다.
   파일 목록·내용·비교는 Read/Glob/Grep 도구로 해라. Bash 는 chmod/zip/unzip/cp/mkdir/tar
