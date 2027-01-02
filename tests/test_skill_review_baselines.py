@@ -812,6 +812,48 @@ def test_baseline_ignores_only_bundle_generated_files(tmp_path):
     assert record["comparison"]["live_only"] == []
 
 
+@pytest.mark.parametrize("name", [".omc", ".omx"])
+@pytest.mark.parametrize("parent", [".", "references"])
+def test_baseline_ignores_agent_tool_state_directories(tmp_path, name, parent):
+    repo, live, initial = comparison_repo(tmp_path)
+    set_origin_master(repo, initial)
+    state = live / parent / name / "state/checkpoints"
+    state.mkdir(parents=True)
+    (state / "checkpoint.json").write_text("{}\n")
+
+    record = one_record(("example", live, "resolved"))
+
+    assert record["comparison"]["status"] == "match"
+    assert record["comparison"]["live_only"] == []
+
+
+@pytest.mark.parametrize("name", [".omc-notes", "omc", ".omx.md"])
+def test_baseline_reports_names_that_only_resemble_tool_state(tmp_path, name):
+    repo, live, initial = comparison_repo(tmp_path)
+    set_origin_master(repo, initial)
+    (live / name).mkdir()
+    (live / name / "note.md").write_text("read by the agent\n")
+
+    record = one_record(("example", live, "resolved"))
+
+    assert record["comparison"]["status"] == "diverged"
+    assert record["comparison"]["live_only"] == [f"{name}/note.md"]
+
+
+def test_baseline_reports_a_change_next_to_tool_state(tmp_path):
+    repo, live, initial = comparison_repo(tmp_path)
+    set_origin_master(repo, initial)
+    (live / ".omc/state").mkdir(parents=True)
+    (live / ".omc/state/session.json").write_text("{}\n")
+    (live / "SKILL.md").write_text("changed live\n")
+
+    record = one_record(("example", live, "resolved"))
+
+    assert record["comparison"]["status"] == "diverged"
+    assert record["comparison"]["changed"] == ["SKILL.md"]
+    assert record["comparison"]["live_only"] == []
+
+
 def test_baseline_ignores_bundle_generated_files_in_canonical_tree(tmp_path):
     repo = tmp_path / "repository"
     repo.mkdir()
