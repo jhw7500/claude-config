@@ -10,6 +10,8 @@
 명시적 `$pre-pr-tribunal` 호출도 고비용 실행의 증거 계약을 선택할 뿐, 자동 반복 승인은 아니다.
 Tribunal을 실행한다면 policy-preview 뒤 활성 reviewer·intensity/mode·예상 소요 범위·기본 한 요청당
 최대 1라운드·중단 조건을 먼저 알린다. 기본 모드에서는 FAIL/INCONCLUSIVE 뒤 결과를 보고 멈춘다.
+예외는 하나다. 보드·호스팅 CI·Windows PC처럼 저장소 밖 장비가 있어야 확인되는 항목을 심사 전에
+승인받았고, 스킬 `references/round.md`의 사전 승인 조건이 모두 맞으면 승인받은 범위까지 이어 간다.
 수정·커밋·재심사는 결과를 본 사용자의 새로운 명시적 요청이 각각 허용한 범위에서만 한다.
 기본 모드의 종료된 verdict 뒤 새 `begin`은 이전 verdict와 목표 스냅샷에 결합된 일회성
 `re-review-grant`도 필요하다. 새 요청을 확인하고 `re-review-preview`의 결합 정보를

@@ -91,7 +91,8 @@ fi
 요청의 암호학적 증명이나 CLI 재실행 권한이 아니다. 자연어 요청은 일반 코드 리뷰와 Tribunal의
 범위를 먼저 구분한다. 어느 경로든 Tribunal을 택하면 기본은 한 사용자 요청에 결정 라운드 최대 1회,
 실행 전 reviewer·intensity/mode·예상 소요·중단 조건 안내, FAIL/INCONCLUSIVE 뒤 즉시 중단이
-기본이다. 수정과 재심사는 결과를 본 뒤의 새 명시적 사용자 요청이 필요하다. `iterative`는
+기본이다. 저장소 밖 장비가 있어야 확인되는 항목을 심사 전에 승인받은 INCONCLUSIVE만 예외이며, 조건은
+`skills/pre-pr-tribunal/references/round.md`가 정한다. 수정과 재심사는 결과를 본 뒤의 새 명시적 사용자 요청이 필요하다. `iterative`는
 라이프사이클 전체에서 최대 3라운드를 허용하는 정책 모드이지 한 요청에서 자동으로 3회 실행하는
 허가가 아니다. 기본 모드의 종료된 판정 뒤 새 `begin`은 CLI에서도 별도 일회성 `re-review-grant`를 요구한다.
 새 스냅샷과 이전 verdict에 결합된 `re-review-preview`를 사용자에게 보여 준 뒤 명시적 답을
@@ -159,7 +160,7 @@ deny reason code와 기본 복구는 다음과 같다.
 | `TRIBUNAL_REQUIRED`, `REVIEW_INCOMPLETE` | verdict가 없거나 round가 끝나지 않았다. `/pre-pr-tribunal` 또는 `$pre-pr-tribunal`로 현재 round를 완료한다. |
 | `BLOCKERS_OPEN` | Critical/High finding이 열려 있다. 이번 요청에서는 결과를 보고 멈춘다. 수정이나 재심사는 결과를 본 뒤의 새 명시적 사용자 요청이 필요하다. |
 | `ROUND_LIMIT_EXHAUSTED` | 3 round 뒤에도 blocker가 남았다. 자동 진행을 멈추고 아래 terminal one-shot 승인 절차로 사용자 결정을 받는다. |
-| `VERIFICATION_INCOMPLETE` | finalize된 INCONCLUSIVE verdict다. 이번 요청에서는 멈춘다. 새 round 1이나 아래 terminal one-shot 승인 절차는 별도 명시적 사용자 결정이 필요하다. |
+| `VERIFICATION_INCOMPLETE` | finalize된 INCONCLUSIVE verdict다. 이번 요청에서는 멈춘다. 새 round 1이나 아래 terminal one-shot 승인 절차는 별도 명시적 사용자 결정이 필요하다. 심사 전에 장비 항목을 승인받았고 스킬의 조건이 모두 맞으면 그 답이 이 결정이다. |
 | `WORKTREE_DIRTY`, `VERDICT_STALE` | HEAD/base/merge-base/diff 또는 clean 상태가 verdict와 다르다. 변경을 정리하고 새 snapshot으로 Skill을 다시 시작한다. |
 | `REPOSITORY_UNSUPPORTED` | exact repository root, GitHub origin 또는 supported Git 상태가 아니다. root와 remote를 확인한다. |
 | `VERDICT_UNSAFE`, `VERDICT_INVALID` | `.review` 권한·파일 형식·schema/state invariant가 안전하지 않다. 우회하지 말고 원인을 고친 뒤 Skill로 재생성한다. |
@@ -167,7 +168,8 @@ deny reason code와 기본 복구는 다음과 같다.
 Terminal one-shot 승인은 정상 finalize와 telemetry close가 끝난 round-3 FAIL 또는 INCONCLUSIVE에만
 적용된다. Skill controller는 bound head, diff SHA-256, round, terminal status와 blocker count를
 사용자에게 보여 주고 runtime의 question surface에서 명시적 답을 받은 뒤에만 다음 relayed grant를
-기록한다.
+기록한다. 심사 전에 장비 항목을 승인받은 INCONCLUSIVE에서는 `skills/pre-pr-tribunal/references/round.md`의
+조건이 모두 맞을 때 그 답이 이 답이고, 값은 보여 주기만 한다. 그 답으로 기록할 수 있는 grant는 하나다.
 
 ```bash
 /usr/bin/python3 "$HOME/.local/share/claude-config/pre_pr_tribunal/cli.py" \
@@ -177,7 +179,7 @@ Terminal one-shot 승인은 정상 finalize와 telemetry close가 끝난 round-3
   --reason "<user answer>" --relayed
 ```
 
-두 번째 명령은 질문 전에 표시한 exact verdict digest를 요구한다. 질문 대기 중 verdict가 바뀌면
+두 번째 명령은 첫 번째 명령이 표시한 exact verdict digest를 요구한다. 그 뒤에 verdict가 바뀌면
 `PR_OVERRIDE_VERDICT_CHANGED`로 grant 기록을 거부하고 새 preview부터 다시 시작한다.
 
 직접 terminal을 조작하는 사람은 `--relayed`를 빼고 exact `override`를 입력할 수 있다. 거절 시에는
