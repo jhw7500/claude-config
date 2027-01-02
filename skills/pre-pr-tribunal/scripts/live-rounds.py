@@ -4,8 +4,9 @@
   home               every .review under the home folder, at any depth, and every worktree that the repositories there name
   repository [DIR]   the same search, but only the reviews of the repository of DIR (default: the current folder), each with
                      its state. A running one that git puts in no repository stops too
-  exclude FILE       list old copies that "home" and "repository" skip: one .review path per line, all of them blocking now.
-                     Only after the user approved exactly these. A copy blocks again when a byte below its .review changes
+  exclude FILE       list old copies that "home" and "repository" skip: one .review path per line, spelled as the STOP line
+                     spells it, all of them blocking now. Only after the user approved exactly these. A copy blocks again
+                     when a byte below its .review changes
 
 Exit 0: no round is running. Exit 4: a round is running, or a state could not be read. Do not go on after any exit but 0.
 A folder or repository that could not be read stops until it can be read; "exclude" does not take it.
@@ -51,10 +52,13 @@ def walk(root):
     for folder, subs, files in os.walk(root, onerror=failed):
         if ".review" in subs:
             reviews.append(os.path.join(folder, ".review"))
-        bare = "HEAD" in files and "objects" in subs and "refs" in subs
+        bare = "HEAD" in files and "objects" in subs and "refs" in subs and os.path.basename(folder) != ".git"
         if bare or ".git" in subs or ".git" in files:
             repositories.append(folder)
-        subs[:] = [name for name in subs if name not in (".git", ".review")]
+        subs[:] = [name for name in subs if name != ".review"]
+        if "/.git/" in folder + "/" and "objects" in subs:
+            # Of a git folder, only these can hold other repositories: those of its submodules.
+            subs[:] = [name for name in subs if name in ("modules", "worktrees")]
     return reviews, repositories, unread
 
 
@@ -185,10 +189,12 @@ def judge(reviews, excluded):
     return finished, skipped, blocking
 
 
-def exclude(path, blocking, excluded):
+def exclude(path, excluded):
     with open(path, encoding="utf-8") as file:
         wanted = {line for line in file.read().split("\n") if line}
-    added = {review: digest(review) for _, _, review in blocking if review in wanted}
+    # Another spelling of a path would be listed and never match.
+    spelled = {line for line in wanted if line == os.path.join(os.path.realpath(os.path.dirname(line)), ".review")}
+    added = {review: digest(review) for _, _, review in judge(spelled, excluded)[2]}
     if not wanted or set(added) != wanted or None in added.values():
         sys.exit(f"nothing was added: {len(added)} of {len(wanted)} paths are blocking now")
     os.makedirs(os.path.dirname(LIST), mode=0o700, exist_ok=True)
@@ -208,12 +214,12 @@ def main():
     sys.stdout.reconfigure(errors="backslashreplace")
 
     excluded = read_list()
+    if arguments.mode == "exclude":
+        exclude(arguments.file, excluded)
+        return 0
     inside = arguments.mode == "repository"
     reviews, unread = find_in_repository(arguments.folder) if inside else find_under_home()
     finished, skipped, blocking = judge(reviews, excluded)
-    if arguments.mode == "exclude":
-        exclude(arguments.file, blocking, excluded)
-        return 0
     for state, base, review in finished if inside else ():
         print(f"{state} base {base} {review}")
     for folder in unread:

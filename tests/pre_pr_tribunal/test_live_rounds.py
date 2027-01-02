@@ -199,6 +199,19 @@ def test_a_worktree_whose_own_git_folder_is_damaged_stops(host, damage):
     assert_stops_at(result, tree)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every folder")
+def test_a_worktree_whose_repository_cannot_be_reached_stops(host):
+    source = repository(host, host / "elsewhere/project")
+    tree = worktree(host, source, host / "home/tree")
+    close(source / ".git")
+    try:
+        result = run(host, "home")
+    finally:
+        (source / ".git").chmod(0o700)
+
+    assert_stops_at(result, tree)
+
+
 def test_a_home_folder_that_does_not_exist_never_lets_an_install_go_on(host):
     missing = host / "missing"
 
@@ -265,6 +278,23 @@ def test_repository_mode_sees_a_checkout_that_git_does_not_name(host, layout):
     for folder in (checkout, other):
         assert_stops_at(run(host, "repository", folder), running)
     assert_stops_at(run(host, "home"), running)
+
+
+@pytest.mark.parametrize("removed", [False, True], ids=["submodule of a worktree", "worktree of a removed submodule"])
+def test_a_checkout_outside_home_that_only_a_git_folder_under_home_names_stops(host, removed):
+    """The repository of a submodule lies in the git folder of the project around it."""
+    checkout, tree = submodule(host)
+    source = checkout.parent
+    git(host, source, "commit", "-q", "-m", "submodule")
+    if removed:
+        git(host, source, "submodule", "deinit", "-q", "-f", "library")
+    else:
+        tree = worktree(host, source, host / "elsewhere/whole") / "library"
+        git(host, tree.parent, "submodule", "update", "-q", "--init")
+    running = review(tree)
+
+    assert_stops_at(run(host, "home"), running)
+    assert_stops_at(run(host, "repository", tree), running)
 
 
 @pytest.mark.parametrize("layout", [submodule, separate])
@@ -376,6 +406,28 @@ def test_an_excluded_copy_may_disappear(host):
     (old / "verdict.json").unlink()
 
     assert run(host, "home").returncode == GO_ON
+
+
+def test_a_copy_outside_home_can_be_excluded(host):
+    source = repository(host, host / "elsewhere/project")
+    old = review(source)
+    assert_stops_at(run(host, "repository", source), old)
+
+    assert exclude(host, old).returncode == GO_ON
+
+    assert run(host, "repository", source).returncode == GO_ON
+
+
+def test_exclude_takes_a_path_only_as_the_search_prints_it(host):
+    """Another spelling would be listed and would never match."""
+    old = review(host / "home/old")
+    (host / "home/link").symlink_to("old")
+    (host / "home/other").symlink_to("old/.review")
+
+    for path in (host / "home/link/.review", "home/old/.review", f"{old}/", f"{host}/home/./old/.review", host / "home/other"):
+        assert exclude(host, path).returncode != GO_ON, path
+        assert not (host / "home" / LIST).exists(), path
+    assert exclude(host, old).returncode == GO_ON
 
 
 def test_exclude_adds_nothing_when_one_path_is_not_blocking(host):
