@@ -344,8 +344,9 @@ When you ask whether or how far to go with a change that reaches its default bra
 
 - In the question, name the steps that the first option covers (the Task start if there is one, commits, one review round, push, PR, merge, Task finish, cleanup) and say when you will stop and ask. A Task start named there has the explicit approval that working rule 9 requires; a new issue and a Project registration still need their own.
 - The answer approves the steps it names. Do them without another question. Where `pre-pr-tribunal` tells you to stop after a PASS or asks for an approval of the push or the PR, this answer is that approval: go on. This is not an unattended run.
+- When you know by then that a `pre-pr-tribunal` reviewer cannot check an item because it needs a board, a test bench, a hosted CI run, a Windows PC or an outside account, quote the item word for word in the question, name the equipment, say that the review will then end INCONCLUSIVE, and make going on in that case part of the first option. The skill's `references/round.md` says which results this answer covers.
 - Merge only after every requested review and every CI run of the head to be merged has finished. Handle lower findings as after any PASS, without a question: fix those worth fixing in one commit, then request the reviews again on the new head. Report the findings after the merge.
-- Stop and ask when a review does not pass, fails or does not arrive, when there is a severe finding (CRITICAL or HIGH, P0 or P1, must-fix) or a CI failure, or when the scope has to change. Installing, deploying and changing a board or the user's PC are not part of this option: ask about them separately.
+- Stop and ask when a review does not pass, fails or does not arrive, unless the answer about the equipment above covers that result, when there is a severe finding (CRITICAL or HIGH, P0 or P1, must-fix) or a CI failure, or when the scope has to change. Installing, deploying and changing a board or the user's PC are not part of this option: ask about them separately.
 - Put the stop before the merge first only when the user has to look at or try something before the merge, and name that thing in the question.
 
 ---
@@ -368,7 +369,7 @@ When the user says, at the start of a task or at any later step, to go on withou
 
 ## Shrink the tribunal review unit — tribunal 심사 단위 축소 (전역)
 
-When starting implementation in a repository gated by pre-pr-tribunal, or when running or re-running a Tribunal or responding to its verdict, read `~/.claude/guidance/tribunal-review-units.md` first. Core: split the review unit small. After FAIL or INCONCLUSIVE, report the result and stop; fix, commit or re-review only within the scope a new explicit user request or an unattended run allows. Collect non-blocking findings after a PASS and fix them at once. Do not cut cost by lowering the review intensity.
+When starting implementation in a repository gated by pre-pr-tribunal, or when running or re-running a Tribunal or responding to its verdict, read `~/.claude/guidance/tribunal-review-units.md` first. Core: split the review unit small. After FAIL or INCONCLUSIVE, report the result and stop, unless an answer from before the review covers it as the skill's approval in advance for outside equipment; fix, commit or re-review only within the scope a new explicit user request or an unattended run allows. Collect non-blocking findings after a PASS and fix them at once. Do not cut cost by lowering the review intensity.
 
 ---
 
