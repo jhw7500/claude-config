@@ -10,8 +10,20 @@ permissions:
 
 jobs:
   pytest:
-    name: Pytest
+    name: Pytest (${{ matrix.part }})
     runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # 모든 시험 파일이 셋 가운데 정확히 하나에 들어간다. 마지막 작업이 앞의 둘에 없는 파일을
+        # 모두 맡으므로, 새 시험 파일을 더할 때 이 목록을 고치지 않아도 된다.
+        include:
+          - part: probe
+            tests: tests/pre_pr_tribunal/test_probe_harness.py
+          - part: tribunal
+            tests: tests/pre_pr_tribunal --ignore=tests/pre_pr_tribunal/test_probe_harness.py
+          - part: rest
+            tests: --ignore=tests/pre_pr_tribunal
 
     steps:
       - name: Checkout code
@@ -35,4 +47,5 @@ jobs:
           unset LD_LIBRARY_PATH PYTEST_ADDOPTS
           python -m pytest -q -n auto \
             --deselect=tests/pre_pr_tribunal/test_evidence_runtime.py::test_generic_descendant_cannot_use_sandbox_settle_to_escape \
-            --deselect=tests/pre_pr_tribunal/test_evidence_runtime.py::test_sandbox_pid_namespace_reaps_detached_grandchild
+            --deselect=tests/pre_pr_tribunal/test_evidence_runtime.py::test_sandbox_pid_namespace_reaps_detached_grandchild \
+            ${{ matrix.tests }}

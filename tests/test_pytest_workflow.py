@@ -1,6 +1,7 @@
 import re
 import shlex
-from pathlib import Path
+import subprocess
+from pathlib import Path, PurePosixPath
 
 import yaml
 from packaging.requirements import Requirement
@@ -17,6 +18,7 @@ PYTEST_COMMAND = [
     "python", "-m", "pytest", "-q", "-n", "auto",
     "--deselect=tests/pre_pr_tribunal/test_evidence_runtime.py::test_generic_descendant_cannot_use_sandbox_settle_to_escape",
     "--deselect=tests/pre_pr_tribunal/test_evidence_runtime.py::test_sandbox_pid_namespace_reaps_detached_grandchild",
+    *shlex.split("${{ matrix.tests }}"),
 ]
 
 
@@ -86,6 +88,36 @@ def _load_workflow():
     return yaml.load(WORKFLOW_PATH.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 
 
+def _runs(arguments, path):
+    ignored = [item.removeprefix("--ignore=") for item in arguments if item.startswith("--ignore=")]
+    targets = [item for item in arguments if not item.startswith("--ignore=")]
+    assert not any(item.startswith("-") or "::" in item for item in targets), arguments
+
+    def under(roots):
+        return any(PurePosixPath(path).is_relative_to(root) for root in roots)
+
+    return under(targets or ["."]) and not under(ignored)
+
+
+def test_pytest_workflow_runs_every_test_file_in_exactly_one_job():
+    strategy = _load_workflow()["jobs"]["pytest"]["strategy"]
+    assert strategy.keys() == {"fail-fast", "matrix"}
+    assert strategy["fail-fast"] == "false"
+    assert strategy["matrix"].keys() == {"include"}
+    parts = {part["part"]: shlex.split(part["tests"]) for part in strategy["matrix"]["include"]}
+    assert len(parts) == len(strategy["matrix"]["include"]) == 3
+
+    tracked = subprocess.run(
+        ["git", "ls-files", "-z", "--", ":(glob)**/test_*.py", ":(glob)**/*_test.py"],
+        cwd=ROOT, check=True, capture_output=True, text=True,
+    ).stdout.split("\0")[:-1]
+    assert "tests/test_pytest_workflow.py" in tracked
+    added_later = ["test_new.py", "new/test_new.py", "tests/test_new.py", "tests/pre_pr_tribunal/test_new.py"]
+    jobs = {path: [name for name, arguments in parts.items() if _runs(arguments, path)] for path in tracked + added_later}
+    assert {path: names for path, names in jobs.items() if len(names) != 1} == {}
+    assert {names[0] for names in jobs.values()} == set(parts)
+
+
 def test_pytest_workflow_pins_ubuntu_22_for_bubblewrap_user_namespaces():
     workflow = _load_workflow()
 
@@ -147,7 +179,7 @@ def test_required_pytest_workflow_deselects_only_two_process_cleanup_cases():
     assert "paths-ignore" not in triggers["push"]
 
     pytest_job = workflow["jobs"]["pytest"]
-    assert pytest_job["name"] == "Pytest"
+    assert pytest_job["name"] == "Pytest (${{ matrix.part }})"
     _assert_unconditional_required_gate(pytest_job, "pytest job")
     steps = pytest_job["steps"]
 
