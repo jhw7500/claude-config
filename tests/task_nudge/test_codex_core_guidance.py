@@ -37,6 +37,7 @@ NOT_IN_CODEX_CORE = [
     "## Read a skill again after a compaction — 압축 뒤 스킬 다시 읽기 (전역)",
     "## Delegate exploration — 탐색 위임 (컨텍스트 보존, 전역)",
     "## Model and effort choice — 모델·작업 강도 선택 (전역)",
+    "## Offer the merge in the first question — 첫 질문에 병합까지 내놓기 (전역)",
 ]
 
 
