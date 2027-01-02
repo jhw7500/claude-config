@@ -52,11 +52,11 @@ def walk(root):
     for folder, subs, files in os.walk(root, onerror=failed):
         if ".review" in subs:
             reviews.append(os.path.join(folder, ".review"))
-        bare = "HEAD" in files and "objects" in subs and "refs" in subs and os.path.basename(folder) != ".git"
-        if bare or ".git" in subs or ".git" in files:
+        data = "HEAD" in files and "objects" in subs and "refs" in subs
+        if data and os.path.basename(folder) != ".git" or ".git" in subs or ".git" in files:
             repositories.append(folder)
         subs[:] = [name for name in subs if name != ".review"]
-        if "/.git/" in folder + "/" and "objects" in subs:
+        if data and "/.git/" in folder + "/":
             # Of a git folder, only these can hold other repositories: those of its submodules.
             subs[:] = [name for name in subs if name in ("modules", "worktrees")]
     return reviews, repositories, unread
@@ -97,16 +97,21 @@ def worktrees(folder):
     entry = os.path.join(folder, ".git")
     if not os.path.lexists(entry):
         entry = folder
-    # With --git-dir, git does not go on to a repository around a damaged one.
-    listed = git("--git-dir", entry, "worktree", "list", "--porcelain", "-z")
+    # With --git-dir, git does not go on to a repository around a damaged one. With --work-tree, it does not first enter the
+    # checkout that core.worktree names: that fails once a submodule is removed, and git keeps its repository.
+    listed = git("--git-dir", entry, "--work-tree", "/", "worktree", "list", "--porcelain", "-z")
     if listed is None:
         return [] if holds_nothing(entry) else None
-    common = place(folder, "--git-common-dir")
+    common = git("--git-dir", entry, "--work-tree", "/", "rev-parse", "--path-format=absolute", "--git-common-dir")
     if common is None:
         return None
-    # The list leaves out the checkout of a submodule and a core.worktree; git names them from the common folder.
-    named = place(common, "--show-toplevel")
-    return [os.path.realpath(line[9:]) for line in listed.split("\0") if line.startswith("worktree ")] + [named] * bool(named)
+    common = common[:-1]
+    trees = [line[9:] for line in listed.split("\0") if line.startswith("worktree ")]
+    # The list leaves out the checkout that core.worktree names, such as that of a submodule.
+    named = git("--git-dir", common, "--work-tree", "/", "config", "-z", "--get", "core.worktree")
+    if named:
+        trees.append(os.path.join(common, named[:-1]))
+    return [os.path.realpath(tree) for tree in trees]
 
 
 def find_under_home():

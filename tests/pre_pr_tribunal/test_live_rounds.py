@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 
@@ -297,6 +298,41 @@ def test_a_checkout_outside_home_that_only_a_git_folder_under_home_names_stops(h
     assert_stops_at(run(host, "repository", tree), running)
 
 
+@pytest.mark.parametrize("how", ["git rm", "folder deleted", "worktree deleted"])
+def test_a_submodule_without_its_checkout_stops_only_at_a_running_round(host, how):
+    """git keeps the repository of such a submodule, and its setting still names the folder that is gone."""
+    checkout, tree = submodule(host)
+    source = checkout.parent
+    git(host, source, "commit", "-q", "-m", "submodule")
+    if how == "git rm":
+        git(host, source, "rm", "-q", "library")
+    elif how == "folder deleted":
+        shutil.rmtree(checkout)
+    else:
+        whole = worktree(host, source, host / "elsewhere/whole")
+        git(host, whole, "submodule", "update", "-q", "--init")
+        tree = worktree(host, whole / "library", host / "elsewhere/other")
+        shutil.rmtree(whole)
+
+    for arguments in (("home",), ("repository", source)):
+        result = run(host, *arguments)
+        assert result.returncode == GO_ON, result.stdout + result.stderr
+
+    running = review(tree)
+    assert_stops_at(run(host, "home"), running)
+
+
+def test_a_submodule_of_any_name_is_searched(host):
+    library = repository(host, host / "elsewhere/library")
+    source = repository(host, host / "home/project")
+    git(host, source, "submodule", "add", "-q", "--name", "objects", library, "library")
+    tree = worktree(host, source / "library", host / "elsewhere/tree")
+    git(host, source, "submodule", "deinit", "-q", "-f", "library")
+    running = review(tree)
+
+    assert_stops_at(run(host, "home"), running)
+
+
 @pytest.mark.parametrize("layout", [submodule, separate])
 def test_repository_mode_sees_its_own_checkout_outside_home(host, layout):
     checkout, _ = layout(host)
@@ -306,14 +342,31 @@ def test_repository_mode_sees_its_own_checkout_outside_home(host, layout):
     assert_stops_at(run(host, "repository", checkout, HOME=str(host / "empty")), running)
 
 
-def test_a_round_in_a_working_folder_that_the_settings_name_stops(host):
+@pytest.mark.parametrize("relative", [False, True])
+def test_a_round_in_a_working_folder_that_the_settings_name_stops(host, relative):
     source = repository(host, host / "home/project")
     (host / "elsewhere/files").mkdir()
-    git(host, source, "config", "core.worktree", host / "elsewhere/files")
+    # A relative one starts at the git folder.
+    git(host, source, "config", "core.worktree", "../../../elsewhere/files" if relative else host / "elsewhere/files")
     running = review(host / "elsewhere/files")
 
     for arguments in (("home",), ("repository", source)):
         assert_stops_at(run(host, *arguments), running)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every folder")
+def test_a_working_folder_that_cannot_be_reached_stops(host):
+    source = repository(host, host / "home/project")
+    files = host / "elsewhere/closed/files"
+    files.mkdir(parents=True)
+    git(host, source, "config", "core.worktree", files)
+    files.parent.chmod(0)
+    try:
+        result = run(host, "home")
+    finally:
+        files.parent.chmod(0o700)
+
+    assert_stops_at(result, host)
 
 
 def test_repository_mode_stops_at_a_running_round_of_an_unknown_repository(host):
