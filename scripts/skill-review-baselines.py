@@ -86,9 +86,12 @@ def identity(info):
             info.st_mtime_ns, info.st_ctime_ns)
 
 
+# 스킬 내용이 아닌 것만 뺀다. .omc·.omx 는 에이전트 도구가 작업 폴더에 남기는 상태 폴더다.
+NOT_SKILL_CONTENT = frozenset({".git", "__pycache__", ".DS_Store", ".omc", ".omx"})
+
+
 def excluded(path: Path) -> bool:
-    return any(part in {".git", "__pycache__", ".DS_Store"} or part.endswith(".pyc")
-               for part in path.parts)
+    return any(part in NOT_SKILL_CONTENT or part.endswith(".pyc") for part in path.parts)
 
 
 def live_files(root: Path, repository: Path, snapshot=None) -> dict[str, tuple[str, str]]:
@@ -457,10 +460,10 @@ def publish(snapshot_path: Path):
         parts = Path(name).parts
         allowed = (len(parts) == 1 and name in {alias + suffix for alias in eligible for suffix in (".skill", ".diff")}) or (
             len(parts) > 1 and parts[0] in eligible and parts[0] != "REVIEW.md")
-        if allowed:
-            selected[name] = value
-        else:
+        if not allowed:
             withheld.add(parts[0])
+        elif not excluded(Path(name)):
+            selected[name] = value
 
     def candidate(reason):
         output = Path(tempfile.mkdtemp(prefix="publication-", dir=stage.parent))
