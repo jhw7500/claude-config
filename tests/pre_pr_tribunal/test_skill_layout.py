@@ -79,7 +79,7 @@ def test_the_reading_table_sends_each_moment_to_all_of_its_files():
     (
         "Do not move the installed runtime or skill while a round is pending in any repository on either runtime.",
         "Updating a checkout that the installed skill or runtime links to, such as fast-forwarding it after a merge",
-        "look for an `in_progress` verdict in every `.review` under the home directory, at any depth",
+        "scripts/live-rounds.py\" home` and go on only when it exits 0",
         "do not run `git fetch origin` or a script that runs it, such as merge-then-sync",
         # An active automatic grant covers its own transitions, so the rule names the default mode.
         "in default mode, any terminal verdict in this worktree's `.review`, even a `skipped` one or one from another "

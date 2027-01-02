@@ -1,0 +1,176 @@
+#!/usr/bin/python3 -I
+"""Say whether a pre-PR review round is running, right before an install, a checkout update or a fetch.
+
+  home               every .review under the home folder, at any depth, and every worktree that the repositories there name
+  repository [DIR]   every worktree of the repository of DIR (default: the current folder), each with the state of its review
+  exclude FILE       list old copies that "home" and "repository" skip: one .review path per line, all of them blocking now.
+                     Only after the user approved exactly these. A copy blocks again when a byte below its .review changes
+
+Exit 0: no round is running. Exit 4: a round is running, or a state could not be read. Do not go on after any exit but 0.
+Symbolic links to folders are not followed. Only "exclude" writes, and only the list."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+import subprocess
+import sys
+
+HOME = os.path.realpath(os.path.expanduser("~"))
+LIST = os.path.join(HOME, ".local/state/claude-config/round-scan/known-old-rounds.json")
+FINISHED = {"pass", "fail", "inconclusive", "skipped"}
+STOP = 4
+
+
+def read_state(review):
+    """The stored state and base of a review. The state is None when no verdict is stored."""
+    path = os.path.join(review, "verdict.json")
+    try:
+        with open(path, encoding="utf-8") as file:
+            verdict = json.load(file)
+        state = verdict["gate"]["status"]
+        base = (verdict.get("base") or {}).get("ref")
+    except (FileNotFoundError, NotADirectoryError):
+        return ("unreadable" if os.path.lexists(path) else None), None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return "unreadable", None
+    return (state if isinstance(state, str) else "unreadable"), base
+
+
+def walk(root):
+    """The .review folders and the repositories under root, and the folders that could not be read."""
+    reviews, repositories, unread = [], [], []
+
+    def failed(error):
+        if not isinstance(error, FileNotFoundError):
+            unread.append(error.filename)
+
+    for folder, subs, files in os.walk(root, onerror=failed):
+        if ".review" in subs:
+            reviews.append(os.path.join(folder, ".review"))
+        bare = "HEAD" in files and "objects" in subs and "refs" in subs
+        if bare or ".git" in subs or ".git" in files:
+            repositories.append(folder)
+        subs[:] = [name for name in subs if name not in (".git", ".review")]
+    return reviews, repositories, unread
+
+
+def worktrees(folder):
+    """What git names for the repository of folder: [] when git says that it is none, None when git fails otherwise."""
+    environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    result = subprocess.run(
+        ["git", "-C", folder, "worktree", "list", "--porcelain", "-z"],
+        env={**environment, "LC_ALL": "C"}, stdin=subprocess.DEVNULL, capture_output=True,
+    )
+    if result.returncode:
+        none = (b"fatal: not a git repository", b"fatal: invalid gitfile format")
+        return [] if result.stderr.startswith(none) else None
+    entries = os.fsdecode(result.stdout).split("\0")
+    return [os.path.realpath(entry[9:]) for entry in entries if entry.startswith("worktree ")]
+
+
+def find_under_home():
+    reviews, repositories, unread = walk(HOME)
+    with ThreadPoolExecutor(8) as pool:
+        listed = list(pool.map(worktrees, repositories))
+    unread += [folder for folder, trees in zip(repositories, listed) if trees is None]
+    return set(reviews) | {os.path.join(tree, ".review") for trees in listed for tree in trees or ()}, unread
+
+
+def find_in_repository(folder):
+    trees = worktrees(folder)
+    return {os.path.join(tree, ".review") for tree in trees or ()}, [] if trees else [os.path.realpath(folder)]
+
+
+def digest(review):
+    """One digest over every name and byte below review, or None when a part cannot be read."""
+    total = hashlib.sha256()
+    try:
+        for folder, subs, files in os.walk(review):
+            subs.sort()
+            for name in sorted(files + [sub for sub in subs if os.path.islink(os.path.join(folder, sub))]):
+                path = os.path.join(folder, name)
+                body = b"special file"
+                if os.path.islink(path):
+                    body = os.readlink(path).encode()
+                elif os.path.isfile(path):
+                    with open(path, "rb") as file:
+                        body = file.read()
+                total.update(json.dumps([os.path.relpath(path, review), hashlib.sha256(body).hexdigest()]).encode())
+    except (OSError, ValueError):
+        return None
+    return total.hexdigest()
+
+
+def read_list():
+    try:
+        with open(LIST, encoding="utf-8") as file:
+            rounds = json.load(file)["rounds"]
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        sys.exit(f"{LIST} cannot be read: {error!r}")
+    if not isinstance(rounds, dict):
+        sys.exit(f"{LIST} holds no list of rounds")
+    return rounds
+
+
+def judge(reviews, excluded):
+    """Split the reviews into finished ones, excluded copies and the ones that stop."""
+    finished, skipped, blocking = [], [], []
+    for review in sorted(reviews):
+        state, base = read_state(review)
+        if state is None:
+            continue
+        if state in FINISHED:
+            finished.append((state, base, review))
+        elif review not in excluded:
+            blocking.append((state, base, review))
+        elif digest(review) != excluded[review]:
+            blocking.append((f"{state}, changed since it was excluded,", base, review))
+        else:
+            skipped.append(review)
+    return finished, skipped, blocking
+
+
+def exclude(path, blocking, excluded):
+    with open(path, encoding="utf-8") as file:
+        wanted = {line for line in file.read().split("\n") if line}
+    added = {review: digest(review) for _, _, review in blocking if review in wanted}
+    if not wanted or set(added) != wanted or None in added.values():
+        sys.exit(f"nothing was added: {len(added)} of {len(wanted)} paths are blocking now")
+    os.makedirs(os.path.dirname(LIST), mode=0o700, exist_ok=True)
+    with open(LIST + ".new", "w", encoding="utf-8") as file:
+        json.dump({"rounds": {**excluded, **added}}, file, indent=1)
+    os.replace(LIST + ".new", LIST)
+    print(f"excluded {len(added)} more, {len({**excluded, **added})} in all")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    modes.add_parser("home")
+    modes.add_parser("repository").add_argument("folder", nargs="?", default=".")
+    modes.add_parser("exclude").add_argument("file")
+    arguments = parser.parse_args()
+    sys.stdout.reconfigure(errors="backslashreplace")
+
+    excluded = read_list()
+    inside = arguments.mode == "repository"
+    reviews, unread = find_in_repository(arguments.folder) if inside else find_under_home()
+    finished, skipped, blocking = judge(reviews, excluded)
+    if arguments.mode == "exclude":
+        exclude(arguments.file, blocking, excluded)
+        return 0
+    for state, base, review in finished if inside else ():
+        print(f"{state} base {base} {review}")
+    for folder in unread:
+        print(f"STOP could not be read or listed: {folder}")
+    for state, base, review in blocking:
+        print(f"STOP {state} base {base} {review}")
+    print(f"finished {len(finished)}, excluded {len(skipped)}, stopping {len(unread) + len(blocking)}")
+    return STOP if unread or blocking else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
