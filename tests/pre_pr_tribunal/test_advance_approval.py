@@ -1,10 +1,12 @@
 """An answer from before the review may cover what only outside equipment can settle, and nothing else (#411)."""
+from dataclasses import fields
 from pathlib import Path
 
 import pytest
 
 from pre_pr_tribunal.model import UNVERIFIED_REASON_PREFIXES, GateStatus
 from pre_pr_tribunal.policy import MAX_REASON_BYTES
+from pre_pr_tribunal.verdict_store import Verdict
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -74,6 +76,15 @@ def test_the_answer_covers_one_round_and_one_grant():
     assert "a failed command requires a new explicit user approval and a new grant" in flat(ROUND)
 
 
+def test_the_record_is_marked_before_the_answer_is_spent():
+    # A compaction keeps the session ID, and the gate deletes a used grant, so only the record can show a spent answer.
+    text = section()
+    assert "right after `begin`, the `created_at` of `.review/verdict.json`" in text
+    assert "right before you record the grant, the word `used`" in text
+    assert "The record approves only the round whose `created_at` it names, and nothing once it says `used`." in text
+    assert "created_at" in {field.name for field in fields(Verdict)}
+
+
 def test_the_recorded_reason_fits_what_the_runtime_accepts():
     assert f"`--reason` takes one line of at most {MAX_REASON_BYTES:,} bytes" in section()
     assert "leave the items to the PR body" in section()
@@ -125,7 +136,7 @@ def test_runs_without_questions_keep_their_own_stops():
         (SKILL, "push only after a PASS and with the user's approval of the push.", "every condition of the approval in advance in `references/round.md` is the approval of the push, of one override and of the PR for that verdict"),
         (ROUND, "Push only in step 8: after a PASS, with the user's approval of the push", "or under the approval in advance described below"),
         (ROUND, "If it is INCONCLUSIVE, compare it with the approval in advance described below", "unless every condition there holds, report the missing evidence and stop non-pass"),
-        (ROUND, "Show the user the returned exact bound head SHA", "covers this verdict and no grant was recorded from it yet, that earlier answer is the user's answer: show these values as information and do not ask again"),
+        (ROUND, "Show the user the returned exact bound head SHA", "covers this verdict and its record does not say `used`, that earlier answer is the user's answer: show these values as information and do not ask again"),
         (GUIDANCE, "Stop and ask when a review does not pass, fails or does not arrive", "unless the answer about the equipment above covers that result"),
         (GUIDANCE, "After FAIL or INCONCLUSIVE, report the result and stop", "the skill's approval in advance for outside equipment"),
         ("claude-md/guidance/tribunal-review-units.md", "기본 모드에서는 FAIL/INCONCLUSIVE 뒤 결과를 보고 멈춘다.", "`references/round.md`의 사전 승인 조건이 모두 맞으면"),
