@@ -2,12 +2,15 @@
 """Say whether a pre-PR review round is running, right before an install, a checkout update or a fetch.
 
   home               every .review under the home folder, at any depth, and every worktree that the repositories there name
-  repository [DIR]   every worktree of the repository of DIR (default: the current folder), each with the state of its review
+  repository [DIR]   the same search, but only the reviews of the repository of DIR (default: the current folder), each with
+                     its state. A running one that git puts in no repository stops too
   exclude FILE       list old copies that "home" and "repository" skip: one .review path per line, all of them blocking now.
                      Only after the user approved exactly these. A copy blocks again when a byte below its .review changes
 
 Exit 0: no round is running. Exit 4: a round is running, or a state could not be read. Do not go on after any exit but 0.
-Symbolic links to folders are not followed. Only "exclude" writes, and only the list."""
+A folder or repository that could not be read stops until it can be read; "exclude" does not take it.
+Outside the home folder only what git names is seen. Symbolic links to folders are not followed.
+Only "exclude" writes, and only the list."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -42,7 +45,7 @@ def walk(root):
     reviews, repositories, unread = [], [], []
 
     def failed(error):
-        if not isinstance(error, FileNotFoundError):
+        if not isinstance(error, FileNotFoundError) or error.filename == root:
             unread.append(error.filename)
 
     for folder, subs, files in os.walk(root, onerror=failed):
@@ -55,18 +58,51 @@ def walk(root):
     return reviews, repositories, unread
 
 
-def worktrees(folder):
-    """What git names for the repository of folder: [] when git says that it is none, None when git fails otherwise."""
+def git(*arguments):
+    """What git prints, or None when it fails."""
     environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
-    result = subprocess.run(
-        ["git", "-C", folder, "worktree", "list", "--porcelain", "-z"],
-        env={**environment, "LC_ALL": "C"}, stdin=subprocess.DEVNULL, capture_output=True,
-    )
-    if result.returncode:
-        none = (b"fatal: not a git repository", b"fatal: invalid gitfile format")
-        return [] if result.stderr.startswith(none) else None
-    entries = os.fsdecode(result.stdout).split("\0")
-    return [os.path.realpath(entry[9:]) for entry in entries if entry.startswith("worktree ")]
+    result = subprocess.run(["git", *arguments], env=environment, stdin=subprocess.DEVNULL, capture_output=True)
+    return None if result.returncode else os.fsdecode(result.stdout)
+
+
+def place(folder, which):
+    """The folder that git names for the repository of folder, or None."""
+    answer = git("-C", folder, "rev-parse", "--path-format=absolute", which)
+    return answer and os.path.realpath(answer[:-1])
+
+
+def holds_nothing(entry):
+    """Whether a .git that git refuses is an empty folder, a file of another kind, or leads to nothing."""
+    try:
+        if os.path.isfile(entry):
+            with open(entry, "rb") as file:
+                target = file.read(8192)
+            if not target.startswith(b"gitdir: "):
+                return True
+            os.stat(os.path.join(os.path.dirname(entry), os.fsdecode(target[8:].rstrip(b"\r\n"))))
+            return False
+        return not os.listdir(entry)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def worktrees(folder):
+    """The checkouts that git names for the repository in folder: [] when there is none, None when git cannot tell."""
+    entry = os.path.join(folder, ".git")
+    if not os.path.lexists(entry):
+        entry = folder
+    # With --git-dir, git does not go on to a repository around a damaged one.
+    listed = git("--git-dir", entry, "worktree", "list", "--porcelain", "-z")
+    if listed is None:
+        return [] if holds_nothing(entry) else None
+    common = place(folder, "--git-common-dir")
+    if common is None:
+        return None
+    # The list leaves out the checkout of a submodule and a core.worktree; git names them from the common folder.
+    named = place(common, "--show-toplevel")
+    return [os.path.realpath(line[9:]) for line in listed.split("\0") if line.startswith("worktree ")] + [named] * bool(named)
 
 
 def find_under_home():
@@ -78,15 +114,31 @@ def find_under_home():
 
 
 def find_in_repository(folder):
-    trees = worktrees(folder)
-    return {os.path.join(tree, ".review") for tree in trees or ()}, [] if trees else [os.path.realpath(folder)]
+    """What the search of home finds for one repository. Its checkouts share the common folder of git, whatever git lists."""
+    common = place(folder, "--git-common-dir")
+    trees = common and worktrees(common)
+    if not trees:
+        return set(), [os.path.realpath(folder)]
+    own = {os.path.join(tree, ".review") for tree in (*trees, place(folder, "--show-toplevel")) if tree}
+    found, unread = find_under_home()
+    others = sorted(found - own)
+    with ThreadPoolExecutor(8) as pool:
+        owners = list(pool.map(lambda review: place(os.path.dirname(review), "--git-common-dir"), others))
+    for review, owner in zip(others, owners):
+        if owner == common or owner is None and read_state(review)[0] not in {None, *FINISHED}:
+            own.add(review)
+    return own, unread
 
 
 def digest(review):
     """One digest over every name and byte below review, or None when a part cannot be read."""
     total = hashlib.sha256()
+
+    def failed(error):
+        raise error
+
     try:
-        for folder, subs, files in os.walk(review):
+        for folder, subs, files in os.walk(review, onerror=failed):
             subs.sort()
             for name in sorted(files + [sub for sub in subs if os.path.islink(os.path.join(folder, sub))]):
                 path = os.path.join(folder, name)

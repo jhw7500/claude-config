@@ -37,7 +37,8 @@ def run(host, *arguments, cwd=None, **more):
 
 def git(host, folder, *arguments):
     subprocess.run(
-        ["git", "-C", str(folder), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *arguments],
+        ["git", "-C", str(folder), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+         "-c", "protocol.file.allow=always", *map(str, arguments)],
         env=environment(host), check=True, capture_output=True,
     )
 
@@ -50,9 +51,9 @@ def review(folder, state="in_progress", raw=None):
     return folder / ".review"
 
 
-def repository(host, folder):
+def repository(host, folder, *options):
     folder.mkdir(parents=True)
-    git(host, folder, "init", "-q", "-b", "master")
+    git(host, folder, "init", "-q", "-b", "master", *options)
     git(host, folder, "commit", "-q", "--allow-empty", "-m", "first")
     return folder
 
@@ -154,12 +155,64 @@ def test_a_repository_that_git_cannot_list_stops(host):
     assert_stops_at(run(host, "home"), source)
 
 
+def empty_head(git_folder):
+    (git_folder / "HEAD").write_text("", encoding="utf-8")
+
+
+def close(git_folder):
+    git_folder.chmod(0)
+
+
+DAMAGE = pytest.mark.parametrize("damage", [
+    empty_head,
+    pytest.param(close, marks=pytest.mark.skipif(os.geteuid() == 0, reason="root reads every folder")),
+])
+
+
+@DAMAGE
+@pytest.mark.parametrize("outer", [False, True], ids=["alone", "inside another repository"])
+def test_a_damaged_repository_stops(host, damage, outer):
+    """Git calls it no repository, or answers for the repository around it, and its worktrees stay unseen."""
+    if outer:
+        repository(host, host / "home/outer")
+    source = repository(host, host / "home/outer/project")
+    review(worktree(host, source, host / "elsewhere/tree"))
+    damage(source / ".git")
+    try:
+        result = run(host, "home")
+    finally:
+        (source / ".git").chmod(0o700)
+
+    assert_stops_at(result, source)
+
+
+@DAMAGE
+def test_a_worktree_whose_own_git_folder_is_damaged_stops(host, damage):
+    source = repository(host, host / "elsewhere/project")
+    tree = worktree(host, source, host / "home/tree")
+    damage(source / ".git/worktrees/tree")
+    try:
+        result = run(host, "home")
+    finally:
+        (source / ".git/worktrees/tree").chmod(0o700)
+
+    assert_stops_at(result, tree)
+
+
+def test_a_home_folder_that_does_not_exist_never_lets_an_install_go_on(host):
+    missing = host / "missing"
+
+    assert_stops_at(run(host, "home", HOME=str(missing)), missing)
+
+
 def test_a_git_entry_that_is_no_repository_does_not_stop(host):
     (host / "home/empty/.git").mkdir(parents=True)
     (host / "home/orphan").mkdir()
     (host / "home/orphan/.git").write_text("gitdir: /nowhere/at/all\n", encoding="utf-8")
     (host / "home/other").mkdir()
     (host / "home/other/.git").write_text("not a git file\n", encoding="utf-8")
+    (host / "home/link").mkdir()
+    (host / "home/link/.git").symlink_to("/nowhere/at/all")
 
     result = run(host, "home")
 
@@ -177,6 +230,73 @@ def test_repository_mode_reads_every_worktree_and_shows_its_state(host):
         assert "base master" in result.stdout
 
 
+def submodule(host):
+    """Git names the git folder of a submodule in place of its checkout."""
+    source = repository(host, host / "home/project")
+    git(host, source, "submodule", "add", "-q", repository(host, host / "elsewhere/library"), "library")
+    return source / "library", worktree(host, source / "library", host / "elsewhere/tree")
+
+
+def separate(host):
+    """The same with a git folder that lies apart."""
+    checkout = repository(host, host / "home/project", "--separate-git-dir", host / "elsewhere/store")
+    return checkout, worktree(host, checkout, host / "elsewhere/tree")
+
+
+def moved(host):
+    """Git names the folder that a worktree had before someone moved it by hand."""
+    source = repository(host, host / "home/project")
+    return worktree(host, source, host / "home/before").rename(host / "home/after"), source
+
+
+def linked(host):
+    """Git names only the folder that holds the git folder, not one that has a link to it."""
+    source = repository(host, host / "home/project")
+    (host / "home/second").mkdir()
+    (host / "home/second/.git").symlink_to(source / ".git")
+    return host / "home/second", source
+
+
+@pytest.mark.parametrize("layout", [submodule, separate, moved, linked])
+def test_repository_mode_sees_a_checkout_that_git_does_not_name(host, layout):
+    checkout, other = layout(host)
+    running = review(checkout)
+
+    for folder in (checkout, other):
+        assert_stops_at(run(host, "repository", folder), running)
+    assert_stops_at(run(host, "home"), running)
+
+
+@pytest.mark.parametrize("layout", [submodule, separate])
+def test_repository_mode_sees_its_own_checkout_outside_home(host, layout):
+    checkout, _ = layout(host)
+    running = review(checkout)
+    (host / "empty").mkdir()
+
+    assert_stops_at(run(host, "repository", checkout, HOME=str(host / "empty")), running)
+
+
+def test_a_round_in_a_working_folder_that_the_settings_name_stops(host):
+    source = repository(host, host / "home/project")
+    (host / "elsewhere/files").mkdir()
+    git(host, source, "config", "core.worktree", host / "elsewhere/files")
+    running = review(host / "elsewhere/files")
+
+    for arguments in (("home",), ("repository", source)):
+        assert_stops_at(run(host, *arguments), running)
+
+
+def test_repository_mode_stops_at_a_running_round_of_an_unknown_repository(host):
+    source = repository(host, host / "home/project")
+    unknown = review(host / "home/copy")
+    done = review(host / "home/done", "pass")
+
+    result = run(host, "repository", source)
+
+    assert_stops_at(result, unknown)
+    assert str(done) not in result.stdout
+
+
 def test_repository_mode_ignores_other_repositories(host):
     source = repository(host, host / "home/project")
     review(repository(host, host / "home/other"))
@@ -187,9 +307,12 @@ def test_repository_mode_ignores_other_repositories(host):
 
 def test_git_settings_of_the_caller_do_not_choose_another_repository(host):
     source, other = repository(host, host / "home/project"), repository(host, host / "home/other")
-    running = review(source)
+    running = review(worktree(host, source, host / "elsewhere/tree"))
+    settings = {"GIT_DIR": str(other / ".git"), "GIT_COMMON_DIR": str(other / ".git")}
 
-    assert_stops_at(run(host, "repository", source, GIT_DIR=str(other / ".git")), running)
+    for arguments in (("home",), ("repository", source)):
+        assert_stops_at(run(host, *arguments, **settings), running)
+    assert run(host, "repository", other, **settings).returncode == GO_ON
 
 
 def test_repository_mode_stops_outside_a_repository(host):
@@ -214,6 +337,26 @@ def test_an_excluded_copy_does_not_stop_until_it_changes(host):
     (old / "inbox/report.json").write_text("{}", encoding="utf-8")
     assert_stops_at(run(host, "home"), old)
     assert_stops_at(run(host, "repository", source), old)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every folder")
+def test_a_copy_that_cannot_be_read_whole_is_never_excluded(host):
+    old = review(host / "home/old")
+    (old / "inbox").mkdir()
+    (old / "inbox/report.json").write_text("{}", encoding="utf-8")
+    try:
+        (old / "inbox").chmod(0)
+        refused = exclude(host, old)
+        listed = (host / "home" / LIST).exists()
+        (old / "inbox").chmod(0o700)
+        assert exclude(host, old).returncode == GO_ON
+        (old / "inbox").chmod(0)
+        result = run(host, "home")
+    finally:
+        (old / "inbox").chmod(0o700)
+
+    assert (refused.returncode != GO_ON, listed) == (True, False), refused.stdout
+    assert_stops_at(result, old)
 
 
 def test_an_excluded_copy_leaves_every_other_round_blocking(host):
@@ -276,6 +419,7 @@ def test_both_rules_name_the_command_and_its_mode():
     assert SCRIPT.is_file()
     assert "scripts/live-rounds.py\" home`" in rule("Installed files")
     assert "live-rounds.py exclude" in rule("Installed files")
+    assert "`exclude` takes only a `.review`" in rule("Installed files")
     assert "`repository`" in rule("Fetching")
     for name in ("Installed files", "Fetching"):
         assert "only when it exits 0" in rule(name), name
