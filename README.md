@@ -111,9 +111,10 @@ loader override는 `COMMAND_AMBIGUOUS`로 차단된다. 인식 범위에는 Bash
 자동 통과는 현재 snapshot에 결합된 PASS 또는 policy-off SKIPPED verdict에만 적용된다. Finalized
 round-3 FAIL이나 INCONCLUSIVE에서는 Skill이 bound head, diff, round, status와 blocker count를 보여
 준 뒤 사용자의 명시적 승인을 받아 표시한 verdict digest와 exact snapshot/verdict/runtime에 결합된 one-shot grant를 기록할 수
-있다. Hook은 이 grant를 canonical PR command 실행 전에 원자적으로 소비하므로 GitHub CLI 실패 후
-재시도에도 새 승인이 필요하다. Early-round, incomplete, stale, unsafe, invalid 또는 ambiguous 상태는
-이 승인으로 우회할 수 없다.
+있다. 심사 전에 장비 항목을 승인받은 INCONCLUSIVE에서는 `skills/pre-pr-tribunal/references/round.md`의 조건이
+모두 맞을 때 그 답이 이 승인이며, grant 하나에만 쓴다. Hook은 이 grant를 canonical PR command
+실행 전에 원자적으로 소비하므로 GitHub CLI 실패 후 재시도에도 새 승인이 필요하다. Early-round,
+incomplete, stale, unsafe, invalid 또는 ambiguous 상태는 이 승인으로 우회할 수 없다.
 설치·복구와 검증 절차는 [hook 운영 문서](hooks/README.md#pre-pr-tribunal-운영)를 따른다.
 
 실제 runtime canary는 `/usr/bin/bwrap` 안에서 GitHub hostname을 sinkhole하고 발견된

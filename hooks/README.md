@@ -168,7 +168,8 @@ deny reason code와 기본 복구는 다음과 같다.
 Terminal one-shot 승인은 정상 finalize와 telemetry close가 끝난 round-3 FAIL 또는 INCONCLUSIVE에만
 적용된다. Skill controller는 bound head, diff SHA-256, round, terminal status와 blocker count를
 사용자에게 보여 주고 runtime의 question surface에서 명시적 답을 받은 뒤에만 다음 relayed grant를
-기록한다.
+기록한다. 심사 전에 장비 항목을 승인받은 INCONCLUSIVE에서는 `skills/pre-pr-tribunal/references/round.md`의
+조건이 모두 맞을 때 그 답이 이 답이고, 값은 보여 주기만 한다. 그 답으로 기록할 수 있는 grant는 하나다.
 
 ```bash
 /usr/bin/python3 "$HOME/.local/share/claude-config/pre_pr_tribunal/cli.py" \
@@ -178,7 +179,7 @@ Terminal one-shot 승인은 정상 finalize와 telemetry close가 끝난 round-3
   --reason "<user answer>" --relayed
 ```
 
-두 번째 명령은 질문 전에 표시한 exact verdict digest를 요구한다. 질문 대기 중 verdict가 바뀌면
+두 번째 명령은 첫 번째 명령이 표시한 exact verdict digest를 요구한다. 그 뒤에 verdict가 바뀌면
 `PR_OVERRIDE_VERDICT_CHANGED`로 grant 기록을 거부하고 새 preview부터 다시 시작한다.
 
 직접 terminal을 조작하는 사람은 `--relayed`를 빼고 exact `override`를 입력할 수 있다. 거절 시에는

@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from pre_pr_tribunal.model import UNVERIFIED_REASON_PREFIXES, GateStatus
+from pre_pr_tribunal.policy import MAX_REASON_BYTES
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -52,6 +53,32 @@ def test_the_list_is_word_for_word_and_fixed_before_the_round():
     assert "it holds the quoted lines that the user approved. `begin` fixes it: add and reword nothing after it." in text
 
 
+def test_the_answer_is_written_down_and_stays_with_its_session():
+    # The answer comes before the work and the review, so a compaction can drop it from the conversation.
+    text = section()
+    assert "As soon as the user answers, write it to the `HANDOFF.<session>.md` checkpoint" in text
+    for part in ("the equipment", "how far the work goes on", "the user's exact answer", "the ID of this session (`CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`)"):
+        assert part in text.split("As soon as the user answers", 1)[1].split("keep it there", 1)[0]
+    assert "After the round, compare with that record, not with your memory." in text
+    assert "another session, also one that resumes the round, has no approval in advance" in text
+
+
+def test_the_answer_covers_one_round_and_one_grant():
+    text = section()
+    assert "the answer covers only the first `begin` after it" in text
+    assert "A later `begin`, such as the one after a FAIL and its fix, needs a new answer." in text
+    assert "a commit after the answer changes what it measured" in text
+    assert "the earlier answer is the user's answer there, for one grant" in text
+    assert "When the PR command fails after it used that grant, ask before you record another." in text
+    # The gate uses up the grant before the command runs, so a failed command leaves none.
+    assert "a failed command requires a new explicit user approval and a new grant" in flat(ROUND)
+
+
+def test_the_recorded_reason_fits_what_the_runtime_accepts():
+    assert f"`--reason` takes one line of at most {MAX_REASON_BYTES:,} bytes" in section()
+    assert "leave the items to the PR body" in section()
+
+
 def test_every_condition_must_hold_and_any_other_result_stops():
     text = section()
     conditions, stops = text.split("go on without another question only when all of these hold:", 1)[1].split("Otherwise stop, report and ask as the next section says.", 1)
@@ -95,14 +122,16 @@ def test_runs_without_questions_keep_their_own_stops():
     "name, stop, exception",
     (
         (SKILL, "After any finalized FAIL or INCONCLUSIVE, report and stop.", 'covers under "Approval in advance for evidence from outside equipment"'),
-        (SKILL, "push only after a PASS and with the user's approval of the push.", "every condition of the approval in advance in `references/round.md`"),
+        (SKILL, "push only after a PASS and with the user's approval of the push.", "every condition of the approval in advance in `references/round.md` is the approval of the push, of one override and of the PR for that verdict"),
         (ROUND, "Push only in step 8: after a PASS, with the user's approval of the push", "or under the approval in advance described below"),
         (ROUND, "If it is INCONCLUSIVE, compare it with the approval in advance described below", "unless every condition there holds, report the missing evidence and stop non-pass"),
-        (ROUND, "Show the user the returned exact bound head SHA", "that earlier answer is the user's answer: show these values as information and do not ask again"),
+        (ROUND, "Show the user the returned exact bound head SHA", "covers this verdict and no grant was recorded from it yet, that earlier answer is the user's answer: show these values as information and do not ask again"),
         (GUIDANCE, "Stop and ask when a review does not pass, fails or does not arrive", "unless the answer about the equipment above covers that result"),
         (GUIDANCE, "After FAIL or INCONCLUSIVE, report the result and stop", "the skill's approval in advance for outside equipment"),
         ("claude-md/guidance/tribunal-review-units.md", "기본 모드에서는 FAIL/INCONCLUSIVE 뒤 결과를 보고 멈춘다.", "`references/round.md`의 사전 승인 조건이 모두 맞으면"),
         ("hooks/README.md", "FAIL/INCONCLUSIVE 뒤 즉시 중단이 기본이다.", "저장소 밖 장비가 있어야 확인되는 항목을 심사 전에 승인받은 INCONCLUSIVE만 예외"),
+        ("hooks/README.md", "명시적 답을 받은 뒤에만 다음 relayed grant를 기록한다.", "심사 전에 장비 항목을 승인받은 INCONCLUSIVE에서는"),
+        ("README.md", "verdict/runtime에 결합된 one-shot grant를 기록할 수 있다.", "심사 전에 장비 항목을 승인받은 INCONCLUSIVE에서는"),
         ("hooks/README.md", "finalize된 INCONCLUSIVE verdict다. 이번 요청에서는 멈춘다.", "심사 전에 장비 항목을 승인받았고 스킬의 조건이 모두 맞으면 그 답이 이 결정이다"),
     ),
 )
