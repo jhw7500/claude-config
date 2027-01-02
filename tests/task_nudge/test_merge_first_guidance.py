@@ -42,7 +42,23 @@ def test_merge_waits_for_every_review_and_ci_run():
     assert "Merge only after every requested review and every CI run of the head to be merged has finished." in text
     # The rule for findings after a Tribunal PASS fixes them at once; this option keeps it.
     assert "Handle lower findings as after any PASS, without a question: fix those worth fixing in one commit" in text
-    assert "and report them after the merge" in text
+    assert "Report the findings after the merge." in text
+
+
+def test_a_fix_commit_is_reviewed_before_the_merge():
+    # Without this, a new head has no requested review left to wait for and the fix merges unread.
+    assert "then request the reviews again on the new head" in section()
+
+
+def test_the_answer_covers_the_stop_after_a_tribunal_pass():
+    text = section()
+    rule = "Where `pre-pr-tribunal` tells you to stop after a PASS or asks for an approval of the push or the PR, this answer is that approval"
+    assert rule in text
+    # The stops this refers to must still be in the skill, or the sentence points at nothing.
+    skill = REPO / "skills/pre-pr-tribunal"
+    assert "push only after a PASS and with the user's approval of the push" in (skill / "SKILL.md").read_text(encoding="utf-8")
+    step = (skill / "references/round.md").read_text(encoding="utf-8")
+    assert "If `finalize` passes, report the bound HEAD and diff SHA-256, prepare the PR body as follows, and stop." in step
 
 
 def test_severe_results_still_stop_before_the_merge():
